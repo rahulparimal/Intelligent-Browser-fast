@@ -3,6 +3,9 @@
 //! * The server always gets `--host 127.0.0.1` and a random free port; the address cannot be changed by the caller.
 //! * It is started with the model file only: no `-hf`, no URL, so it has nothing to download. Proxy, Hugging Face and
 //!   `LLAMA_ARG_*` environment variables are removed from its environment.
+//! * The server only answers a request that carries a random key made for this run (`--api-key-file`, a file only this user can
+//!   read, deleted once the server is up), and its `/slots` page is off. A program that finds the port cannot use the model, and
+//!   cannot pass itself off as the server: `start` checks that the answerer refuses a request without the key.
 //! * The process is killed when [`LocalServer`] is dropped.
 //! * The client is [`ibos_llm::OpenAiCompat`] on a loopback URL, which already ignores system proxies and refuses redirects.
 
@@ -37,7 +40,7 @@ impl ServerConfig {
 }
 
 /// The command-line arguments for `llama-server`. Kept in one place so a test can see that nothing else is ever passed.
-pub fn server_args(model: &Path, port: u16, ctx: u32) -> Vec<OsString> {
+pub fn server_args(model: &Path, port: u16, ctx: u32, key_file: &Path) -> Vec<OsString> {
     vec![
         "-m".into(),
         model.as_os_str().to_owned(),
@@ -47,6 +50,9 @@ pub fn server_args(model: &Path, port: u16, ctx: u32) -> Vec<OsString> {
         port.to_string().into(),
         "-c".into(),
         ctx.to_string().into(),
+        "--api-key-file".into(),
+        key_file.as_os_str().to_owned(),
+        "--no-slots".into(),
     ]
 }
 
@@ -67,7 +73,7 @@ pub fn find_server_binary() -> Option<PathBuf> {
 /// Environment variables the server must not inherit: its own option overrides, Hugging Face credentials and proxies.
 fn should_scrub(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    k.starts_with("LLAMA_ARG_") || k.starts_with("HF_") || k.starts_with("HUGGING_FACE") || k.ends_with("_PROXY")
+    k == "LLAMA_API_KEY" || k.starts_with("LLAMA_ARG_") || k.starts_with("HF_") || k.starts_with("HUGGING_FACE") || k.ends_with("_PROXY")
 }
 
 fn free_port() -> std::io::Result<u16> {
@@ -78,6 +84,14 @@ fn free_port() -> std::io::Result<u16> {
 pub struct LocalServer {
     child: Child,
     port: u16,
+    key: String,
+}
+
+/// A fresh random key: 32 bytes as hex.
+fn new_key() -> Result<String, ModelError> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| ModelError::Other(format!("no random numbers for the server key: {e}")))?;
+    Ok(hex::encode(b))
 }
 
 impl LocalServer {
@@ -93,8 +107,12 @@ impl LocalServer {
         let mut last = String::new();
         for _ in 0..3 {
             let port = free_port()?;
+            let key = new_key()?;
+            // a file only this user can read (not an argument: other users of the computer can read a command line)
+            let mut key_file = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut key_file, key.as_bytes())?;
             let mut cmd = Command::new(&cfg.binary);
-            cmd.args(server_args(&cfg.model, port, cfg.ctx)).stdin(Stdio::null()).kill_on_drop(true);
+            cmd.args(server_args(&cfg.model, port, cfg.ctx, key_file.path())).stdin(Stdio::null()).kill_on_drop(true);
             for (k, _) in std::env::vars_os() {
                 if should_scrub(&k.to_string_lossy()) {
                     cmd.env_remove(&k);
@@ -114,8 +132,10 @@ impl LocalServer {
             }
             let child =
                 cmd.spawn().map_err(|e| ModelError::ServerNotReady(format!("{}: {e}", cfg.binary.display())))?;
-            let mut server = Self { child, port };
-            match server.wait_ready(cfg.ready_timeout).await {
+            let mut server = Self { child, port, key };
+            let ready = server.wait_ready(cfg.ready_timeout).await;
+            drop(key_file); // the server has read it
+            match ready {
                 Ok(()) => return Ok(server),
                 Err(Wait::Exited(why)) => last = why, // most likely the port was taken in between: try another
                 Err(Wait::Timeout) => {
@@ -135,7 +155,7 @@ impl LocalServer {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(Wait::Exited(format!("the server exited early ({status})")));
             }
-            if http.get(&url).send().await.is_ok_and(|r| r.status().is_success()) {
+            if http.get(&url).send().await.is_ok_and(|r| r.status().is_success()) && self.answerer_is_ours(&http).await {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -144,6 +164,16 @@ impl LocalServer {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// `/health` needs no key, so it does not show who answers. The server we started refuses a request without the key and takes
+    /// one with it; another program on the port (ours failed to bind) does not behave that way, and our process then exits.
+    async fn answerer_is_ours(&self, http: &reqwest::Client) -> bool {
+        let url = format!("{}/v1/chat/completions", self.root_url());
+        let status = |r: reqwest::Result<reqwest::Response>| r.map(|r| r.status().as_u16());
+        let without = status(http.post(&url).header("content-type", "application/json").body("{}").send().await);
+        let with = status(http.post(&url).bearer_auth(&self.key).header("content-type", "application/json").body("{}").send().await);
+        matches!(without, Ok(401 | 403)) && matches!(with, Ok(s) if s != 401 && s != 403 && s != 404 && s != 501)
     }
 
     pub fn port(&self) -> u16 {
@@ -164,7 +194,7 @@ impl LocalServer {
     /// # Errors
     /// If the client cannot be built.
     pub fn llm(&self) -> Result<OpenAiCompat, ModelError> {
-        OpenAiCompat::new(&self.base_url(), None, Duration::from_mins(5)).map_err(|e| ModelError::Other(e.to_string()))
+        OpenAiCompat::new(&self.base_url(), Some(self.key.clone()), Duration::from_mins(5)).map_err(|e| ModelError::Other(e.to_string()))
     }
 
     /// Whether the process is still running.
@@ -189,7 +219,7 @@ mod tests {
 
     #[test]
     fn scrubs_overrides_credentials_and_proxies_only() {
-        for k in ["LLAMA_ARG_HOST", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "https_proxy", "HTTP_PROXY", "ALL_PROXY"] {
+        for k in ["LLAMA_API_KEY", "LLAMA_ARG_HOST", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "https_proxy", "HTTP_PROXY", "ALL_PROXY"] {
             assert!(should_scrub(k), "{k}");
         }
         for k in ["PATH", "HOME", "SystemRoot", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NO_PROXY_X"] {

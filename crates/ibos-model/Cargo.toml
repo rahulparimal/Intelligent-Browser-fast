@@ -15,6 +15,7 @@ workspace = true
 ibos-llm.workspace = true
 ibos-search.workspace = true
 async-trait = "0.1"
+getrandom = "0.3"
 hex = "0.4"
 reqwest = "0.13"
 serde.workspace = true
@@ -23,6 +24,7 @@ sha2 = "0.10"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror.workspace = true
 tokio.workspace = true
+tempfile = "3"
 tracing.workspace = true
 url = "2"
 
