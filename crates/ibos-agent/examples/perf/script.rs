@@ -63,6 +63,31 @@ fn reply(actions: &[A], syntax: Syntax) -> String {
     }
 }
 
+/// The ends of the runs of lines in view: `9, 76.."First words of", 132 (+4 more below)`.
+fn runs(line: &str) -> Vec<(String, String)> {
+    let (mut out, mut rest) = (Vec::new(), line);
+    let mut from: Option<String> = None;
+    loop {
+        let len = if rest.starts_with('"') {
+            rest[1..].find('"').map_or(0, |i| i + 2)
+        } else {
+            rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())
+        };
+        if len == 0 {
+            return out;
+        }
+        let end = rest[..len].to_owned();
+        rest = &rest[len..];
+        if let Some(r) = rest.strip_prefix("..") {
+            (from, rest) = (Some(end), r);
+            continue;
+        }
+        out.push((from.take().unwrap_or_else(|| end.clone()), end));
+        let Some(r) = rest.strip_prefix(", ") else { return out };
+        rest = r;
+    }
+}
+
 /// The page as it is now: the lines of the last whole page (`page:` header) with the regions of the later blocks applied. A region
 /// whose anchor is not in the page is a panic, so the harness also checks the log format. Without a `page:` line (a prompt that is
 /// not a log) every line is returned as it stands.
@@ -88,17 +113,7 @@ fn current_lines(tail: &str) -> Vec<String> {
             rows.clear();
             (seen_page, at, screen) = (true, At::Page, None);
         } else if let Some(r) = l.strip_prefix("on screen: ").filter(|_| seen_page) {
-            // `9, 76..112, 132`: every run of lines in view
-            screen = Some(
-                r.split(" (+")
-                    .next()
-                    .unwrap_or("")
-                    .split(", ")
-                    .filter(|run| !run.is_empty() && !run.starts_with('+') && !run.starts_with("no "))
-                    .map(|run| run.split_once("..").map_or((run, run), |(a, b)| (a, b)))
-                    .map(|(a, b)| (a.to_owned(), b.to_owned()))
-                    .collect(),
-            );
+            screen = Some(runs(r));
             at = At::Skip;
         } else if !seen_page {
         } else if outcome(l) || l.starts_with("page changed") || l.starts_with("page unchanged") {
@@ -135,10 +150,14 @@ fn current_lines(tail: &str) -> Vec<String> {
     }
     if let Some(runs) = screen {
         // the model reads what is on screen, not the lines it has scrolled past
-        let at = |h: &str| {
+        let at = |end: &str| {
+            let words = end.trim_matches('"').to_owned() + " ";
             rows.iter()
-                .position(|r| key(r).is_some_and(|k| k.to_string() == h))
-                .unwrap_or_else(|| panic!("missing screen anchor {h}"))
+                .position(|r| match key(r) {
+                    Some(k) if !end.starts_with('"') => k.to_string() == end,
+                    _ => end.starts_with('"') && (r.replace('"', "'") + " ").starts_with(&words),
+                })
+                .unwrap_or_else(|| panic!("missing screen anchor {end}"))
         };
         return runs.iter().flat_map(|(a, b)| rows[at(a)..=at(b)].to_vec()).collect();
     }

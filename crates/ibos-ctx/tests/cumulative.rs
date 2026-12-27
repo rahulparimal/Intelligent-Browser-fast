@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use ibos_ctx::history::StepRecord;
-use ibos_ctx::observe::{doc_rows, on_screen};
+use ibos_ctx::observe::{doc_rows, doc_view};
 use ibos_ctx::{ApproxTokenizer, CacheTerms, ContextConfig, ContextEngine, Elem, Snapshot, StepInputs};
 use proptest::prelude::*;
 
@@ -50,7 +50,33 @@ fn snapshot(doc: &[Line], known: &HashSet<u32>, lo: usize, rows_on_screen: usize
 #[derive(Default)]
 struct Reader {
     rows: Vec<String>,
-    screen: Option<Vec<(u32, u32)>>,
+    /// Which of `rows` it was told are in view, by position.
+    screen: Option<Vec<usize>>,
+}
+
+/// The ends of the runs of an `on screen:` line: `9, 76.."First words of", 132`.
+fn runs(line: &str) -> Vec<(String, String)> {
+    let (mut out, mut ends, mut rest) = (Vec::new(), Vec::new(), line);
+    loop {
+        let len = if rest.starts_with('"') {
+            rest[1..].find('"').unwrap() + 2
+        } else {
+            rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())
+        };
+        if len == 0 {
+            return out; // `nothing listed`, `+3 more runs`
+        }
+        ends.push(rest[..len].to_owned());
+        rest = &rest[len..];
+        if let Some(r) = rest.strip_prefix("..") {
+            rest = r;
+            continue;
+        }
+        out.push((ends[0].clone(), ends.last().unwrap().clone()));
+        ends.clear();
+        let Some(r) = rest.strip_prefix(", ") else { return out };
+        rest = r;
+    }
 }
 
 fn key(l: &str) -> Option<u32> {
@@ -86,20 +112,24 @@ impl Reader {
                 inside = true;
             } else if !inside {
             } else if let Some(r) = l.strip_prefix("on screen: ") {
-                self.screen = Some(
-                    r.split(" (+")
-                        .next()
-                        .unwrap_or("")
-                        .split(", ")
-                        .filter_map(|run| match run.split_once("..") {
-                            Some((a, b)) => Some((a.parse().unwrap(), b.parse().unwrap())),
-                            None => run.parse().ok().map(|a: u32| (a, a)),
+                // the line is the last of the page part of a block: the rows are what it speaks of
+                let find = |end: &str| {
+                    let words = end.trim_matches('"');
+                    let all: Vec<usize> = (0..self.rows.len())
+                        .filter(|&i| match key(&self.rows[i]) {
+                            Some(k) => k.to_string() == end,
+                            None => {
+                                end.starts_with('"') && (self.rows[i].clone() + " ").starts_with(&format!("{words} "))
+                            }
                         })
-                        .collect(),
-                );
+                        .collect();
+                    assert_eq!(all.len(), 1, "{end} in {l}: {all:?}");
+                    all[0]
+                };
+                self.screen = Some(runs(r).iter().flat_map(|(a, b)| find(a)..=find(b)).collect());
                 at = At::Skip;
             } else if l.starts_with("(+") && l.contains("more below)") {
-                at = At::Skip; // no handles in view: only how much lies below
+                at = At::Skip; // nothing listed in view: only how much lies below
             } else if l == "@=" {
                 at = At::Changed;
             } else if l == "@+" {
@@ -188,7 +218,7 @@ proptest! {
                     Op::Add(a) => {
                         next += 1;
                         let at = a % (doc.len() + 1);
-                        doc.insert(at, Line { handle: next, link: a % 2 == 0, text: format!("new line {next} that appeared on the page") });
+                        doc.insert(at, Line { handle: next, link: a % 2 == 0, text: if a % 6 == 1 { "the same words on several lines".into() } else { format!("new line {next} that appeared on the page") } });
                     }
                     Op::Remove(a) if doc.len() > 3 => { doc.remove(a % doc.len()); }
                     Op::Move(a, b) if doc.len() > 3 => { let l = doc.remove(a % doc.len()); doc.insert(b % (doc.len() + 1), l); }
@@ -211,10 +241,14 @@ proptest! {
             } else {
                 reader.later_block(blocks.last().unwrap());
                 prop_assert_eq!(&reader.rows, &want, "step {}: block\n{}", step, blocks.last().unwrap());
-                let ranges = on_screen(&snap, &doc_rows(&snap));
-                // the runs are printed only when they changed: if printed they are right
+                // the runs are printed only when they changed: if printed they are right. Nothing is said to be in view that is
+                // not; every line with a handle that is in view is said to be; plain text is left out only if its words are not its own
                 if let Some(told) = reader.screen.take() {
-                    prop_assert_eq!(told, ranges, "step {}", step);
+                    let (rows, seen) = doc_view(&snap);
+                    for i in 0..rows.len() {
+                        let twin = rows[i].key.is_none() && rows.iter().filter(|r| r.text == rows[i].text).count() > 1;
+                        prop_assert!(told.contains(&i) == seen[i] || (seen[i] && twin), "step {step}, line {i}: {:?}\n{}", rows[i], blocks.last().unwrap());
+                    }
                 }
             }
         }

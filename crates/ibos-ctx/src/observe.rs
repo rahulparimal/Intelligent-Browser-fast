@@ -234,36 +234,57 @@ pub fn screen_rows(s: &Snapshot) -> Vec<ViewRow> {
 /// The lines of everything the log knows, on screen or scrolled past, without the closing line: what the model has read, and
 /// what a later block changes.
 pub fn doc_rows(s: &Snapshot) -> Vec<ViewRow> {
-    rows_of(&s.elems, true)
+    doc_view(s).0
 }
 
-/// The parts of `rows` that are on screen, as `(first handle, last handle)` of each run of lines that are on screen without a line
-/// that is not between them. A sticky header and a fixed footer are on screen on every scroll: they make a run of their own, and
-/// the lines between them that scrolled away are not in any run.
-pub fn on_screen(s: &Snapshot, rows: &[ViewRow]) -> Vec<(u32, u32)> {
+/// [`doc_rows`], and whether each line is in view.
+pub fn doc_view(s: &Snapshot) -> (Vec<ViewRow>, Vec<bool>) {
+    rows_with_handles(&s.elems, true).into_iter().map(|(h, r)| (r, s.elems.get(&h).is_some_and(|e| !e.off))).unzip()
+}
+
+/// One end of a run of lines in view: a handle, or the first words of a line of plain text in quotes.
+pub type RunEnd = String;
+
+/// The words a line of plain text without a handle is called by: as few of its first words as no other line starts with (4 or
+/// more, if it has them), in quotes. `None` if no number of words up to 8 tells it from the others.
+fn called(rows: &[ViewRow], at: usize) -> Option<RunEnd> {
+    let words: Vec<&str> = rows[at].text.split_whitespace().collect();
+    let same = |other: &str, n: usize| other.split_whitespace().take(n).eq(words[..n].iter().copied());
+    let n = (words.len().min(4)..=words.len().min(8))
+        .find(|&n| n > 0 && !rows.iter().enumerate().any(|(k, r)| k != at && same(&r.text, n)))?;
+    Some(format!("\"{}\"", words[..n].join(" ").replace('"', "'")))
+}
+
+/// The parts of `rows` that are in view (`seen`, see [`doc_view`]), as the first and last line of each run of lines in view without a
+/// line that is not between them. A sticky header and a fixed footer are in view on every scroll: they make a run of their own, and
+/// the lines between them that scrolled away, with a handle or without, are in no run. A line that cannot be told from another by
+/// its words does not end a run: the run then ends at the next line inside it that can.
+pub fn on_screen(rows: &[ViewRow], seen: &[bool]) -> Vec<(RunEnd, RunEnd)> {
+    let end = |at: usize| rows[at].key.map(|k| k.to_string()).or_else(|| called(rows, at));
     let mut out = Vec::new();
-    let mut run: Option<(u32, u32)> = None;
-    for k in rows.iter().filter_map(|r| r.key) {
-        if s.elems.get(&k).is_some_and(|e| !e.off) {
-            run = Some(run.map_or((k, k), |(a, _)| (a, k)));
-        } else if let Some(done) = run.take() {
-            out.push(done);
+    let mut at = 0;
+    while at < rows.len() {
+        let len = seen[at..].iter().take_while(|s| **s).count();
+        if let Some((from, first)) = (at..at + len).find_map(|i| Some((i, end(i)?)))
+            && let Some(last) = (from..at + len).rev().find_map(end)
+        {
+            out.push((first, last));
         }
+        at += len + 1;
     }
-    out.extend(run);
     out
 }
 
 /// The most runs of `on screen:` that a block writes out; the others are counted.
 const MAX_RUNS: usize = 12;
 
-/// `9, 76..112, 132`: what the `on screen:` line says (`no handles` if none).
-pub fn write_ranges(ranges: &[(u32, u32)]) -> String {
+/// `9, 76.."Read the whole text of", 132`: what the `on screen:` line says (`nothing listed` if there is no run).
+pub fn write_ranges(ranges: &[(RunEnd, RunEnd)]) -> String {
     if ranges.is_empty() {
-        return "no handles".to_owned();
+        return "nothing listed".to_owned();
     }
     let mut parts: Vec<String> =
-        ranges.iter().take(MAX_RUNS).map(|&(a, b)| if a == b { a.to_string() } else { format!("{a}..{b}") }).collect();
+        ranges.iter().take(MAX_RUNS).map(|(a, b)| if a == b { a.clone() } else { format!("{a}..{b}") }).collect();
     if ranges.len() > MAX_RUNS {
         parts.push(format!("+{} more runs", ranges.len() - MAX_RUNS));
     }
@@ -336,6 +357,11 @@ fn imitates_the_view(text: &str) -> bool {
 /// `with_off`: also the elements outside the viewport that the log remembers. Without it they are as good as absent: an option
 /// whose drop-down is one of them is a stray.
 fn rows_of(page: &Page, with_off: bool) -> Vec<ViewRow> {
+    rows_with_handles(page, with_off).into_iter().map(|(_, r)| r).collect()
+}
+
+/// [`rows_of`] with the handle of the element each line is written for, also of plain text.
+fn rows_with_handles(page: &Page, with_off: bool) -> Vec<(u32, ViewRow)> {
     let elems: Vec<(u32, &Elem)> = page.iter().filter(|(_, e)| with_off || !e.off).collect();
     let mut rows: Vec<Row<'_>> = Vec::with_capacity(elems.len());
     let mut at = 0;
@@ -451,7 +477,7 @@ fn rows_of(page: &Page, with_off: bool) -> Vec<ViewRow> {
     }
     rows.into_iter()
         .map(|r| {
-            if r.actionable {
+            let line = if r.actionable {
                 ViewRow { key: Some(r.handle), text: format!("{} {} {}", r.handle, r.role, r.text) }
             } else if is_heading(r.role) {
                 ViewRow { key: None, text: format!("# {}", r.text) }
@@ -462,7 +488,8 @@ fn rows_of(page: &Page, with_off: bool) -> Vec<ViewRow> {
                 ViewRow { key: None, text: format!("- {}", r.text) }
             } else {
                 ViewRow { key: None, text: r.text }
-            }
+            };
+            (r.handle, line)
         })
         .collect()
 }

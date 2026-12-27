@@ -7,7 +7,7 @@ use crate::governor::{Governor, Level, Plan};
 use crate::history::{History, StepRecord};
 use crate::log::{CacheTerms, append_is_cheaper, diff};
 use crate::observe::{
-    Observation, Snapshot, ViewRow, doc_rows, observe, on_screen, render_compact, render_full, same_screen,
+    Observation, RunEnd, Snapshot, ViewRow, doc_view, observe, on_screen, render_compact, render_full, same_screen,
     screen_rows, write_ranges,
 };
 use crate::prompt::{CachePlan, Parts, Prompt, assemble};
@@ -167,7 +167,7 @@ fn piece(r: &ViewRow) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Screen {
     /// Every run of lines that is in view (a header, a footer and what lies between them are not one run).
-    ranges: Vec<(u32, u32)>,
+    ranges: Vec<(RunEnd, RunEnd)>,
     below: u32,
 }
 
@@ -312,8 +312,8 @@ impl ContextEngine {
     /// order, whether it is on screen or not. Scrolling adds lines and says where the viewport is; it removes none.
     fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt, cut: bool) -> bool {
         let snap = &input.snapshot;
-        let rows = doc_rows(snap);
-        let screen = Screen { ranges: on_screen(snap, &rows), below: snap.more_below };
+        let (rows, seen) = doc_view(snap);
+        let screen = Screen { ranges: on_screen(&rows, &seen), below: snap.more_below };
         let restart_block = |this: &mut Self| {
             this.restart_log = false;
             // a new log starts from what is on screen
@@ -379,7 +379,7 @@ impl ContextEngine {
                 (NOTE_CHANGED, "@=: these lines changed where they stand"),
                 (NOTE_REGION, "@A..B: the lines between handle A and handle B are now these"),
                 (NOTE_ADDED, "@+: added after the last line"),
-                (NOTE_SCREEN, "on screen: the handles in view; lines scrolled off stay valid"),
+                (NOTE_SCREEN, "on screen: first..last line of each part in view; lines scrolled off stay valid"),
             ] {
                 if new & bit != 0 {
                     words.push(text);

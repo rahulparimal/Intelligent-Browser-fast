@@ -552,3 +552,55 @@ async fn c134_the_text_of_a_dialog_in_a_note_writes_no_line_of_the_prompt() {
         assert_eq!(tail.lines().find(forged), None, "{}:\n{tail}", m.0);
     }
 }
+
+/// C133 (and C120): an article between a sticky header and a fixed footer: what the block says is in view is what is in view, for
+/// plain text too, and it changes when the page is scrolled.
+#[tokio::test(flavor = "multi_thread")]
+async fn c133_on_screen_does_not_cover_plain_text_that_was_scrolled_away() {
+    let Some((_b, p)) = browser().await else { return };
+    let mid: String = (0..40)
+        .map(|i| {
+            let t = if i % 2 == 0 { "p" } else { "section" };
+            format!("<{t} style=\"height:80px;margin:0\">Paragraph number {i} of a long article</{t}>")
+        })
+        .collect();
+    // many links, so that a block costs less than the page
+    let names = [
+        "Home page",
+        "News of today",
+        "Sport results",
+        "Weather map",
+        "Business desk",
+        "Opinion pieces",
+        "Travel guides",
+    ];
+    let nav: String = (0..42).map(|i| format!("<a href=/x{i}>{} {i}</a> ", names[i % 7])).collect();
+    let body = format!(
+        "<header style=\"position:sticky;top:0;background:#fff\">{nav}</header>{mid}<footer style=\"position:fixed;bottom:0\"><a href=/y>Help centre</a></footer>"
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    p.navigate("about:blank").await.unwrap();
+    let u = format!("{base}/p");
+    let (_, q, _) = plain(p.clone(), MODES[2], "t", true, move |_, n| match n {
+        0 => go(&u),
+        1..=2 => scroll("down"),
+        _ => done(),
+    })
+    .await;
+    let real = p
+        .evaluate("[...document.querySelectorAll('p,section')].filter(b=>{const r=b.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight}).map(b=>b.textContent.split(' ')[2]).join(' ')")
+        .await
+        .unwrap();
+    let real: Vec<u32> = real.as_str().unwrap().split(' ').map(|n| n.parse().unwrap()).collect();
+    let last = q.last().unwrap();
+    assert!(last.prompt.blocks.len() >= 3, "the log was appended to: {:?}", last.prompt.blocks);
+    let lines: Vec<&str> = last.prompt.tail.lines().filter(|l| l.starts_with("on screen: ")).collect();
+    assert!(lines.len() >= 2 && lines[0] != lines[1], "each scroll says where the page is now: {lines:?}");
+    let line = lines.last().unwrap();
+    let num = |after: &str| -> u32 {
+        let i = line.find(after).unwrap_or_else(|| panic!("{line}")) + after.len();
+        line[i..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    assert_eq!(num("\"Paragraph number "), real[0], "the first paragraph in view: {line}");
+    assert!(line.contains(", \"Paragraph number"), "the header is a run of its own: {line}");
+}
