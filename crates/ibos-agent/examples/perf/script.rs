@@ -71,6 +71,10 @@ fn current_lines(tail: &str) -> Vec<String> {
     enum At {
         Page,
         Skip,
+        /// `@=`: the lines that follow replace the ones with the same handle.
+        Changed,
+        /// `@+`: the lines that follow are added at the end.
+        Added,
         Region(usize),
     }
     let key = |l: &str| l.split(' ').next().and_then(|w| w.parse::<u32>().ok());
@@ -89,6 +93,10 @@ fn current_lines(tail: &str) -> Vec<String> {
         } else if !seen_page {
         } else if outcome(l) || l.starts_with("page changed") || l.starts_with("page unchanged") {
             at = At::Skip;
+        } else if l == "@=" {
+            at = At::Changed;
+        } else if l == "@+" {
+            at = At::Added;
         } else if let Some((a, b)) = l.strip_prefix('@').and_then(|r| r.trim_end_matches(" (none)").split_once("..")) {
             let find = |h: &str| rows.iter().position(|r| key(r).is_some_and(|k| k.to_string() == h));
             let from = if a == "start" { 0 } else { find(a).unwrap_or_else(|| panic!("missing anchor {a}")) + 1 };
@@ -98,7 +106,15 @@ fn current_lines(tail: &str) -> Vec<String> {
             at = At::Region(from);
         } else {
             match at {
-                At::Page => rows.push(l.to_owned()),
+                At::Page | At::Added => rows.push(l.to_owned()),
+                At::Changed => {
+                    let k = key(l).unwrap_or_else(|| panic!("a changed line without a handle: {l}"));
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| key(r) == Some(k))
+                        .unwrap_or_else(|| panic!("a changed line that is not on the page: {l}"));
+                    l.clone_into(row);
+                }
                 At::Region(i) => {
                     rows.insert(i, l.to_owned());
                     at = At::Region(i + 1);

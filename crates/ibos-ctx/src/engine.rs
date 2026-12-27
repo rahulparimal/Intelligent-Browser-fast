@@ -123,8 +123,8 @@ struct LogState {
     cut: bool,
     /// The first and last handle on screen and how much lies below, as the model was last told.
     screen: Screen,
-    /// The first block that is appended explains the notation; later ones only use it.
-    explained: bool,
+    /// The notations a block of this log has explained already (`NOTE_*`): each is explained the first time it is used.
+    explained: u8,
 }
 
 /// Where the viewport is on the cumulative page.
@@ -134,8 +134,14 @@ struct Screen {
     below: u32,
 }
 
+/// The notations of a block, for the one line that says what each means.
+const NOTE_CHANGED: u8 = 1;
+const NOTE_REGION: u8 = 2;
+const NOTE_ADDED: u8 = 4;
+const NOTE_SCREEN: u8 = 8;
+
 /// A log restarts after this many appended blocks, or when its blocks add up to this many tokens.
-const MAX_APPENDED_BLOCKS: usize = 8;
+const MAX_APPENDED_BLOCKS: usize = 24;
 const MAX_LOG_TOKENS: usize = 12_000;
 
 impl std::fmt::Debug for ContextEngine {
@@ -283,7 +289,7 @@ impl ContextEngine {
                 appended: 0,
                 cut,
                 screen,
-                explained: false,
+                explained: 0,
             });
             false
         };
@@ -305,20 +311,43 @@ impl ContextEngine {
             block.push('\n');
         }
         let moved = screen != log.screen;
+        let mut explained_now = 0;
         if delta.is_empty() && !moved {
             block.push_str("page unchanged since your last action");
         } else {
-            // the first block that changes the page explains the notation; later blocks only use it
-            block.push_str(if log.explained {
-                "page changed\n"
-            } else {
-                "page changed (@A..B: the lines between handle A and handle B are now these; lines scrolled off stay valid; on screen: the handles in view)\n"
-            });
+            // each notation is explained when it is first used in this log (a small page pays for the one it needs)
+            let used = (u8::from(!delta.changed.is_empty()) * NOTE_CHANGED)
+                | (u8::from(!delta.regions.is_empty()) * NOTE_REGION)
+                | (u8::from(!delta.added.is_empty()) * NOTE_ADDED)
+                | (u8::from(moved) * NOTE_SCREEN);
+            let new = used & !log.explained;
+            let mut words: Vec<&str> = Vec::new();
+            for (bit, text) in [
+                (NOTE_CHANGED, "@=: these lines changed where they stand"),
+                (NOTE_REGION, "@A..B: the lines between handle A and handle B are now these"),
+                (NOTE_ADDED, "@+: added after the last line"),
+                (NOTE_SCREEN, "on screen: the handles in view; lines scrolled off stay valid"),
+            ] {
+                if new & bit != 0 {
+                    words.push(text);
+                }
+            }
+            block.push_str("page changed");
+            if !words.is_empty() {
+                block.push_str(" (");
+                block.push_str(&words.join("; "));
+                block.push(')');
+            }
+            block.push('\n');
+            explained_now = used;
             block.push_str(&delta.render());
             if moved {
                 use std::fmt::Write as _;
-                if let Some((a, b)) = screen.range {
-                    let _ = write!(block, "on screen: {a}..{b}");
+                match screen.range {
+                    Some((a, b)) => {
+                        let _ = write!(block, "on screen: {a}..{b}");
+                    }
+                    None => block.push_str("on screen: no handles"),
                 }
                 let _ = write!(block, " (+{} more below)", screen.below);
             }
@@ -337,7 +366,7 @@ impl ContextEngine {
         }
         let last_n = self.history.last_n();
         if let Some(log) = self.log.as_mut() {
-            log.explained |= !delta.is_empty() || moved;
+            log.explained |= explained_now;
             log.block_tokens.push(delta_tokens);
             log.blocks.push(block);
             log.rows = rows;
@@ -593,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn the_log_restarts_on_a_new_address_a_new_private_label_and_after_eight_blocks() {
+    fn the_log_restarts_on_a_new_address_a_new_private_label_and_after_24_blocks() {
         let mut e = log_engine(CLAUDE);
         step(&mut e, 1, snap("u", 60, None));
         assert_eq!(step(&mut e, 2, snap("u2", 60, None)).prompt.blocks.len(), 1, "new address");
@@ -602,15 +631,12 @@ mod tests {
         let b = step(&mut e, 4, snap("u2", 60, Some("b")));
         assert_eq!(b.prompt.blocks.len(), 1, "a private label was used: no earlier block is sent again");
         assert!(!b.prompt.tail.contains("page changed"));
-        for n in 5..=12 {
+        for n in 5..=28 {
             let want = (n - 4) as usize + 1;
             let got = step(&mut e, n, snap("u2", 60, Some(&format!("v{n}")))).prompt.blocks.len();
-            assert_eq!(got, want.min(9), "step {n}");
-            if want > 8 {
-                break;
-            }
+            assert_eq!(got, want, "step {n}");
         }
-        assert_eq!(step(&mut e, 13, snap("u2", 60, Some("v13"))).prompt.blocks.len(), 1, "after eight appended blocks");
+        assert_eq!(step(&mut e, 29, snap("u2", 60, Some("v29"))).prompt.blocks.len(), 1, "after 24 appended blocks");
     }
 
     #[test]

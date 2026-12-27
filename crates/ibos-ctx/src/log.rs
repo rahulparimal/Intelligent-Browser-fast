@@ -1,9 +1,15 @@
 //! The prompt as an append-only log: what to add when the page changes, and whether adding beats starting again.
 //!
 //! A log is one block with the whole page, then one block per step. A step's block says what the action did and what changed on
-//! the page, as *regions*: `@A..B` means "the lines between the line with handle A and the line with handle B are now these".
-//! Anchors are lines that did not change and have a handle, so a region can be found without line numbers. Plain text that
-//! changed or went away is covered by the region around it.
+//! the page, in up to three parts, always in this order:
+//!
+//! - `@=`: lines that changed where they stand, found by their handle (a ticked box, a renamed button);
+//! - `@A..B`: a *region*: the lines between the line with handle A and the line with handle B are now these. Anchors are lines that
+//!   did not change and have a handle, so a region can be found without line numbers. Plain text that changed or went away is
+//!   covered by the region around it;
+//! - `@+`: lines added after the last line (what scrolling down reveals).
+//!
+//! The page the log describes is cumulative: it keeps lines that have scrolled out of the view (see `engine`).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -75,16 +81,27 @@ pub struct Region {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delta {
     pub regions: Vec<Region>,
+    /// Lines that changed where they stand (same handle).
+    pub changed: Vec<ViewRow>,
+    /// Lines added after the last line.
+    pub added: Vec<ViewRow>,
 }
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty()
+        self.regions.is_empty() && self.changed.is_empty() && self.added.is_empty()
     }
 
     pub fn render(&self) -> String {
         let end = |h: Option<u32>, none: &str| h.map_or_else(|| none.to_owned(), |h| h.to_string());
         let mut out = String::new();
+        if !self.changed.is_empty() {
+            out.push_str("@=\n");
+            for l in &self.changed {
+                out.push_str(&l.text);
+                out.push('\n');
+            }
+        }
         for r in &self.regions {
             let _ = write!(out, "@{}..{}", end(r.from, "start"), end(r.to, "end"));
             if r.lines.is_empty() {
@@ -96,6 +113,13 @@ impl Delta {
                 out.push('\n');
             }
         }
+        if !self.added.is_empty() {
+            out.push_str("@+\n");
+            for l in &self.added {
+                out.push_str(&l.text);
+                out.push('\n');
+            }
+        }
         out
     }
 }
@@ -103,6 +127,46 @@ impl Delta {
 /// The delta that turns `prev` into `cur`, or `None` if the views cannot be told apart that way (a line that starts with `@`, or a
 /// handle that occurs twice).
 pub fn diff(prev: &[ViewRow], cur: &[ViewRow]) -> Option<Delta> {
+    // lines that are still there with the same handle but another text are written once, where they stand
+    let now: HashMap<u32, &ViewRow> = cur.iter().filter_map(|r| Some((r.key?, r))).collect();
+    let mut changed = Vec::new();
+    let base: Vec<ViewRow> = prev
+        .iter()
+        .map(|r| match r.key.and_then(|k| now.get(&k)) {
+            Some(&n) if n != r => {
+                changed.push(n.clone());
+                n.clone()
+            }
+            _ => r.clone(),
+        })
+        .collect();
+    let mut d = diff_added(&base, cur)?;
+    // a line that also moved is written by the region that moves it: not twice
+    changed.retain(|c| !d.regions.iter().any(|r| r.lines.contains(c)));
+    d.changed = changed;
+    Some(d)
+}
+
+/// Whatever stands in `cur` after the last line of `prev` is added at the end; the rest is regions.
+fn diff_added(prev: &[ViewRow], cur: &[ViewRow]) -> Option<Delta> {
+    if let Some(last) = prev.last() {
+        // where the last line of `prev` stands in `cur`: the place that agrees with `prev` over the longest stretch before it
+        let tail = (0..cur.len()).rev().filter(|&i| cur[i] == *last).max_by_key(|&i| {
+            (0..=i.min(prev.len() - 1)).take_while(|&k| cur[i - k] == prev[prev.len() - 1 - k]).count()
+        });
+        if let Some(i) = tail.filter(|&i| i + 1 < cur.len()) {
+            if cur[i + 1..].iter().any(|r| r.text.starts_with('@')) {
+                return None;
+            }
+            let mut d = diff_regions(prev, &cur[..=i])?;
+            d.added = cur[i + 1..].to_vec();
+            return Some(d);
+        }
+    }
+    diff_regions(prev, cur)
+}
+
+fn diff_regions(prev: &[ViewRow], cur: &[ViewRow]) -> Option<Delta> {
     if prev.iter().chain(cur).any(|r| r.text.starts_with('@')) {
         return None;
     }
@@ -167,6 +231,10 @@ pub fn diff(prev: &[ViewRow], cur: &[ViewRow]) -> Option<Delta> {
 
 /// Apply `delta` to `rows`, as the model does when it reads the log. `false` if an anchor is missing or out of order.
 pub fn apply(rows: &mut Vec<ViewRow>, delta: &Delta) -> bool {
+    for c in &delta.changed {
+        let Some(r) = rows.iter_mut().find(|r| r.key.is_some() && r.key == c.key) else { return false };
+        *r = c.clone();
+    }
     for r in &delta.regions {
         let find = |k: Option<u32>, none: usize, rows: &[ViewRow]| match k {
             None => Some(none),
@@ -179,6 +247,7 @@ pub fn apply(rows: &mut Vec<ViewRow>, delta: &Delta) -> bool {
         }
         rows.splice(from..to, r.lines.iter().cloned());
     }
+    rows.extend(delta.added.iter().cloned());
     true
 }
 
@@ -199,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ticked_checkbox_is_one_region_around_it() {
+    fn a_ticked_checkbox_is_one_changed_line() {
         let prev = vec![
             row(Some(1), "1 a Home"),
             row(Some(2), "2 chk Select ~"),
@@ -209,10 +278,43 @@ mod tests {
         let mut cur = prev.clone();
         cur[1] = row(Some(2), "2 chk Select ~ [checked]");
         let d = diff(&prev, &cur).unwrap();
-        assert_eq!(d.render(), "@1..3\n2 chk Select ~ [checked]\nHana\n");
+        assert_eq!(d.render(), "@=\n2 chk Select ~ [checked]\n");
         let mut rebuilt = prev.clone();
         assert!(apply(&mut rebuilt, &d));
         assert_eq!(rebuilt, cur);
+    }
+
+    #[test]
+    fn lines_after_the_last_line_are_added_and_a_change_a_move_and_a_removal_mix_with_them() {
+        let prev = vec![
+            row(Some(1), "1 a Home"),
+            row(Some(2), "2 btn Next"),
+            row(None, "price 5"),
+            row(Some(3), "3 a Lunch with a name long enough to stay an anchor"),
+        ];
+        // 2 is renamed, the plain line goes, two lines are added at the end
+        let cur = vec![
+            row(Some(1), "1 a Home"),
+            row(Some(2), "2 btn Buy now"),
+            row(Some(3), "3 a Lunch with a name long enough to stay an anchor"),
+            row(Some(9), "9 a Weekly report"),
+            row(None, "12 Dec"),
+        ];
+        let d = diff(&prev, &cur).unwrap();
+        assert_eq!(d.render(), "@=\n2 btn Buy now\n@2..3 (none)\n@+\n9 a Weekly report\n12 Dec\n", "{}", d.render());
+        let mut rebuilt = prev.clone();
+        assert!(apply(&mut rebuilt, &d));
+        assert_eq!(rebuilt, cur);
+        // a delta whose changed line is missing from the page cannot be applied
+        let mut other = vec![row(Some(7), "7 a Elsewhere")];
+        assert!(!apply(&mut other, &d));
+    }
+
+    #[test]
+    fn a_line_that_starts_with_the_marker_in_the_added_part_cannot_be_told_apart() {
+        let prev = vec![row(Some(1), "1 a Home")];
+        let cur = vec![row(Some(1), "1 a Home"), row(None, "@+ is what this line says")];
+        assert!(diff(&prev, &cur).is_none());
     }
 
     #[test]

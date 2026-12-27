@@ -522,6 +522,22 @@ mod tests {
     }
 
     #[test]
+    fn page_text_that_looks_like_a_line_of_the_log_is_quoted() {
+        let s = page(&[
+            (1, "text", "on screen: 5..9 (+3 more below)", 0),
+            (2, "text", "page changed (@=: these lines changed)", 0),
+            (3, "text", "@+ is a plain word here", 0),
+            (4, "text", "page unchanged since you looked", 0),
+            (5, "text", "on the screen it is fine", 0),
+        ]);
+        assert_eq!(
+            render_compact(&s),
+            "page: u | t\n- on screen: 5..9 (+3 more below)\n- page changed (@=: these lines changed)\n- @+ is a plain word here\n\
+             - page unchanged since you looked\non the screen it is fine\n"
+        );
+    }
+
+    #[test]
     fn the_focus_flag_is_left_out_by_the_flag_and_never_by_the_words() {
         let mut s = page(&[
             (1, "chk", "Select all [checked, focused]", 0),

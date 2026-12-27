@@ -2,11 +2,11 @@
   "tasks": {
     "article": {
       "calls": 4,
-      "input_tokens": 4704
+      "input_tokens": 4566
     },
     "dash": {
       "calls": 4,
-      "input_tokens": 3794
+      "input_tokens": 3749
     },
     "form_batch": {
       "calls": 2,
@@ -18,7 +18,7 @@
     },
     "inbox": {
       "calls": 3,
-      "input_tokens": 4561
+      "input_tokens": 4416
     },
     "login": {
       "calls": 2,
@@ -26,7 +26,7 @@
     },
     "news": {
       "calls": 7,
-      "input_tokens": 10183
+      "input_tokens": 9902
     },
     "products": {
       "calls": 2,
@@ -34,15 +34,15 @@
     },
     "rustdoc": {
       "calls": 5,
-      "input_tokens": 4724
+      "input_tokens": 4688
     },
     "shop": {
       "calls": 9,
-      "input_tokens": 17579
+      "input_tokens": 17539
     }
   },
   "total": {
     "calls": 40,
-    "input_tokens": 48532
+    "input_tokens": 47847
   }
 }
