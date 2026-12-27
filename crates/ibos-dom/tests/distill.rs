@@ -161,6 +161,45 @@ fn states_values_and_levels_are_reported() {
 }
 
 #[test]
+fn an_option_knows_whether_its_dropdown_is_the_browsers_own_and_focus_is_a_flag() {
+    let tree = [
+        root(&[1, 4, 6]),
+        n(1, "combobox", "Country", &[2, 3]).prop("hasPopup", json!("menu")),
+        n(2, "option", "Norway", &[]),
+        n(3, "option", "Peru", &[]),
+        n(4, "listbox", "Colours", &[5]),
+        n(5, "option", "Red", &[]),
+        n(6, "button", "Go", &[]).prop("focused", json!(true)),
+    ];
+    let d = run(&ax(&tree), None, &DistillOptions::default());
+    let e = |h: u32| d.snapshot.elems.get(&h).unwrap_or_else(|| panic!("no element {h}"));
+    assert!(e(101).native && e(102).native && e(103).native, "a browser drop-down and its options");
+    assert!(!e(105).native, "the option of a list box is an element of the page");
+    assert!(e(106).focused && e(106).text.contains("focused"), "{:?}", e(106));
+    assert!(!e(101).focused);
+}
+
+#[test]
+fn the_cells_of_a_table_row_that_is_one_line_are_not_listed_again() {
+    let tree = [
+        root(&[1]),
+        n(1, "table", "", &[2, 3]),
+        n(2, "row", "", &[4, 5]),
+        n(3, "row", "", &[6, 7]),
+        n(4, "cell", "", &[8]),
+        n(5, "cell", "", &[9]),
+        n(6, "cell", "", &[10]),
+        n(7, "cell", "", &[11]),
+        n(8, "StaticText", "Region", &[]),
+        n(9, "StaticText", "Owner", &[]),
+        n(10, "StaticText", "vintage", &[]),
+        n(11, "StaticText", "blanket", &[]),
+    ];
+    let d = run(&ax(&tree), None, &DistillOptions::default());
+    assert_eq!(lines(&d), ["[102]<text> Region | Owner", "[103]<text> vintage | blanket"]);
+}
+
+#[test]
 fn long_text_and_names_are_truncated_with_an_ellipsis() {
     let long = "word ".repeat(200);
     let tree = [root(&[1, 2]), n(1, "button", &long, &[]), n(2, "StaticText", &long, &[])];

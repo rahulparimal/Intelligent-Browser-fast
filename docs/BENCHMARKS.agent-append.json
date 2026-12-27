@@ -6,23 +6,23 @@
     },
     "dash": {
       "calls": 5,
-      "input_tokens": 5957
+      "input_tokens": 4172
     },
     "form_batch": {
       "calls": 3,
-      "input_tokens": 870
+      "input_tokens": 867
     },
     "form_single": {
       "calls": 5,
-      "input_tokens": 1545
+      "input_tokens": 1538
     },
     "inbox": {
       "calls": 11,
-      "input_tokens": 14490
+      "input_tokens": 13992
     },
     "login": {
       "calls": 3,
-      "input_tokens": 755
+      "input_tokens": 753
     },
     "news": {
       "calls": 8,
@@ -38,11 +38,11 @@
     },
     "shop": {
       "calls": 10,
-      "input_tokens": 19897
+      "input_tokens": 19306
     }
   },
   "total": {
     "calls": 59,
-    "input_tokens": 64990
+    "input_tokens": 62104
   }
 }

@@ -16,10 +16,14 @@ pub struct Elem {
     /// Where a click goes: a hash of the address of a link, or of the link around an image or a heading (0 if unknown). Two things
     /// the page acts on are one line in the compact view only if it is the same.
     pub target: u64,
-    /// A drop-down the browser draws itself, whose options can be chosen by name with `select`.
+    /// A drop-down the browser draws itself, whose options can be chosen by name with `select`. For an option: it belongs to one
+    /// (not to an ARIA list box or combobox); such an option is written only next to its drop-down.
     pub native: bool,
     /// An option: the handle of the drop-down or list it belongs to (0 if unknown).
     pub owner: u32,
+    /// The element has the keyboard focus. The state is also at the end of `text`; the compact view leaves it out because it moves
+    /// with every click and never helps to choose a target. Decided from this flag, never from the words of the text.
+    pub focused: bool,
 }
 
 impl Elem {
@@ -162,6 +166,17 @@ fn withheld(text: &str) -> bool {
     text.contains("[hidden]") || text.contains("[private")
 }
 
+/// `text` of `e` as the compact view writes it: without the `focused` flag of its state group. Only an element that really has the
+/// focus is touched, and only the group of flags at the very end, so page text that says `[focused]` is never changed.
+fn shown_text(e: &Elem) -> String {
+    if !e.focused {
+        return e.text.clone();
+    }
+    let Some(i) = e.text.rfind(" [").filter(|_| e.text.ends_with(']')) else { return e.text.clone() };
+    let flags: Vec<&str> = e.text[i + 2..e.text.len() - 1].split(", ").filter(|f| *f != "focused").collect();
+    if flags.is_empty() { e.text[..i].to_owned() } else { format!("{} [{}]", &e.text[..i], flags.join(", ")) }
+}
+
 /// One line of the compact view before it is written.
 struct Row<'a> {
     handle: u32,
@@ -266,6 +281,11 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
     let mut at = 0;
     while at < elems.len() {
         let (handle, e) = elems[at];
+        // an option of the browser's own drop-down whose drop-down is not in the view (it is out of the viewport) is no line
+        if e.role == "option" && e.native && page.get(&e.owner).is_none() {
+            at += 1;
+            continue;
+        }
         let passive = !e.click && (e.role == "text" || e.role == "img" || is_heading(&e.role));
         // fold the options that follow a drop-down into it
         // (only the browser's own drop-down, and only its own options: the options of an ARIA combobox, of a list box or of a
@@ -292,7 +312,7 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
                 rows.push(Row {
                     handle,
                     role: &e.role,
-                    text: format!("{} {{{}}}", e.text, listed),
+                    text: format!("{} {{{}}}", shown_text(e), listed),
                     block: e.block,
                     actionable: true,
                 });
@@ -335,7 +355,7 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
                 rows.push(Row {
                     handle: pick_handle,
                     role: &pe.role,
-                    text: pe.text.clone(),
+                    text: shown_text(pe),
                     block: pe.block,
                     actionable,
                 });
@@ -343,7 +363,7 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
                 continue;
             }
         }
-        rows.push(Row { handle, role: &e.role, text: e.text.clone(), block: e.block, actionable: !passive });
+        rows.push(Row { handle, role: &e.role, text: shown_text(e), block: e.block, actionable: !passive });
         at += 1;
     }
     // `~` for words another line of the same row prints in full (10 characters or more in a row). A line that others rely on for
@@ -439,6 +459,57 @@ mod tests {
                 .collect(),
             more_below: 0,
         }
+    }
+
+    fn option(owner: u32, text: &str, native: bool) -> Elem {
+        Elem { role: "option".into(), text: text.into(), owner, native, ..Elem::default() }
+    }
+
+    #[test]
+    fn the_options_of_a_browser_dropdown_that_is_not_in_the_view_are_not_written() {
+        // the drop-down (handle 5) was scrolled out of the view; its options have no position and stayed
+        let mut s = page(&[(1, "btn", "Buy", 0)]);
+        s.elems.insert(6, option(5, "All", true));
+        s.elems.insert(7, option(5, "Open", true));
+        assert_eq!(render_compact(&s), "page: u | t\n1 btn Buy\n");
+        // with the drop-down in the view they are folded into it, as before
+        let mut s = page(&[(5, "select", "Filter", 0)]);
+        s.elems.get_mut(&5).unwrap().native = true;
+        s.elems.insert(6, option(5, "All", true));
+        s.elems.insert(7, option(5, "Open", true));
+        assert_eq!(render_compact(&s), "page: u | t\n5 select Filter {All | Open}\n");
+    }
+
+    #[test]
+    fn the_options_of_an_aria_list_box_keep_their_lines_even_when_the_box_is_not_listed() {
+        let mut s = page(&[(1, "btn", "Buy", 0)]);
+        s.elems.insert(6, option(5, "Red [selected]", false));
+        s.elems.insert(7, option(5, "Blue", false));
+        assert_eq!(render_compact(&s), "page: u | t\n1 btn Buy\n6 option Red [selected]\n7 option Blue\n");
+    }
+
+    #[test]
+    fn the_focus_flag_is_left_out_by_the_flag_and_never_by_the_words() {
+        let mut s = page(&[
+            (1, "chk", "Select all [checked, focused]", 0),
+            (2, "input", "Search [focused]", 0),
+            (3, "btn", "Go [expanded, focused, pressed]", 0),
+            // the page itself says `[focused]`: the element is not focused, so nothing is taken out
+            (4, "btn", "Mark [focused]", 0),
+            (5, "text", "Press [focused] to see", 0),
+            // focused, and the name ends the same way the flags do: only the flags are touched
+            (6, "btn", "Tab [focused] [focused]", 0),
+        ]);
+        for h in [1, 2, 3, 6] {
+            s.elems.get_mut(&h).unwrap().focused = true;
+        }
+        assert_eq!(
+            render_compact(&s),
+            "page: u | t\n1 chk Select all [checked]\n2 input Search\n3 btn Go [expanded, pressed]\n\
+             4 btn Mark [focused]\nPress [focused] to see\n6 btn Tab [focused]\n"
+        );
+        // the canonical text, which the guard reads, still has the state
+        assert!(s.elems.get(&2).unwrap().text.contains("focused"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
     },
     "dash": {
       "calls": 5,
-      "input_tokens": 6268
+      "input_tokens": 3955
     },
     "form_batch": {
       "calls": 3,
@@ -34,15 +34,15 @@
     },
     "rustdoc": {
       "calls": 6,
-      "input_tokens": 4788
+      "input_tokens": 4780
     },
     "shop": {
       "calls": 10,
-      "input_tokens": 18249
+      "input_tokens": 18254
     }
   },
   "total": {
     "calls": 59,
-    "input_tokens": 72837
+    "input_tokens": 70521
   }
 }

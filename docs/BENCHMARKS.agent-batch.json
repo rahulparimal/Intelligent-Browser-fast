@@ -6,23 +6,23 @@
     },
     "dash": {
       "calls": 4,
-      "input_tokens": 5821
+      "input_tokens": 4036
     },
     "form_batch": {
       "calls": 2,
-      "input_tokens": 699
+      "input_tokens": 696
     },
     "form_single": {
       "calls": 2,
-      "input_tokens": 699
+      "input_tokens": 696
     },
     "inbox": {
       "calls": 3,
-      "input_tokens": 4541
+      "input_tokens": 4526
     },
     "login": {
       "calls": 2,
-      "input_tokens": 585
+      "input_tokens": 583
     },
     "news": {
       "calls": 7,
@@ -34,15 +34,15 @@
     },
     "rustdoc": {
       "calls": 5,
-      "input_tokens": 4623
+      "input_tokens": 4738
     },
     "shop": {
       "calls": 9,
-      "input_tokens": 19826
+      "input_tokens": 19235
     }
   },
   "total": {
     "calls": 40,
-    "input_tokens": 53011
+    "input_tokens": 50727
   }
 }

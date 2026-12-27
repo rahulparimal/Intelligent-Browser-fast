@@ -101,8 +101,10 @@ struct Cand {
     block: u32,
     /// A link: a hash of where it goes. 0 for anything else, or a link without an address.
     target: u64,
-    /// A drop-down the browser draws itself (the `select` action works on it).
+    /// A drop-down the browser draws itself (the `select` action works on it), or an option of one.
     native: bool,
+    /// The element has the keyboard focus.
+    focused: bool,
     /// An option: the backend id of the drop-down or list it belongs to.
     owner: u32,
     /// Plain text that was cut at the limit: it gets a handle, for `more`.
@@ -111,7 +113,7 @@ struct Cand {
 
 impl Cand {
     fn new(backend: i64, role: String, text: String, rect: Option<Rect>, block: u32) -> Self {
-        Self { backend, role, text, rect, block, target: 0, native: false, owner: 0, clipped: false }
+        Self { backend, role, text, rect, block, target: 0, native: false, focused: false, owner: 0, clipped: false }
     }
 }
 
@@ -183,6 +185,14 @@ fn emit_kind(n: &AxNode<'_>, class: Class) -> Option<Kind> {
         Class::Image => (!n.name().trim().is_empty()).then_some(Kind::Image),
         _ => None,
     }
+}
+
+/// `hasPopup: menu` and not editable: the browser's own drop-down. An ARIA combobox (a text field with a list of its own) is not,
+/// and neither is a list box: their options are elements of the page.
+fn native_dropdown(n: &AxNode<'_>, class: Class) -> bool {
+    matches!(class, Class::Interactive("select"))
+        && n.prop("editable").is_none()
+        && (n.role() != "combobox" || n.prop_str("hasPopup") == Some("menu"))
 }
 
 fn state_flags(n: &AxNode<'_>) -> String {
@@ -392,7 +402,10 @@ pub fn distill(
                         let line = rclip(&cells.join(" | "), opts.max_text_chars, opts);
                         cands.push(Cand::new(n.backend.unwrap_or(-1), "text".into(), line, rect, block));
                         block += 1;
-                        mark_visited(i, &kids, &mut visited);
+                        // `i` is visited already, so its cells are marked one by one (marking `i` would stop at once)
+                        for &cell in kids[i] {
+                            mark_visited(cell, &kids, &mut visited);
+                        }
                         continue;
                     }
                     match (class[i], kind[i]) {
@@ -414,6 +427,7 @@ pub fn distill(
                             flush(&mut run, &mut cands);
                             if let (Some((role, text)), Some(backend)) = (describe(n, c, opts), n.backend) {
                                 let mut cand = Cand::new(backend, role, text, rect, block);
+                                cand.focused = matches!(c, Class::Interactive(_)) && n.flag("focused");
                                 match c {
                                     Class::Interactive("a") => {
                                         cand.target = n.prop("url").map_or(0, |u| fnv(unquote(u)));
@@ -421,8 +435,7 @@ pub fn distill(
                                     Class::Interactive("select") => {
                                         // `hasPopup: menu` and not editable: the browser's own drop-down. An ARIA combobox (a text
                                         // field with a list of its own) is not, and its options are elements of the page.
-                                        cand.native = n.prop("editable").is_none()
-                                            && (n.role() != "combobox" || n.prop_str("hasPopup") == Some("menu"));
+                                        cand.native = native_dropdown(n, c);
                                     }
                                     Class::Image | Class::Heading => {
                                         // an image or a heading inside a link goes where the link goes
@@ -446,6 +459,8 @@ pub fn distill(
                                             if owns {
                                                 cand.owner =
                                                     nodes[up].backend.and_then(|b| u32::try_from(b).ok()).unwrap_or(0);
+                                                // only the browser's own drop-down: not an ARIA list box, combobox or multiple select
+                                                cand.native = native_dropdown(&nodes[up], class[up]);
                                                 break;
                                             }
                                             up = parent[up];
@@ -573,6 +588,7 @@ pub fn distill(
                     target: c.target,
                     native: c.native,
                     owner: c.owner,
+                    focused: c.focused,
                 },
             );
         }
