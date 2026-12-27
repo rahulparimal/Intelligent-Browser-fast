@@ -3,3 +3,5 @@
 dhat-heap.json
 /dist
 .claude/
+__pycache__/
+*.pyc
