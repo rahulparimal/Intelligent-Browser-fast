@@ -219,6 +219,7 @@ pub(crate) async fn ask(cfg: &Settings, question: &str, hits: &[Hit], route: Rou
         prompt: build_prompt(question, hits),
         max_tokens: 1024,
         temperature: 0.0,
+        effort: None,
     };
     let resp = client(cfg, 2)?.chat(&req).await.map_err(|e| friendly(&e, cfg, quiet))?;
     let (text, mut warnings) = check_citations(&resp.text, hits.len());
@@ -236,7 +237,7 @@ pub(crate) async fn ask(cfg: &Settings, question: &str, hits: &[Hit], route: Rou
 /// One tiny request to verify endpoint, model and key.
 pub(crate) async fn test_connection(cfg: &Settings) -> Result<String, String> {
     let prompt = Prompt { tail: "Reply with the single word: ok".into(), ..Prompt::default() };
-    let req = ChatRequest { model: cfg.llm_model.clone(), prompt, max_tokens: 5, temperature: 0.0 };
+    let req = ChatRequest { model: cfg.llm_model.clone(), prompt, max_tokens: 5, temperature: 0.0, effort: None };
     match client(cfg, 1)?.chat(&req).await {
         Ok(resp) => {
             Ok(format!("Connected. Model replied: {:?}", resp.text.trim().chars().take(40).collect::<String>()))

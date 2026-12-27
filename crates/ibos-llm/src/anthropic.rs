@@ -154,7 +154,7 @@ mod tests {
             history: "h",
             observation: "o",
         });
-        ChatRequest { model: "m".into(), prompt, max_tokens: 100, temperature: 0.0 }
+        ChatRequest { model: "m".into(), prompt, max_tokens: 100, temperature: 0.0, effort: None }
     }
 
     #[test]

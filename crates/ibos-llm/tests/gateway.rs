@@ -64,7 +64,7 @@ fn request() -> ChatRequest {
         history: "",
         observation: "page",
     });
-    ChatRequest { model: "test-model".into(), prompt, max_tokens: 64, temperature: 0.0 }
+    ChatRequest { model: "test-model".into(), prompt, max_tokens: 64, temperature: 0.0, effort: None }
 }
 
 fn fast() -> RetryPolicy {
@@ -140,4 +140,40 @@ async fn scripted_llm_replays_and_records() {
     assert_eq!(s.chat(&request()).await.unwrap().text, "two");
     assert!(matches!(s.chat(&request()).await, Err(LlmError::ScriptExhausted)));
     assert_eq!(s.requests().len(), 3);
+}
+
+/// A server that does not know `reasoning_effort`: it answers 400 once, and the client asks again without the parameter.
+#[tokio::test]
+async fn a_refused_reasoning_effort_is_dropped_and_the_request_retried_once() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let s2 = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(b): Json<Value>| {
+            let s = s2.clone();
+            async move {
+                s.lock().unwrap().push(b.clone());
+                if b.get("reasoning_effort").is_some() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}})),
+                    );
+                }
+                (StatusCode::OK, Json(json!({"choices": [{"message": {"content": "ok"}}]})))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let c = OpenAiCompat::new(&base, Some("k".into()), Duration::from_secs(5)).unwrap();
+    let mut req = request();
+    req.model = "gpt-6.2-sol".into();
+    req.effort = Some(ibos_llm::Effort::High);
+    assert_eq!(c.chat(&req).await.unwrap().text, "ok");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one refused attempt, one retry");
+    assert_eq!(seen[0]["reasoning_effort"], "high");
+    assert!(seen[1].get("reasoning_effort").is_none());
+    assert_eq!(seen[1]["model"], "gpt-6.2-sol");
 }

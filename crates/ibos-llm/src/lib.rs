@@ -11,6 +11,7 @@ pub mod net;
 mod openai;
 mod profile;
 mod retry;
+pub mod route;
 mod scripted;
 
 use async_trait::async_trait;
@@ -30,6 +31,39 @@ pub struct ChatRequest {
     pub prompt: Prompt,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// Reasoning effort, for providers that take one. `None` sends nothing. The OpenAI client sends it only to model names that
+    /// are known to reason, and drops it once if the server refuses it.
+    pub effort: Option<Effort>,
+}
+
+/// How hard a reasoning model is asked to think (`reasoning_effort` in the OpenAI API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// `low`, `medium` or `high`, in any letter case.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
 }
 
 /// What came back.

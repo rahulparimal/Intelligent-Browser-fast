@@ -65,16 +65,24 @@ impl OpenAiCompat {
 
     #[cfg(test)]
     pub(crate) fn body(req: &ChatRequest) -> Value {
-        Self::body_for(req, reasoning_model(&req.model))
+        Self::body_for(req, reasoning_model(&req.model), true)
     }
 
     /// The request body. A reasoning model (o-series, gpt-5) takes `max_completion_tokens`, which also covers the tokens it thinks
     /// with, and refuses `temperature`; every other server gets `max_tokens` and `temperature`, which all of them accept.
-    fn body_for(req: &ChatRequest, reasoning: bool) -> Value {
+    ///
+    /// `reasoning_effort` is added only when the request has an effort, the form is the reasoning one (so the model name is one that
+    /// reasons) and `with_effort` is set; a server that refuses it is asked again without it.
+    fn body_for(req: &ChatRequest, reasoning: bool, with_effort: bool) -> Value {
         let messages = req.prompt.to_openai();
         if reasoning {
             // thinking counts towards the limit: leave room for it, or the reply is cut off before it starts
-            json!({"model": req.model, "messages": messages, "max_completion_tokens": req.max_tokens.max(2048)})
+            let mut b =
+                json!({"model": req.model, "messages": messages, "max_completion_tokens": req.max_tokens.max(2048)});
+            if let Some(e) = req.effort.filter(|_| with_effort) {
+                b["reasoning_effort"] = json!(e.as_str());
+            }
+            b
         } else {
             json!({"model": req.model, "messages": messages, "max_tokens": req.max_tokens, "temperature": req.temperature})
         }
@@ -107,20 +115,29 @@ impl OpenAiCompat {
 impl Llm for OpenAiCompat {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
         let reasoning = reasoning_model(&req.model);
-        match self.chat_with(req, reasoning).await {
-            // a server that does not know the form chosen for this model name (a new model, a proxy that renames models) is asked
-            // once more with the other form
-            Err(LlmError::Http { status, body }) if parameter_refused(status, &body, reasoning) => {
-                self.chat_with(req, !reasoning).await
+        let mut with_effort = req.effort.is_some() && reasoning;
+        let mut flipped = false;
+        loop {
+            match self.chat_with(req, reasoning != flipped, with_effort).await {
+                // the server does not take `reasoning_effort` (a model that does not reason, a proxy): once more without it
+                Err(LlmError::Http { status, body }) if with_effort && effort_refused(status, &body) => {
+                    with_effort = false;
+                }
+                // a server that does not know the form chosen for this model name (a new model, a proxy that renames models) is
+                // asked once more with the other form
+                Err(LlmError::Http { status, body }) if !flipped && parameter_refused(status, &body, reasoning) => {
+                    flipped = true;
+                    with_effort = false;
+                }
+                other => return other,
             }
-            other => other,
         }
     }
 }
 
 impl OpenAiCompat {
-    async fn chat_with(&self, req: &ChatRequest, reasoning: bool) -> Result<ChatResponse, LlmError> {
-        let body = Self::body_for(req, reasoning);
+    async fn chat_with(&self, req: &ChatRequest, reasoning: bool, with_effort: bool) -> Result<ChatResponse, LlmError> {
+        let body = Self::body_for(req, reasoning, with_effort);
         self.retry
             .run(|| async {
                 let mut r = self.http.post(format!("{}/chat/completions", self.base_url)).json(&body);
@@ -160,13 +177,22 @@ pub(crate) fn relay_mark(h: &reqwest::header::HeaderMap) -> Option<String> {
     })
 }
 
-/// Models that only take the newer parameter set: `o1`, `o3`, `o4-mini`, `gpt-5` and what follows them, with or without a vendor
-/// prefix (`openai/o3`).
+/// Models that only take the newer parameter set: `o1`, `o3`, `o4-mini`, `gpt-5` and what follows them (`gpt-6...`), with or
+/// without a vendor prefix (`openai/o3`). Only these are sent `reasoning_effort`.
 pub(crate) fn reasoning_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     let m = m.rsplit('/').next().unwrap_or(&m);
-    m.starts_with("gpt-5")
+    let gpt_generation = m
+        .strip_prefix("gpt-")
+        .map(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .and_then(|d| d.parse::<u32>().ok());
+    gpt_generation.is_some_and(|g| g >= 5)
         || m.strip_prefix('o').is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Whether a refusal says that the server does not take `reasoning_effort`.
+fn effort_refused(status: u16, body: &str) -> bool {
+    status == 400 && body.to_ascii_lowercase().contains("reasoning_effort")
 }
 
 /// Whether a refusal says that the request has a parameter this server does not take, and which of the two forms to try instead.
@@ -228,22 +254,57 @@ mod tests {
             prompt: crate::Prompt { tail: "x".into(), ..crate::Prompt::default() },
             max_tokens: 300,
             temperature: 0.2,
+            effort: None,
         };
-        for m in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "openai/o3"] {
+        for m in [
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "openai/o3",
+            "gpt-6-luna",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+        ] {
             let b = OpenAiCompat::body(&req(m));
             assert!(b.get("temperature").is_none() && b.get("max_tokens").is_none(), "{m}: {b}");
             assert_eq!(b["max_completion_tokens"], 2048, "{m}");
         }
-        for m in ["gpt-4o", "gpt-4.1", "llama3", "mistral-large", "ollama/orca", "omni-1"] {
+        for m in ["gpt-4o", "gpt-4.1", "gpt-", "gpt-x", "llama3", "mistral-large", "ollama/orca", "omni-1"] {
             let b = OpenAiCompat::body(&req(m));
             assert_eq!(b["max_tokens"].as_u64(), Some(300), "{m}");
             assert!((b["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6, "{m}");
             assert!(b.get("max_completion_tokens").is_none(), "{m}");
         }
+        assert!(
+            effort_refused(400, "Unrecognized request argument: reasoning_effort")
+                && !effort_refused(500, "reasoning_effort")
+        );
         assert!(parameter_refused(400, "Unsupported parameter: 'max_tokens' is not supported", false));
         assert!(parameter_refused(400, "Unsupported value: 'temperature'", false));
         assert!(parameter_refused(400, "unknown field max_completion_tokens", true));
         assert!(!parameter_refused(401, "max_tokens", false) && !parameter_refused(400, "bad key", false));
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_to_reasoning_models_and_only_when_asked() {
+        let req = |model: &str, effort| ChatRequest {
+            model: model.into(),
+            prompt: crate::Prompt { tail: "x".into(), ..crate::Prompt::default() },
+            max_tokens: 300,
+            temperature: 0.0,
+            effort,
+        };
+        for e in [crate::Effort::Low, crate::Effort::Medium, crate::Effort::High] {
+            let b = OpenAiCompat::body(&req("gpt-6.2-sol", Some(e)));
+            assert_eq!(b["reasoning_effort"], e.as_str());
+            assert!(OpenAiCompat::body(&req("gpt-4o", Some(e))).get("reasoning_effort").is_none());
+        }
+        assert!(OpenAiCompat::body(&req("gpt-6-luna", None)).get("reasoning_effort").is_none());
+        // the retry body: same request, parameter dropped
+        let b = OpenAiCompat::body_for(&req("gpt-6-luna", Some(crate::Effort::High)), true, false);
+        assert!(b.get("reasoning_effort").is_none() && b["max_completion_tokens"] == 2048);
     }
 
     #[test]
@@ -255,6 +316,7 @@ mod tests {
             prompt: ibos_ctx::Prompt::default(),
             max_tokens: 5,
             temperature: 0.0,
+            effort: None,
         });
         assert_eq!(body["temperature"].as_f64(), Some(0.0), "OpenAI-compatible endpoints keep the old body");
     }

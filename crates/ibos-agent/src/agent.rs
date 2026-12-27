@@ -1093,6 +1093,7 @@ impl Agent {
                     prompt: built.prompt.clone(),
                     max_tokens: self.cfg.max_output_tokens,
                     temperature: 0.0,
+                    effort: None,
                 };
                 // the model thinks, and while it does the identity of every element it may act on is taken
                 let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));

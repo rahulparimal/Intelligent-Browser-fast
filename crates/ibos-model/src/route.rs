@@ -107,7 +107,7 @@ mod tests {
     }
 
     fn req() -> ChatRequest {
-        ChatRequest { model: "m".into(), prompt: Prompt::default(), max_tokens: 10, temperature: 0.0 }
+        ChatRequest { model: "m".into(), prompt: Prompt::default(), max_tokens: 10, temperature: 0.0, effort: None }
     }
 
     fn mk(fail: bool) -> Arc<Counting> {

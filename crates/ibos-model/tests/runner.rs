@@ -66,7 +66,13 @@ async fn starts_on_loopback_with_a_random_port_and_answers_through_ibos_llm() {
     // and through the agent's own client type
     let llm = s.llm().unwrap();
     let r = llm
-        .chat(&ChatRequest { model: "local".into(), prompt: Prompt::default(), max_tokens: 16, temperature: 0.0 })
+        .chat(&ChatRequest {
+            model: "local".into(),
+            prompt: Prompt::default(),
+            max_tokens: 16,
+            temperature: 0.0,
+            effort: None,
+        })
         .await
         .unwrap();
     assert!(r.text.contains("fake"), "{}", r.text);
@@ -138,7 +144,13 @@ async fn the_server_needs_its_key_and_the_key_is_not_on_the_command_line() {
     assert!(
         s.llm()
             .unwrap()
-            .chat(&ChatRequest { model: "local".into(), prompt: Prompt::default(), max_tokens: 4, temperature: 0.0 })
+            .chat(&ChatRequest {
+                model: "local".into(),
+                prompt: Prompt::default(),
+                max_tokens: 4,
+                temperature: 0.0,
+                effort: None
+            })
             .await
             .is_ok()
     );
