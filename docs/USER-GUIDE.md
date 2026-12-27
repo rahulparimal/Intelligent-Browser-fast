@@ -90,6 +90,42 @@ intelli-rust distill https://example.com                    # what the model wou
 Purchases, deletions and sends ask you first. Every action is written to an audit log in the config folder. Running as `root`
 needs `--allow-no-sandbox` (or `INTELLI_NO_SANDBOX=1`); then pages run with your full rights, so use trusted sites only.
 
+### Per-step OpenAI model routing (optional, hosted)
+```bash
+export OPENAI_API_KEY=...                       # your own key; nothing else is needed (no Anthropic key)
+intelli-rust run "open example.com and read the heading" --model openai:auto --headless
+intelli-rust run "plan and book ..." --model openai:auto --plan --headless   # planning route on every step
+```
+`--model openai:auto` (or `--route auto` with `--model openai`) picks a model and a reasoning effort **for each step**. The first
+rule that matches wins:
+
+| Rule | Model | Effort |
+|---|---|---|
+| 2 or more failed steps in a row (refused, denied, error, invalid reply) | `gpt-6.2-sol` | high |
+| planning needed (`--plan`, or the first call of a task of 40+ words) | `gpt-6.2-sol` | medium |
+| complex page (150+ elements in the distilled view; screenshots are not used, so vision is never the reason) | `gpt-6.1-terra` | medium |
+| several steps (3+ steps in the task text, or the last reply held several actions) | `gpt-6-luna` | high |
+| anything else | `gpt-6-luna` | low |
+
+After a step succeeds the failure count goes back to 0, so the next step is back on the cheaper route.
+
+**The model names above were supplied by the user and are not verified.** No live OpenAI call was made while building this, so
+whether those names exist, and whether they accept `reasoning_effort`, is untested. Replace any of them without rebuilding:
+```bash
+export INTELLI_ROUTE_DEFAULT="gpt-4o-mini"         # model, or model:effort (low|medium|high)
+export INTELLI_ROUTE_ESCALATED="o3:high"            # also PLANNING, VISION, MULTISTEP
+# or a file, ~/.../routing.json in the config folder (or the path in INTELLI_ROUTE_FILE):
+#   {"escalated": "o3:high", "default": "gpt-4o-mini"}
+```
+Order: built-in defaults, then the file, then the variables. A mistake in either is an error at start, not a silent default. The
+effort is sent only to model names that reason (`o1`, `o3`, `gpt-5` and later); if the server refuses `reasoning_effort` the request is
+repeated once without it. An unknown model name is reported by OpenAI on the first request.
+
+Limits: routing exists only for the hosted `openai` provider. `--confidential` with `openai:auto` is refused, as with any hosted
+model. The audit log records the model, effort, rule and failure count of every request (no page text); the end-of-run summary lists
+the routes used and the calls per model. When the model changes between steps, the prompt log starts again, because a provider's
+prompt cache belongs to one model.
+
 ## 7. Document search
 ```bash
 intelli-rust index ~/Documents          # txt, md, html, pdf, docx
@@ -135,6 +171,7 @@ passing shows the browser agent works, **not** that any language model can do th
 * `scripts/local-harness.sh` ran end to end: 10 passed, 0 failed, 2 skipped (the model install consent check and the model step, both because no model is published). Its confidentiality checks fail on a build with the two guards removed (checked), and it sets a dummy API key so a refusal cannot be "no key". `--with-model` with a published model was never run.
 
 **Not verified**
+* **Model routing was never run against OpenAI.** The routes, the `reasoning_effort` request and the retry without it were tested against a local fake server and a scripted model only.
 * **No real model was downloaded, trained, run or evaluated.** The default entry's checksum is a placeholder; the browser-use
   fine-tune does not exist. Any statement about how well a small model browses would be invented, so none is made.
 * A real `llama-server` was never started (only a stand-in with the same HTTP shape); flags may differ in some releases.
