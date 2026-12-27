@@ -6,10 +6,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use parking_lot::{Mutex as FairMutex, MutexGuard as FairGuard};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -22,6 +23,8 @@ use crate::settings::{Settings, SettingsError, SettingsStore};
 use crate::text::{alt_forms, chunk, query_terms};
 
 const SCHEMA_VERSION: i64 = 2;
+/// How long a connection waits for another one that is writing.
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
@@ -106,7 +109,10 @@ impl Default for IndexOptions {
 #[derive(Debug)]
 pub struct LiteStore {
     path: PathBuf,
-    db: Mutex<Connection>,
+    /// Waiters queue, and none is passed over for long: this lock hands itself to the head of the queue at least about every
+    /// millisecond, and the indexer does so after every batch. So a label or access-list write is not starved by a long run of
+    /// batches, and the indexer is not starved by steady searches.
+    db: FairMutex<Connection>,
     settings: SettingsStore,
     /// When set, documents are read in a restricted worker process instead of in this one.
     sandbox: Mutex<Option<crate::sandbox::Sandbox>>,
@@ -114,9 +120,6 @@ pub struct LiteStore {
     /// indexer's commits (a connection never sees its own).
     vocab: crate::fuzzy::VocabCache,
     reader: Mutex<Connection>,
-    /// Callers waiting for the connection. The indexer yields between batches while this is non-zero, so a label or access-list
-    /// write is never starved by a long run of batches.
-    waiting: AtomicUsize,
     /// Repeated searches. See [`crate::cache`].
     cache: crate::cache::ResultCache,
     /// Opened read-only and used for nothing but `PRAGMA data_version`, so that it can never write.
@@ -162,22 +165,21 @@ impl LiteStore {
         db.pragma_update(None, "journal_mode", "WAL")?;
         // FULL protects access lists, labels and deletions; the indexer lowers it to NORMAL only around its own batches
         db.pragma_update(None, "synchronous", "FULL")?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         let reader = Connection::open(&path)?;
-        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        reader.busy_timeout(BUSY_TIMEOUT)?;
         let probe = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        probe.busy_timeout(std::time::Duration::from_secs(5))?;
+        probe.busy_timeout(BUSY_TIMEOUT)?;
         let store = Self {
             path,
-            db: Mutex::new(db),
+            db: FairMutex::new(db),
             settings,
             sandbox: Mutex::new(None),
             vocab: crate::fuzzy::VocabCache::default(),
             reader: Mutex::new(reader),
-            waiting: AtomicUsize::new(0),
             cache: crate::cache::ResultCache::default(),
             probe: Mutex::new(probe),
         };
@@ -212,11 +214,8 @@ impl LiteStore {
         probe.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(-1)
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.waiting.fetch_add(1, Ordering::AcqRel);
-        let g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
-        g
+    fn conn(&self) -> FairGuard<'_, Connection> {
+        self.db.lock()
     }
 
     pub fn path(&self) -> &Path {
@@ -455,10 +454,12 @@ impl LiteStore {
                 next = rx.recv().ok();
                 continue;
             }
-            let mut db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut db = self.conn();
             let result = (|| -> Result<(), SearchError> {
                 db.pragma_update(None, "synchronous", "NORMAL")?;
-                let mut tx = db.transaction()?;
+                // Immediate: take the write lock now, waiting for it if need be. A deferred transaction would read first, and a
+                // commit by another connection before its first write would then fail every document of the batch.
+                let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let started = Instant::now();
                 let (mut docs, mut bytes) = (0usize, 0usize);
                 let mut item = Some(first);
@@ -489,14 +490,12 @@ impl LiteStore {
                 Ok(())
             })();
             let _ = db.pragma_update(None, "synchronous", "FULL");
-            drop(db);
+            // Whoever is waiting now (a label write, a search) goes first; then the indexer queues like everyone else. It must not
+            // wait until *nobody* is waiting: under steady searches that moment never comes.
+            FairGuard::unlock_fair(db);
             if let Err(e) = result {
                 job.abort.store(true, Ordering::Release);
                 fatal = Some(e);
-            }
-            // let anyone waiting for the connection (a label write, a search) go first
-            while self.waiting.load(Ordering::Acquire) > 0 {
-                std::thread::sleep(Duration::from_millis(1));
             }
             next = rx.recv().ok();
         }

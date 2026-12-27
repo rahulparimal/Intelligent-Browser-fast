@@ -493,7 +493,9 @@ impl Retriever {
             }
             if !fresh.is_empty() || !copies.is_empty() || !upgrade.is_empty() {
                 let db = lock(&self.db);
-                let tx = db.unchecked_transaction()?;
+                // immediate: the check below and the writes see one state, and an indexer that commits in between cannot make the
+                // writes fail (a deferred transaction that has read cannot write after another connection's commit)
+                let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
                 // and once more before anything is stored: a passage that changed or became confidential while its batch was
                 // being embedded gets no vector
                 let ok =

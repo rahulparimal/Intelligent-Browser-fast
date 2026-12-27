@@ -3,9 +3,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ibos_search::{IndexOptions, LiteStore};
+use ibos_search::{IndexOptions, IndexStats, LiteStore};
 
 fn write_docs(dir: &Path, n: usize) {
     std::fs::create_dir_all(dir).unwrap();
@@ -103,4 +104,76 @@ fn killing_the_indexer_leaves_a_valid_index_that_the_next_run_completes() {
         assert_eq!(store.stats().unwrap().documents, n as i64);
         assert_eq!(store.search("marker3999", None, None).unwrap().len(), 1);
     }
+}
+
+/// Index `files` small documents on another thread while `load` runs in a loop on `threads` threads. The load only stops when
+/// indexing ends, or after `limit`, when the test fails instead of hanging.
+fn index_under_load(files: usize, threads: usize, limit: Duration, load: impl Fn(&LiteStore) + Sync) -> IndexStats {
+    let t = tempfile::tempdir().unwrap();
+    let docs = t.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    for i in 0..files {
+        std::fs::write(docs.join(format!("n{i}.md")), format!("Note number {i}: budget plans for team {i}.")).unwrap();
+    }
+    let s = LiteStore::open(Some(&t.path().join("i.db")), None).unwrap();
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    load(&s);
+                }
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s, docs) = (&s, &docs);
+        scope.spawn(move || tx.send(s.index_path(docs, IndexOptions::default(), None)));
+        let result = rx.recv_timeout(limit);
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    result.expect("indexing did not finish while the index was being read").unwrap()
+}
+
+/// The indexer used to wait between batches until nobody wanted the connection, which never happens while enough threads keep
+/// reading.
+#[test]
+fn indexing_finishes_while_many_threads_read_without_a_pause() {
+    let st = index_under_load(60, 8, Duration::from_secs(20), |s| {
+        s.stats().unwrap();
+    });
+    assert_eq!((st.indexed, st.failed), (60, 0));
+}
+
+/// Another connection is writing when a batch starts, and commits: the batch must wait and then succeed. It used to read first,
+/// which left it unable to write after that commit, and every document of the batch was counted as failed.
+#[test]
+fn no_document_is_lost_when_another_connection_commits_as_a_batch_starts() {
+    let t = tempfile::tempdir().unwrap();
+    let docs = t.path().join("docs");
+    write_docs(&docs, 40);
+    let s = LiteStore::open(Some(&t.path().join("i.db")), None).unwrap();
+    let other = rusqlite::Connection::open(s.path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; INSERT INTO meta(k, v) VALUES('other', '1')").unwrap();
+    let st = std::thread::scope(|scope| {
+        let run = scope.spawn(|| s.index_path(&docs, IndexOptions::default(), None).unwrap());
+        std::thread::sleep(Duration::from_millis(700));
+        other.execute_batch("COMMIT").unwrap();
+        run.join().unwrap()
+    });
+    assert_eq!((st.indexed, st.failed), (40, 0));
+}
+
+/// Storing the word list for the next process is optional work: a typo query must not wait for a writer to do it.
+#[test]
+fn a_typo_query_does_not_wait_for_a_writer() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("a.md"), "The quarterly budget was approved by finance.").unwrap();
+    let s = LiteStore::open(Some(&t.path().join("i.db")), None).unwrap();
+    s.index_path(&t.path().join("a.md"), IndexOptions::default(), None).unwrap();
+    let writer = rusqlite::Connection::open(s.path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = Instant::now();
+    assert_eq!(s.search("budgat", None, None).unwrap().len(), 1);
+    assert!(t0.elapsed() < Duration::from_secs(2), "the query waited {:?}", t0.elapsed());
 }

@@ -265,11 +265,15 @@ impl VocabCache {
             return v;
         }
         let vocab = Self::read_terms(db, state);
-        // best effort: another process may hold the write lock, and the next query will try again
-        let _ = db.execute(
-            "INSERT OR REPLACE INTO vocab_cache(k, state, words) VALUES(1, ?1, ?2)",
-            rusqlite::params![vocab.state, vocab.encode()],
-        );
+        // best effort: the indexer or another process may hold the write lock. A query does not wait for it (it would keep the
+        // reader from every other query for up to the busy timeout); the next one that needs the list tries again
+        if db.busy_timeout(std::time::Duration::ZERO).is_ok() {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO vocab_cache(k, state, words) VALUES(1, ?1, ?2)",
+                rusqlite::params![vocab.state, vocab.encode()],
+            );
+        }
+        let _ = db.busy_timeout(crate::store::BUSY_TIMEOUT);
         vocab
     }
 
