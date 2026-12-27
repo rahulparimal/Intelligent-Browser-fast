@@ -466,6 +466,12 @@ impl ContextEngine {
         self.governor.record(u.weighted(&self.cfg.cache));
     }
 
+    /// As [`ContextEngine::record_usage`], and the usage is also kept under the name of the model that was called.
+    pub fn record_usage_for(&mut self, model: &str, u: Usage) {
+        self.usage.add_for(model, u);
+        self.governor.record(u.weighted(&self.cfg.cache));
+    }
+
     pub fn level(&self) -> Level {
         self.governor.level()
     }

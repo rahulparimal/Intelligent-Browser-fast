@@ -188,6 +188,9 @@ pub struct AgentConfig {
     pub append_log: bool,
     /// What cached prompt text costs at the provider. The default assumes no discount, so the log restarts at every step.
     pub cache: ibos_ctx::CacheTerms,
+    /// Per-step model routing. `None`: every step uses `model`. Only meaningful for a hosted provider that takes `reasoning_effort`;
+    /// the command-line tool sets it only for `--model openai:auto`.
+    pub routing: Option<crate::AgentRouting>,
     /// Called after every step (for progress output).
     pub on_step: Option<StepCallback>,
 }
@@ -236,6 +239,7 @@ impl Default for AgentConfig {
             compact_view: false,
             append_log: false,
             cache: ibos_ctx::CacheTerms::NONE,
+            routing: None,
             on_step: None,
         }
     }
@@ -269,9 +273,21 @@ fn micros(t: std::time::Instant) -> u64 {
     u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// The model a step asked, and why. No page text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCall {
+    pub model: String,
+    /// The reasoning effort sent (`low`, `medium`, `high`); `None` when routing is off.
+    pub effort: Option<&'static str>,
+    /// Which routing rule chose it (`failures`, `planning`, `vision`, `multi_step`, `default`); `None` when routing is off.
+    pub reason: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StepLog {
     pub n: u32,
+    /// The model call of this step; `None` for a queued action (nothing was asked of the model) or a step without a call.
+    pub call: Option<ModelCall>,
     pub action: String,
     pub outcome: String,
     /// Estimated tokens of the whole prompt, of its stable prefix, and of the volatile tail.
@@ -281,6 +297,21 @@ pub struct StepLog {
     pub observation_was_delta: bool,
     pub usage: Usage,
     pub phases: Phases,
+}
+
+impl RunReport {
+    /// How many steps used each route, in order of first use: `(model, effort, steps)`. Steps whose action came from a queue ask
+    /// nothing and are not counted.
+    pub fn routes(&self) -> Vec<(String, Option<&'static str>, usize)> {
+        let mut out: Vec<(String, Option<&'static str>, usize)> = Vec::new();
+        for c in self.steps.iter().filter_map(|s| s.call.as_ref()) {
+            match out.iter_mut().find(|(m, e, _)| *m == c.model && *e == c.effort) {
+                Some(o) => o.2 += 1,
+                None => out.push((c.model.clone(), c.effort, 1)),
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -772,6 +803,8 @@ impl Agent {
         let mut note: Option<String> = None;
         let mut note_url = String::new();
         let (mut invalid, mut steps) = (0u32, Vec::new());
+        // routing signals: failed steps in a row, model calls made, the model of the last call, whether its reply was a batch
+        let (mut fails, mut model_calls, mut last_model, mut last_batched) = (0u32, 0u32, None::<String>, false);
         // With site rules set, every request the page makes (images, scripts, fetch), not only the agent's own navigation, is checked.
         // If that cannot be switched on, stop rather than browse unprotected.
         if let Some(filter) = self.guard.request_filter()
@@ -821,6 +854,7 @@ impl Agent {
                 }
             };
             let log = StepLog {
+                call: None,
                 n: 1,
                 action: description.clone(),
                 outcome: self.red.for_log(Layer::StepLog, &outcome, Some(300)),
@@ -879,7 +913,9 @@ impl Agent {
                 match self.next_queued(&mut pending, &pending_url, &used_labels).await {
                     Ok(a) => queued = Some(a),
                     Err(why) => {
+                        fails += 1;
                         let log = StepLog {
+                            call: None,
                             n,
                             action: "(queued actions)".into(),
                             outcome: self.red.for_log(Layer::StepLog, &why, Some(300)),
@@ -897,6 +933,7 @@ impl Agent {
                 }
             }
             let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
+            let mut call: Option<ModelCall> = None;
             if let Some(a) = queued {
                 // no observation, no distilling, no prompt: nothing is asked of the model
                 (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
@@ -1078,6 +1115,28 @@ impl Agent {
                     again = true;
                     continue;
                 }
+                // The route of this call. A provider's prompt cache belongs to one model: when the model changes, the append-only log
+                // starts again, so that nothing is assumed to be cached that the new model has not seen.
+                let chosen = self.cfg.routing.as_ref().map(|r| {
+                    let sig = crate::StepSignals {
+                        task: &task,
+                        consecutive_failures: fails,
+                        model_calls,
+                        elements: dist.snapshot.elems.len(),
+                        last_reply_batched: last_batched,
+                    };
+                    ibos_llm::route::select(&r.task_for(&sig), &r.table)
+                });
+                let model = chosen.as_ref().map_or_else(|| self.cfg.model.clone(), |(_, r)| r.model.clone());
+                if last_model.as_ref().is_some_and(|m| *m != model) {
+                    ctx.restart_log();
+                }
+                last_model = Some(model.clone());
+                call = Some(ModelCall {
+                    model: model.clone(),
+                    effort: chosen.as_ref().map(|(_, r)| r.effort.as_str()),
+                    reason: chosen.as_ref().map(|(why, _)| why.as_str()),
+                });
                 let built = ctx.next(StepInputs { task: &task, snapshot: dist.snapshot, note: note_now });
                 if built.prompt.blocks.len() <= 1 {
                     // the log started again: no earlier list is left in it to go stale
@@ -1089,11 +1148,11 @@ impl Agent {
                     return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
                 }
                 let req = ChatRequest {
-                    model: self.cfg.model.clone(),
+                    model,
                     prompt: built.prompt.clone(),
                     max_tokens: self.cfg.max_output_tokens,
                     temperature: 0.0,
-                    effort: None,
+                    effort: chosen.as_ref().map(|(_, r)| r.effort),
                 };
                 // the model thinks, and while it does the identity of every element it may act on is taken
                 let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
@@ -1128,7 +1187,15 @@ impl Agent {
                         );
                     }
                 };
-                ctx.record_usage(resp.usage);
+                model_calls += 1;
+                ctx.record_usage_for(&req.model, resp.usage);
+                // the model and effort of every request, and nothing of the page
+                if let Some(c) = &call {
+                    self.audit(
+                        n,
+                        &json!({"model_call": {"model": c.model, "effort": c.effort, "route": c.reason, "failures_in_a_row": fails}}),
+                    );
+                }
                 // a reply that was cut off or refused is never run, even if the part that arrived parses
                 let resp = match resp.complete() {
                     Ok(r) => r,
@@ -1175,6 +1242,7 @@ impl Agent {
                             }
                         }
                         pending = list.into();
+                        last_batched = !pending.is_empty();
                         pending_url.clone_from(&fresh.url);
                         (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) = (
                             first,
@@ -1187,7 +1255,9 @@ impl Agent {
                     }
                     Err(e) => {
                         invalid += 1;
+                        fails += 1;
                         let log = StepLog {
+                            call: call.clone(),
                             n,
                             action: "(invalid reply)".into(),
                             outcome: e,
@@ -1218,6 +1288,7 @@ impl Agent {
             }
             let Some(obs_ref) = obs.as_ref() else { continue };
             let mut log = StepLog {
+                call,
                 n,
                 action: String::new(),
                 outcome: String::new(),
@@ -1271,6 +1342,7 @@ impl Agent {
             let mut was_refused = refused.is_some();
             let verdict = if was_refused { None } else { Some(self.guard.check_action(&action, element.as_deref())) };
             let mut dialog_shown = false;
+            let mut step_failed = false;
             let outcome = match verdict {
                 None => {
                     let why = self.redact(Layer::Refused, &refused.unwrap_or_default(), &used_labels);
@@ -1278,6 +1350,7 @@ impl Agent {
                     why
                 }
                 Some(Verdict::Deny(reason)) => {
+                    step_failed = true;
                     // the reason can quote the name of the element; whatever its source, no saved value leaves with it
                     let reason = self.redact(Layer::Denied, &reason, &used_labels);
                     self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
@@ -1287,6 +1360,7 @@ impl Agent {
                     let mut prepared = match self.prepare(&action, &obs_ref.url).await {
                         Ok(p) => p,
                         Err(reason) => {
+                            step_failed = true;
                             let reason = self.redact(Layer::NotPrepared, &reason, &used_labels);
                             self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                             break 'allow reason;
@@ -1361,6 +1435,12 @@ impl Agent {
                 }
             };
             let mut outcome = outcome;
+            // a step fails when its action was refused, denied or not prepared, or came back with an error or a block
+            fails = if step_failed || was_refused || outcome.starts_with("error") || outcome.starts_with("Blocked") {
+                fails + 1
+            } else {
+                0
+            };
             // Clicking a link or a button, a navigation, a refusal or an error ends a batch: what comes next must be decided from
             // the new page. Ticking a checkbox, radio button or switch does not; the address and the next target are checked
             // before every following action.

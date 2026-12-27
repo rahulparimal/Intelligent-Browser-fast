@@ -13,8 +13,10 @@ mod agent;
 mod guard;
 mod prompt;
 mod redact;
+mod routing;
 
 pub use action::{Action, parse_action};
-pub use agent::{Agent, AgentConfig, Phases, RunReport, StepCallback, StepLog, StopReason};
+pub use agent::{Agent, AgentConfig, ModelCall, Phases, RunReport, StepCallback, StepLog, StopReason};
 pub use guard::{ConfirmMode, Guard, GuardConfig, Verdict, has_card_number, host_allowed, request_allowed};
 pub use prompt::{SYSTEM_PROMPT, SYSTEM_PROMPT_SHORT};
+pub use routing::{AgentRouting, StepSignals, is_long_task, looks_multi_step};

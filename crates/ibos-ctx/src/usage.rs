@@ -26,11 +26,20 @@ impl Usage {
     }
 }
 
-/// Accumulates usage over a task.
+/// Calls and usage of one model within a task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelUsage {
+    pub calls: u64,
+    pub usage: Usage,
+}
+
+/// Accumulates usage over a task, in total and per model (a provider's cache belongs to one model, so the numbers of two models
+/// are never added into one hit rate).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageLedger {
     calls: u64,
     total: Usage,
+    by_model: std::collections::BTreeMap<String, ModelUsage>,
 }
 
 impl UsageLedger {
@@ -40,6 +49,24 @@ impl UsageLedger {
         self.total.completion += u.completion;
         self.total.cached_prompt += u.cached_prompt.min(u.prompt);
         self.total.cache_write += u.cache_write.min(u.prompt.saturating_sub(u.cached_prompt));
+    }
+
+    /// As [`UsageLedger::add`], and also under `model`.
+    pub fn add_for(&mut self, model: &str, u: Usage) {
+        let mut one = UsageLedger::default();
+        one.add(u);
+        let e = self.by_model.entry(model.to_owned()).or_default();
+        e.calls += 1;
+        e.usage.prompt += one.total.prompt;
+        e.usage.completion += one.total.completion;
+        e.usage.cached_prompt += one.total.cached_prompt;
+        e.usage.cache_write += one.total.cache_write;
+        self.add(u);
+    }
+
+    /// Usage by model name, for the calls recorded with [`UsageLedger::add_for`].
+    pub fn by_model(&self) -> &std::collections::BTreeMap<String, ModelUsage> {
+        &self.by_model
     }
 
     pub fn calls(&self) -> u64 {
@@ -70,5 +97,17 @@ mod tests {
         assert_eq!(l.calls(), 3);
         assert_eq!(l.total().cached_prompt, 1000, "cached tokens can never exceed the prompt");
         assert!((l.cache_hit_rate() - 1000.0 / 2100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn usage_is_kept_per_model_and_sums_to_the_total() {
+        let mut l = UsageLedger::default();
+        l.add_for("a", Usage { prompt: 100, completion: 5, cached_prompt: 80, cache_write: 0 });
+        l.add_for("b", Usage { prompt: 200, completion: 7, cached_prompt: 0, cache_write: 0 });
+        l.add_for("a", Usage { prompt: 100, completion: 5, cached_prompt: 90, cache_write: 0 });
+        let m = l.by_model();
+        assert_eq!((m["a"].calls, m["a"].usage.prompt, m["a"].usage.cached_prompt), (2, 200, 170));
+        assert_eq!((m["b"].calls, m["b"].usage.cached_prompt), (1, 0), "b's cache is not credited with a's hits");
+        assert_eq!((l.calls(), l.total().prompt, l.total().completion), (3, 400, 17));
     }
 }
