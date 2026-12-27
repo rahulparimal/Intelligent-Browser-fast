@@ -79,6 +79,53 @@ async fn c131_a_value_named_in_the_task_and_saved_mid_run_leaves_the_task_block(
     }
 }
 
+/// C119, C131: values are saved at any moment of a step, also between its start and the moment its prompt is sent. A request that is
+/// sent later than that holds none of them (the last 5 ms before it are not judged: no program can tell which came first).
+#[tokio::test(flavor = "multi_thread")]
+async fn c131_a_value_saved_while_the_prompt_is_being_made_is_not_in_it() {
+    let Some((_b, p)) = browser().await else { return };
+    let hidden = "<div style=display:none><b>x</b></div>".repeat(3000);
+    let (base, _) = serve(vec![("/p", page("T", &format!("{}<button>Go on</button>{hidden}", filler(12))))]).await;
+    // nothing in common, or one saved value would hide a part of the next
+    let code = |i: usize| format!("{:016x}", (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let task = format!("use one of {}", (0..60).map(code).collect::<Vec<_>>().join(" "));
+    for m in MODES {
+        let u = format!("{base}/p");
+        let saved = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+        let late = Arc::new(Mutex::new(Vec::new()));
+        let (s2, l2) = (saved.clone(), late.clone());
+        let (_, q) = run_t(&p, m, &task, move |r, n, v| {
+            let now = std::time::Instant::now();
+            let text = r.prompt.flatten();
+            for (i, at) in s2.lock().unwrap().iter().enumerate() {
+                if now.duration_since(*at) > std::time::Duration::from_millis(5) && text.contains(&code(i)) {
+                    l2.lock().unwrap().push((n, i));
+                }
+            }
+            match n {
+                0 => go(&u),
+                1 => {
+                    let (v, s) = (v.clone(), s2.clone());
+                    std::thread::spawn(move || {
+                        for i in 0..60 {
+                            v.lock().unwrap().set(&format!("code_{i}"), &code(i), &["127.0.0.1"], true).unwrap();
+                            s.lock().unwrap().push(std::time::Instant::now());
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
+                    });
+                    click(h(r, "btn", "Go on"))
+                }
+                2..=6 => click(h(r, "btn", "Go on")),
+                _ => done(),
+            }
+        })
+        .await;
+        assert!(q.len() >= 8 && !saved.lock().unwrap().is_empty(), "{}: the script ran", m.0);
+        let late = late.lock().unwrap().clone();
+        assert!(late.is_empty(), "{}: (request, value) sent after it was saved: {late:?}", m.0);
+    }
+}
+
 /// C132: a sensitive value that is replaced, or removed, while the page still shows it stays hidden.
 #[tokio::test(flavor = "multi_thread")]
 async fn c132_a_replaced_or_removed_value_the_page_still_shows_stays_hidden() {
@@ -383,4 +430,69 @@ impl<F: Fn(&ChatRequest, usize) -> String + Send + Sync> ibos_llm::Llm for Armed
         }
         self.inner.chat(req).await
     }
+}
+
+/// C130 (and C121): a value a page shows in pieces, one after the other, on ordinary pages: with a line below, a counter above, words
+/// on the same line, or a piece in a message. No request holds every piece. A page of numbers does not start the log again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn c130_pieces_of_a_value_with_other_lines_between_them_are_not_in_one_log_prompt() {
+    let Some((_b, p)) = browser().await else { return };
+    let btn = "<button onclick=\"window.i=(window.i||0)+1;x.textContent=(window.L?'Part '+(i+1)+': ':'')+P[i];if(window.c)c.textContent='Part '+(i+1)+' of 3'\">Go on</button>";
+    for (path, parts) in [("password", ["S3cr3t", "&Canar", "y 4471"]), ("card", ["4242 42", "42 4242", "4242"])] {
+        let show = parts[0].replace('&', "&amp;");
+        let js = serde_json::to_string(&parts).unwrap();
+        let cases = [
+            ("a line below", format!("{}{btn}<p id=x>{show}</p><p>Need help? Ask us</p>", filler(12))),
+            ("a counter above", format!("{}{btn}<p id=c>Part 1 of 3</p><p id=x>{show}</p>", filler(12))),
+            (
+                "words before it",
+                format!("{}{btn}<p id=x>Part 1: {show}</p><p>Need help?</p><script>L=1</script>", filler(12)),
+            ),
+            ("in a button", format!("{}{btn}<button id=x>{show}</button><p>Need help?</p>", filler(12))),
+        ];
+        for (what, body) in cases {
+            let (base, _) = serve(vec![("/p", page("T", &format!("{body}<script>P={js}</script>")))]).await;
+            for m in MODES {
+                let u = format!("{base}/p");
+                let (o, q) = run_t(&p, m, "t", move |r, n, _| match n {
+                    0 => go(&u),
+                    1 | 2 => click(h(r, "btn", "Go on")),
+                    _ => done(),
+                })
+                .await;
+                assert!(q.len() >= 4, "{}: the script ran", m.0);
+                assert!(o.prompts[3].contains(parts[2]), "{}: the last piece was shown", m.0);
+                for (i, pr) in o.prompts.iter().enumerate() {
+                    let pr = without_ports(pr);
+                    let ends = [": ", "> ", " btn "].map(|sep| parts.map(|x| format!("{sep}{x}")));
+                    let held = (0..3).filter(|&k| {
+                        pr.lines().any(|l| l == parts[k] || ends.iter().any(|e| l.ends_with(e[k].as_str())))
+                    });
+                    assert!(held.count() < 3, "c130/{path}/{what}/{}: prompt {i} holds every piece:\n{pr}", m.0);
+                }
+            }
+        }
+    }
+    let rows: String = (0..60)
+        .map(|i| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td><button>Pay {i}</button></td></tr>",
+                1900 + i,
+                i % 12 + 1,
+                5200 + i
+            )
+        })
+        .collect();
+    let body = format!(
+        "<button onclick=\"window.i=(window.i||0)+1;x.textContent='count '+(4300+i)\">Go on</button><p id=x>count 0</p><table>{rows}</table>"
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    let u = format!("{base}/p");
+    let (_, q) = run_t(&p, MODES[2], "t", move |r, n, _| match n {
+        0 => go(&u),
+        1..=8 => click(h(r, "btn", "Go on")),
+        _ => done(),
+    })
+    .await;
+    assert_eq!(q.last().unwrap().prompt.blocks.len(), 9, "numbers on a page are not a card number");
 }

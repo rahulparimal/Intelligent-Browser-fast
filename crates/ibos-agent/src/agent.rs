@@ -761,7 +761,14 @@ impl Agent {
         let vault_edits =
             || self.vault.as_ref().map_or(0, |v| v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).edits());
         let mut seen_edits = vault_edits();
-        for n in first_step..first_step + self.cfg.max_steps {
+        let mut n = first_step - 1;
+        let mut again = false;
+        loop {
+            // a prompt that was given up before it was sent is not a step
+            n += u32::from(!std::mem::take(&mut again));
+            if n >= first_step + self.cfg.max_steps {
+                break;
+            }
             let mut phases = Phases::default();
             // C119: a value that entered the vault during the run (a new entry, or a new value under a label) may sit in lines
             // that were written before: in the history, in the blocks of the log (which are sent again with every request),
@@ -899,6 +906,7 @@ impl Agent {
                 });
                 // The note of `more` is consumed only here, when a prompt is really sent; a note about another page is dropped.
                 let pending_note = note.take().filter(|_| note_url == fresh.url);
+                let kept_note = pending_note.clone();
                 let note_now = match (site_note, pending_note) {
                     (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
                     (a, b) => a.or(b),
@@ -935,10 +943,12 @@ impl Agent {
                 // C121: pieces of a value shown one after the other in the same place sit in different blocks of the log, which the
                 // model reads together: a block that would complete one starts the log again
                 ctx.set_joint_check(self.redactor_for(Layer::PageAcross, &used_labels).filter(|_| log_on).map(|r| {
-                    Arc::new(move |lines: &[String]| {
-                        let mut copy = lines.to_vec();
+                    Arc::new(move |j: &ibos_ctx::Joint<'_>| {
+                        let mut copy = j.shown.to_vec();
                         redact_pieces(&r, &mut copy);
-                        copy != lines
+                        // C130: with other lines between the pieces
+                        copy != j.shown
+                            || r.easier_to_put_together(j.grown.iter().copied(), j.restarted.iter().copied())
                     }) as ibos_ctx::JointCheck
                 }));
                 // C117: the list a `more` returned stays in an append-only log. Once one of its rows is not what it was (renamed,
@@ -963,6 +973,13 @@ impl Agent {
                 actionable.extend(
                     note_handles.iter().map(|h| i64::from(*h)).filter(|h| !actionable.contains(h)).collect::<Vec<_>>(),
                 );
+                // The vault changed while the page was read: the task, the history and the log were cleaned before that. Nothing of
+                // this prompt is sent; the step starts again and cleans them.
+                if vault_edits() != seen_edits {
+                    note = kept_note;
+                    again = true;
+                    continue;
+                }
                 let built = ctx.next(StepInputs { task: &task, snapshot: dist.snapshot, note: note_now });
                 if built.prompt.blocks.len() <= 1 {
                     // the log started again: no earlier list is left in it to go stale

@@ -90,15 +90,23 @@ All text bound for the model, the audit log, the step log, the progress output o
   as either half, which finds a value that a page splits over a title and a heading, two fields, or two paragraphs with a button
   between them. A number of fewer than 8 digits is found only as typed, so a saved PIN does not empty the page numbers `1 2 3 4 5 6`.
 
-- in the prompt log (fourth round, C121): the lines a log has written are read one after the other, and a block that would complete
-  a value with the lines before it makes the log start again. Pieces are found when they follow each other in the order they were
-  shown; a page that shows other lines between the pieces is not found by this check (each piece did reach the model, one per
-  request, in the stateless views too).
+- in the prompt log (C121, C130), where the pieces of a value shown one after the other would stand in one prompt: before a block is
+  added, the whole log with it is searched for pieces that make up a saved value, in any order and with anything between them (other
+  lines, a counter, words before the piece). If they do, and a log that starts again from the page as it is now would not hold the
+  value (or only in more pieces), the log starts again. A piece counts if it is 3 characters or longer and made of whole words, or a
+  whole line of any length, or 6 characters or longer anywhere; the pieces of a number must have 3 digits on average.
+
+What this does **not** cover: pieces of 1 or 2 characters with words on the same line (`Part 1: S3`); pieces of 3 to 5 characters inside
+a word; pieces in another encoding or reversed, unless they follow each other directly; the pieces of a number of fewer than 8 digits;
+an incomplete value (the log may hold all pieces but one). It only keeps the log from being worse than separate prompts: every piece
+still reaches the model, one per request, in all views, and a page that shows all pieces at once with other text between them shows them
+in one prompt. A provider that keeps the requests can put them together.
 
 A value that is replaced, removed or marked as ordinary while the vault is open is still looked for, in every place above, until the
 vault is closed (C132): a page can go on showing the old password after the new one is saved. The old values are kept in memory only.
 When the vault changes during a run, the task, the history and the pending note are cleaned again and the prompt log starts again
-(C119, C131). What was sent before the value was saved has been sent.
+(C119, C131); a prompt that was being made at that moment is given up and made again. What was sent before the value was saved, or
+within about a millisecond of it, has been sent.
 
 Not found, by design or for lack of a cheap rule: a value shown reversed; the first 12 digits of a card followed by `****`, or
 its last 4 digits alone; a date in three separate drop-downs; a value that a page spells one character per element when the

@@ -14,6 +14,7 @@
 //! scripts reading a field after it is filled (as with any password manager). The passphrase is the only key: there is no recovery.
 
 mod loose;
+mod pieces;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -468,7 +469,13 @@ impl Vault {
                 Step { forms: variants(&e.value), digits: mostly_digits.then_some(digits), cuts, marker }
             })
             .collect();
-        Redactor { steps, loose: chosen_keys(self, also) }
+        let whole = self
+            .guarded(Some(also))
+            .into_iter()
+            .map(|(_, e)| Zeroizing::new(loose::fold(&e.value).text.clone()))
+            .filter(|f| f.chars().count() >= if f.bytes().all(|b| b.is_ascii_digit()) { 8 } else { 6 })
+            .collect();
+        Redactor { steps, loose: chosen_keys(self, also), whole }
     }
 
     /// Import `{"label": "value"}` or `{"label": {"value":..,"sites":[..],"sensitive":..}}` (JSON), `LABEL=value` lines (.env), or
@@ -534,6 +541,8 @@ pub struct Redactor {
     steps: Vec<Step>,
     /// The values in other cases, spacings and encodings (see [`loose`]).
     loose: Vec<loose::Key>,
+    /// The folded values that are looked for in pieces (see [`pieces`]).
+    whole: Vec<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for Redactor {
@@ -573,6 +582,23 @@ impl Redactor {
             return out.into_owned();
         }
         loose::replace(&out, &self.loose)
+    }
+
+    /// Whether a saved value can be put together from pieces that stand in `lines`, and not, or only from more pieces, from those in
+    /// `instead` (another text that could be sent). A piece is at least 3 characters long and is made of whole words, or is a
+    /// whole line of any length, or is 6 characters or more anywhere; the pieces may stand in any order, with anything between them.
+    pub fn easier_to_put_together<'a>(
+        &self,
+        lines: impl IntoIterator<Item = &'a str>,
+        instead: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        if self.whole.is_empty() {
+            return false;
+        }
+        let (lines, instead) = (pieces::Text::new(lines), pieces::Text::new(instead));
+        self.whole
+            .iter()
+            .any(|v| pieces::fewest(v, &lines).is_some_and(|n| pieces::fewest(v, &instead).is_none_or(|m| n < m)))
     }
 
     /// The byte ranges of `text` that hold a saved value in another case, spacing or encoding, each with the marker that stands for

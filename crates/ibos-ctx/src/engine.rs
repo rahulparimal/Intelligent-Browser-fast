@@ -92,9 +92,20 @@ impl Built {
     }
 }
 
-/// Says whether the lines it is given, read one after the other, hold a value that is private when taken together and in no single
-/// line (a value a page shows in pieces).
-pub type JointCheck = Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
+/// What a [`JointCheck`] compares: the prompt if the log grows by a block, and the prompt if it starts again.
+#[derive(Debug)]
+pub struct Joint<'a> {
+    /// The text of every line of the page the log would hold, in the order the model was sent them.
+    pub shown: &'a [String],
+    /// Every line of the log with the new block (the history and notes in it too), and the lines of `shown`.
+    pub grown: &'a [&'a str],
+    /// The same for a log that starts again from the page as it is now.
+    pub restarted: &'a [&'a str],
+}
+
+/// Says whether the grown log would hold a private value taken together that no single line holds (a value a page shows in pieces),
+/// and that a log which starts again would not hold, or not as plainly.
+pub type JointCheck = Arc<dyn Fn(&Joint<'_>) -> bool + Send + Sync>;
 
 /// Owns all per-task context state.
 pub struct ContextEngine {
@@ -348,12 +359,6 @@ impl ContextEngine {
             .chain(delta.added.iter())
             .map(piece)
             .collect();
-        if let Some(joint) = self.joint.clone()
-            && !fresh.is_empty()
-            && joint(&[log.shown.as_slice(), fresh.as_slice()].concat())
-        {
-            return restart_block(self);
-        }
         let mut block = self.history.lines_after(log.last_n).join("\n");
         if !block.is_empty() {
             block.push('\n');
@@ -406,6 +411,21 @@ impl ContextEngine {
         let (delta_tokens, full_tokens) = (self.tok.count(&block), self.tok.count(&prompt.tail));
         if !append_is_cheaper(&self.cfg.cache, fixed, logged, delta_tokens, full_tokens) {
             return restart_block(self);
+        }
+        if let Some(joint) = &self.joint {
+            let shown = [log.shown.as_slice(), fresh.as_slice()].concat();
+            let grown: Vec<&str> = log
+                .blocks
+                .iter()
+                .chain([&block])
+                .flat_map(|b| b.lines())
+                .chain(shown.iter().map(String::as_str))
+                .collect();
+            let now: Vec<String> = screen_rows(snap).iter().map(piece).collect();
+            let restarted: Vec<&str> = prompt.tail.lines().chain(now.iter().map(String::as_str)).collect();
+            if joint(&Joint { shown: &shown, grown: &grown, restarted: &restarted }) {
+                return restart_block(self);
+            }
         }
         let last_n = self.history.last_n();
         if let Some(log) = self.log.as_mut() {
@@ -685,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_block_that_completes_a_value_with_the_lines_the_log_has_written_starts_the_log_again() {
-        let both = |l: &[String]| l.iter().any(|x| x == "piece one") && l.iter().any(|x| x == "piece two");
+        let both = |j: &Joint<'_>| j.shown.iter().any(|x| x == "piece one") && j.shown.iter().any(|x| x == "piece two");
         let mut e = log_engine(CLAUDE);
         e.set_joint_check(Some(Arc::new(both)));
         step(&mut e, 1, snap("u", 60, Some("piece one")));

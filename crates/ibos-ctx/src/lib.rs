@@ -21,7 +21,7 @@ pub mod prompt;
 pub mod tokens;
 pub mod usage;
 
-pub use engine::{Built, ContextConfig, ContextEngine, JointCheck, StepInputs};
+pub use engine::{Built, ContextConfig, ContextEngine, Joint, JointCheck, StepInputs};
 pub use governor::{Governor, Level};
 pub use log::CacheTerms;
 pub use observe::{Elem, Observation, Page, Snapshot};
