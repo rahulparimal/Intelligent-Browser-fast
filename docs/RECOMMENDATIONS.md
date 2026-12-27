@@ -35,7 +35,7 @@ This is the merged result. Where they disagreed with the draft or with each othe
 4. ~~Document extraction in a restricted subprocess~~ **done** (fuzzing and macOS/Windows isolation not done).
 5. Fully-local mode with *external* proof: run a whole task and index under `unshare -n` (loopback only) or a recording proxy. *Accept:* zero non-loopback connections from the process.
 6. Page content marked as untrusted data in the prompt. (Domain policy on every navigation and sub-request: **done**.)
-7. Canary-secret test over a full run (prompts, history, audit log, stderr). Then the vault ([design](security/VAULT-DESIGN.md)), in that order.
+7. ~~Canary-secret test over a full run, then the vault~~ **done**: the vault ([design](security/VAULT-DESIGN.md)) is built; a browser test fills a real form and checks that no value reaches any prompt, the history, the audit log or the run report (it fails if the masking is switched off).
 
 ### P1: measurement (decides everything below)
 8. **Real-model eval harness.** 50 tasks x 3 runs, success judged from what the site received (not the model's own "done"), against browser-use and Playwright MCP on the *same* model; report success with confidence interval, dollars per success, p50 time, failure taxonomy, pass^k. Replace the README headline with it. Target to test: match browser-use's success at 30% or less of its tokens.
@@ -74,6 +74,16 @@ This is the merged result. Where they disagreed with the draft or with each othe
 | Real embedder first | Real eval first | Without judged data nobody can tell whether it helps |
 | Fully-local mode as a unit test | Prove it from outside the process | Chromium is itself the network |
 | Skills, parallel agents, plugin signing, installers | **Deferred or cut** | The agent is not yet proven; there are no users to share with |
+
+## Added after the confidential-data design review
+| Item | Status |
+|---|---|
+| `localhost` is not local when a system proxy is set or a server redirects | **Fixed**: loopback endpoints use no proxy and never follow redirects; black-box tests through the binary fail without the fix |
+| Sensitivity labels, unlabelled = confidential; confidential text never reaches a hosted model or a non-local embedder; extractive answers | **Done**, with canary tests (a recording server receives zero canary bytes; a positive control proves the recorder works) |
+| A local model for confidential data | A loopback model works if the user vouches for it. **No model is bundled** (the reviewer's verdict: download on demand, not in the installer). Not built: managed local model server, model download |
+| Encrypted index for confidential documents | **Design only**: [`design/ENCRYPTED-INDEX.md`](design/ENCRYPTED-INDEX.md) |
+| Fewer model calls (batched actions), scroll marker fix, tidy addresses | **Done**: [`TOKENS.md`](TOKENS.md) |
+| Independent critic test with findings in a CSV | [`reviews/critic-findings.csv`](reviews/critic-findings.csv) |
 
 ## Status of this list
 Phase 1 and phase 2 (items 1 to 4 and part of 6, 17, part of 19) are implemented and tested, and the web page now has the same typo-tolerant search as the command line (the typo code moved into `ibos-search`, used by the web page, the command line and `ibos-retrieval`): 253 tests pass including real-browser end-to-end tests, `clippy -D warnings`
