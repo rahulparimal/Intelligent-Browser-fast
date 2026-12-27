@@ -49,6 +49,7 @@ fn build_prompt(question: &str, hits: &[Hit]) -> Prompt {
         prefix: SYSTEM_PROMPT.to_owned(),
         task_block: String::new(),
         tail: format!("Passages:\n{}\n\nQuestion: {question}", passages.join("\n\n")),
+        ..Prompt::default()
     }
 }
 
@@ -234,8 +235,7 @@ pub(crate) async fn ask(cfg: &Settings, question: &str, hits: &[Hit], route: Rou
 
 /// One tiny request to verify endpoint, model and key.
 pub(crate) async fn test_connection(cfg: &Settings) -> Result<String, String> {
-    let prompt =
-        Prompt { prefix: String::new(), task_block: String::new(), tail: "Reply with the single word: ok".into() };
+    let prompt = Prompt { tail: "Reply with the single word: ok".into(), ..Prompt::default() };
     let req = ChatRequest { model: cfg.llm_model.clone(), prompt, max_tokens: 5, temperature: 0.0 };
     let resp = client(cfg, 1)?.chat(&req).await.map_err(|e| friendly(&e, cfg, false))?;
     Ok(format!("Connected. Model replied: {:?}", resp.text.trim().chars().take(40).collect::<String>()))

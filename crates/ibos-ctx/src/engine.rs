@@ -5,8 +5,9 @@ use std::sync::Arc;
 use crate::artifact::ArtifactStore;
 use crate::governor::{Governor, Level, Plan};
 use crate::history::{History, StepRecord};
-use crate::observe::{Observation, Snapshot, observe, render_compact, render_full};
-use crate::prompt::{Parts, Prompt, assemble};
+use crate::log::{CacheTerms, append_is_cheaper, diff};
+use crate::observe::{Observation, Snapshot, ViewRow, compact_rows, observe, render_compact, render_full};
+use crate::prompt::{CachePlan, Parts, Prompt, assemble};
 use crate::tokens::{Tokenizer, truncate_to_tokens};
 use crate::usage::{Usage, UsageLedger};
 
@@ -31,6 +32,11 @@ pub struct ContextConfig {
     /// Write the page with `render_compact` (no handles on passive text, merged names, folded options) instead of one line per
     /// element. Ignored with `deltas`.
     pub compact_view: bool,
+    /// Keep the prompt as an append-only log (one block per step) when the provider's cache makes that cheaper. Needs `compact_view`.
+    /// Without a cache discount in `cache` the log restarts at every step, which is the stateless prompt.
+    pub append_log: bool,
+    /// What cached prompt text costs at the provider.
+    pub cache: CacheTerms,
     /// Cap on the observation section.
     pub max_observation_tokens: usize,
     /// Cap on the rolling summary.
@@ -48,6 +54,8 @@ impl Default for ContextConfig {
             deltas: false,
             full_refresh_every: 8,
             compact_view: false,
+            append_log: false,
+            cache: CacheTerms::NONE,
             max_observation_tokens: 3000,
             max_summary_tokens: 400,
         }
@@ -91,7 +99,26 @@ pub struct ContextEngine {
     steps_since_full: u32,
     usage: UsageLedger,
     artifacts: ArtifactStore,
+    log: Option<LogState>,
+    restart_log: bool,
 }
+
+/// The blocks the model has been sent, and the page as they leave it.
+struct LogState {
+    prefix: String,
+    task_block: String,
+    blocks: Vec<String>,
+    block_tokens: Vec<usize>,
+    rows: Vec<ViewRow>,
+    url: String,
+    title: String,
+    last_n: u32,
+    appended: usize,
+}
+
+/// A log restarts after this many appended blocks, or when its blocks add up to this many tokens.
+const MAX_APPENDED_BLOCKS: usize = 8;
+const MAX_LOG_TOKENS: usize = 12_000;
 
 impl std::fmt::Debug for ContextEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,6 +143,8 @@ impl ContextEngine {
             steps_since_full: 0,
             usage: UsageLedger::default(),
             artifacts: ArtifactStore::new(),
+            log: None,
+            restart_log: false,
         }
     }
 
@@ -153,7 +182,7 @@ impl ContextEngine {
             self.tok.as_ref(),
         );
         let ledger = self.history.ledger.render();
-        let prompt = assemble(&Parts {
+        let mut prompt = assemble(&Parts {
             system: &self.cfg.system,
             tools: &self.cfg.tools,
             skills: &self.cfg.skills,
@@ -162,15 +191,116 @@ impl ContextEngine {
             history: &history,
             observation: &observation,
         });
+        let mut was_delta = obs.is_delta();
+        if self.cfg.append_log && self.cfg.compact_view && !self.cfg.deltas {
+            // the log grows by one block (everything before it is what the model was sent last time), or starts again
+            was_delta = self.append_or_restart(&input, &prompt);
+            if let Some(log) = &self.log {
+                prompt.tail = log.blocks.join("\n");
+                prompt.blocks.clone_from(&log.blocks);
+            }
+        }
+        let prefix_tokens = self.tok.count(&prompt.prefix);
+        let task_tokens = self.tok.count(&prompt.task_block);
+        if let Some(log) =
+            self.log.as_mut().filter(|_| self.cfg.append_log && self.cfg.compact_view && !self.cfg.deltas)
+        {
+            while log.block_tokens.len() < log.blocks.len() {
+                log.block_tokens.push(self.tok.count(&log.blocks[log.block_tokens.len()]));
+            }
+            prompt.cache = CachePlan {
+                marked_blocks: 2,
+                min_prefix_tokens: self.cfg.cache.min_prefix.unwrap_or(0),
+                prefix_tokens,
+                task_tokens,
+                block_tokens: log.block_tokens.clone(),
+            };
+        }
         self.prev = Some(input.snapshot);
         Built {
             plan,
-            observation_was_delta: obs.is_delta(),
-            prefix_tokens: self.tok.count(&prompt.prefix),
-            task_tokens: self.tok.count(&prompt.task_block),
+            observation_was_delta: was_delta,
+            prefix_tokens,
+            task_tokens,
             tail_tokens: self.tok.count(&prompt.tail),
             prompt,
         }
+    }
+
+    /// Ask for the next prompt to start a new log (a new private label was used, so no earlier block may be sent again).
+    pub fn restart_log(&mut self) {
+        self.restart_log = true;
+    }
+
+    /// Decide between appending a block and starting a new log (whose first block is the stateless tail in `prompt`). `true` if a
+    /// block was appended.
+    fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt) -> bool {
+        let rows = compact_rows(&input.snapshot);
+        let snap = &input.snapshot;
+        let restart_block = |this: &mut Self, rows: Vec<ViewRow>| {
+            this.restart_log = false;
+            let block = prompt.tail.clone();
+            let tokens = this.tok.count(&block);
+            this.log = Some(LogState {
+                prefix: prompt.prefix.clone(),
+                task_block: prompt.task_block.clone(),
+                blocks: vec![block],
+                block_tokens: vec![tokens],
+                rows,
+                url: snap.url.clone(),
+                title: snap.title.clone(),
+                last_n: this.history.last_n(),
+                appended: 0,
+            });
+            false
+        };
+        let Some(log) = self.log.as_ref().filter(|_| !self.restart_log) else { return restart_block(self, rows) };
+        if log.url != snap.url
+            || log.title != snap.title
+            || log.prefix != prompt.prefix
+            || log.task_block != prompt.task_block
+            || log.appended >= MAX_APPENDED_BLOCKS
+            || log.block_tokens.iter().sum::<usize>() >= MAX_LOG_TOKENS
+        {
+            return restart_block(self, rows);
+        }
+        let Some(delta) = diff(&log.rows, &rows) else { return restart_block(self, rows) };
+        let mut block = self.history.lines_after(log.last_n).join("\n");
+        if !block.is_empty() {
+            block.push('\n');
+        }
+        if delta.is_empty() {
+            block.push_str("page unchanged since your last action");
+        } else {
+            // the first block of a log explains the notation; later blocks only use it
+            block.push_str(if log.appended == 0 {
+                "page changed (@A..B: the lines between handle A and handle B are now:)\n"
+            } else {
+                "page changed\n"
+            });
+            block.push_str(&delta.render());
+        }
+        let block = block.trim_end().to_owned();
+        let note = input.note.as_deref().filter(|n| !n.is_empty());
+        let block = match note {
+            Some(n) => format!("{block}\n{n}"),
+            None => block,
+        };
+        let (fixed, logged) =
+            (self.tok.count(&log.prefix) + self.tok.count(&log.task_block), log.block_tokens.iter().sum::<usize>());
+        let (delta_tokens, full_tokens) = (self.tok.count(&block), self.tok.count(&prompt.tail));
+        if !append_is_cheaper(&self.cfg.cache, fixed, logged, delta_tokens, full_tokens) {
+            return restart_block(self, rows);
+        }
+        let last_n = self.history.last_n();
+        if let Some(log) = self.log.as_mut() {
+            log.block_tokens.push(delta_tokens);
+            log.blocks.push(block);
+            log.rows = rows;
+            log.appended += 1;
+            log.last_n = last_n;
+        }
+        true
     }
 
     pub fn record_step(&mut self, step: StepRecord) {
@@ -184,7 +314,7 @@ impl ContextEngine {
     /// Record provider-reported usage; it counts against the task budget.
     pub fn record_usage(&mut self, u: Usage) {
         self.usage.add(u);
-        self.governor.record(u.prompt + u.completion);
+        self.governor.record(u.weighted(&self.cfg.cache));
     }
 
     pub fn level(&self) -> Level {
@@ -341,5 +471,114 @@ mod tests {
     #[test]
     fn debug_does_not_dump_state() {
         assert!(format!("{:?}", engine(10)).contains("ContextEngine"));
+    }
+
+    fn log_engine(cache: CacheTerms) -> ContextEngine {
+        ContextEngine::new(
+            ContextConfig {
+                system: "SYSTEM ".repeat(200),
+                token_budget: 1_000_000,
+                compact_view: true,
+                append_log: true,
+                cache,
+                ..ContextConfig::default()
+            },
+            Arc::new(ApproxTokenizer),
+        )
+    }
+
+    const CLAUDE: CacheTerms = CacheTerms { min_prefix: Some(512), read: 0.05, write: 1.25 };
+
+    fn step(e: &mut ContextEngine, n: u32, s: Snapshot) -> Built {
+        let b = e.next(StepInputs { task: "t", snapshot: s, note: None });
+        e.record_step(StepRecord { n, action: format!("click {n}"), outcome: "clicked".into() });
+        b
+    }
+
+    #[test]
+    fn without_a_cache_discount_the_log_restarts_every_step_and_is_the_stateless_prompt() {
+        let mut log = log_engine(CacheTerms::NONE);
+        let mut plain = ContextEngine::new(
+            ContextConfig {
+                system: "SYSTEM ".repeat(200),
+                token_budget: 1_000_000,
+                compact_view: true,
+                ..ContextConfig::default()
+            },
+            Arc::new(ApproxTokenizer),
+        );
+        for n in 1..=4 {
+            let s = snap("u", 60, (n % 2 == 0).then_some("changed"));
+            let (a, b) = (step(&mut log, n, s.clone()), step(&mut plain, n, s));
+            assert_eq!(a.prompt.tail, b.prompt.tail, "step {n}");
+            assert_eq!(a.total_tokens(), b.total_tokens());
+            assert_eq!(a.prompt.blocks.len(), 1, "one block: the whole stateless tail");
+        }
+    }
+
+    #[test]
+    fn with_a_discount_blocks_are_appended_and_earlier_ones_never_change() {
+        let mut e = log_engine(CLAUDE);
+        let a = step(&mut e, 1, snap("u", 60, None));
+        let b = step(&mut e, 2, snap("u", 60, Some("Welcome")));
+        let c = step(&mut e, 3, snap("u", 60, Some("Welcome back")));
+        assert_eq!(a.prompt.blocks.len(), 1);
+        assert_eq!((b.prompt.blocks.len(), c.prompt.blocks.len()), (2, 3));
+        assert_eq!(b.prompt.blocks[0], a.prompt.blocks[0], "the first block is byte-identical");
+        assert_eq!(c.prompt.blocks[..2], b.prompt.blocks[..], "so are all earlier blocks");
+        assert!(b.prompt.blocks[1].starts_with("1. click 1 -> clicked\n"), "{}", b.prompt.blocks[1]);
+        assert!(b.prompt.blocks[1].contains("Welcome"));
+        assert!(
+            b.tail_tokens > a.tail_tokens,
+            "appending sends more raw tokens, and pays only because they are cached"
+        );
+        assert_eq!(c.prompt.tail, c.prompt.blocks.join("\n"));
+        assert_eq!(c.prompt.cache.marked_blocks, 2);
+    }
+
+    #[test]
+    fn the_log_restarts_on_a_new_address_a_new_private_label_and_after_eight_blocks() {
+        let mut e = log_engine(CLAUDE);
+        step(&mut e, 1, snap("u", 60, None));
+        assert_eq!(step(&mut e, 2, snap("u2", 60, None)).prompt.blocks.len(), 1, "new address");
+        assert_eq!(step(&mut e, 3, snap("u2", 60, Some("a"))).prompt.blocks.len(), 2);
+        e.restart_log();
+        let b = step(&mut e, 4, snap("u2", 60, Some("b")));
+        assert_eq!(b.prompt.blocks.len(), 1, "a private label was used: no earlier block is sent again");
+        assert!(!b.prompt.tail.contains("page changed"));
+        for n in 5..=12 {
+            let want = (n - 4) as usize + 1;
+            let got = step(&mut e, n, snap("u2", 60, Some(&format!("v{n}")))).prompt.blocks.len();
+            assert_eq!(got, want.min(9), "step {n}");
+            if want > 8 {
+                break;
+            }
+        }
+        assert_eq!(step(&mut e, 13, snap("u2", 60, Some("v13"))).prompt.blocks.len(), 1, "after eight appended blocks");
+    }
+
+    #[test]
+    fn a_changed_page_without_a_handle_to_hold_on_to_is_still_rebuilt_exactly() {
+        // the plain text between two links changed: the region around it is written out
+        let mut e = log_engine(CLAUDE);
+        let mut s = snap("u", 60, None);
+        s.elems.insert(900, Elem::new("text", "price 5"));
+        step(&mut e, 1, s.clone());
+        s.elems.get_mut(&900).unwrap().text = "price 6".into();
+        let b = step(&mut e, 2, s);
+        assert!(
+            b.prompt.blocks[1].contains("price 6") && !b.prompt.blocks[1].contains("price 5"),
+            "{}",
+            b.prompt.blocks[1]
+        );
+    }
+
+    #[test]
+    fn the_budget_counts_price_weighted_tokens_and_the_ledger_keeps_the_raw_count() {
+        let mut e = log_engine(CLAUDE);
+        e.record_usage(Usage { prompt: 1000, completion: 10, cached_prompt: 800, cache_write: 100 });
+        assert_eq!(e.usage().total().prompt, 1000);
+        // 100 fresh + 800 * 0.05 + 100 * 1.25 + 10 completion
+        assert_eq!(e.governor.spent(), 275);
     }
 }

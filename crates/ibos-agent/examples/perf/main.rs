@@ -6,7 +6,7 @@
 //! cargo run --release -p ibos-agent --features bench --example perf -- --write docs/BENCHMARKS.md
 //! ```
 //!
-//! Options: `--runs N` (default 5), `--script single|batch` (one action per reply, or batched replies), `--compact` (the compact page view), `--direct` (the task text
+//! Options: `--runs N` (default 5), `--script single|batch` (one action per reply, or batched replies), `--compact` (the compact page view), `--append` (the append-only prompt log, with Claude's cache prices; `--no-discount` assumes none), `--direct` (the task text
 //! contains the address, so the agent opens it without a model call), `--only NAME`, `--check FILE.json` (fail above a stored
 //! baseline), `--label TEXT` (names the run in the report), `--section NAME` (which section of the report to replace; default `agent`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines, clippy::print_stdout, clippy::print_stderr)]
@@ -99,6 +99,8 @@ struct TaskResult {
     per_call: Vec<(usize, usize, usize)>,
     /// the prompts of every run, counted at the end so the tokenizer's tables are not charged to the agent's memory
     raw: Vec<Vec<[String; 3]>>,
+    /// per call of every run: the blocks of the log and how many of the last ones carry a cache marker
+    logs: Vec<Vec<(Vec<String>, usize)>>,
     /// total input tokens of each run
     totals: Vec<usize>,
     /// tokens of the page text alone (from the `page:` line to the end of the prompt) summed over the calls of each run
@@ -110,6 +112,7 @@ struct TaskResult {
     peak_kb: u64,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     write: Option<String>,
     runs: usize,
@@ -117,6 +120,8 @@ struct Args {
     syntax: Syntax,
     direct: bool,
     compact: bool,
+    append: bool,
+    no_discount: bool,
     only: Option<String>,
     check: Option<String>,
     label: String,
@@ -131,6 +136,8 @@ fn parse_args() -> Args {
         syntax: Syntax::Json,
         direct: false,
         compact: false,
+        append: false,
+        no_discount: false,
         only: None,
         check: None,
         label: String::new(),
@@ -145,6 +152,11 @@ fn parse_args() -> Args {
             "--syntax" => a.syntax = if it.next().as_deref() == Some("line") { Syntax::Line } else { Syntax::Json },
             "--direct" => a.direct = true,
             "--compact" => a.compact = true,
+            "--no-discount" => a.no_discount = true,
+            "--append" => {
+                a.compact = true;
+                a.append = true;
+            }
             "--only" => a.only = it.next(),
             "--check" => a.check = it.next(),
             "--label" => a.label = it.next().unwrap_or_default(),
@@ -304,7 +316,17 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
         let (u2, mode, syntax, skip) = (url.clone(), args.mode, args.syntax, usize::from(args.direct));
         let state = Arc::new(std::sync::Mutex::new(script::State));
         let llm = Arc::new(FnLlm::new(move |req, n| script(req, n + skip, &u2, mode, syntax, &state)));
-        let cfg = AgentConfig { model: "bench".into(), compact_view: args.compact, ..AgentConfig::default() };
+        let cfg = AgentConfig {
+            model: "bench".into(),
+            compact_view: args.compact,
+            append_log: args.append,
+            cache: if args.no_discount {
+                ibos_ctx::CacheTerms::NONE
+            } else {
+                ibos_ctx::CacheTerms { min_prefix: Some(512), read: 0.05, write: 1.25 }
+            },
+            ..AgentConfig::default()
+        };
         let t = Instant::now();
         let mut agent = Agent::new(page.clone(), llm.clone(), cfg, Guard::deny_risky(GuardConfig::default()));
         let report = agent.run(&text).await;
@@ -324,6 +346,7 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
             eprintln!("---- call {n}\n{}\n{}\n{}", r.prompt.prefix, r.prompt.task_block, r.prompt.tail);
         }
         res.calls.push(reqs.len());
+        res.logs.push(reqs.iter().map(|r| (r.prompt.blocks.clone(), r.prompt.cache.marked_blocks)).collect());
         res.raw.push(
             reqs.iter()
                 .map(|r| [r.prompt.prefix.clone(), r.prompt.task_block.clone(), r.prompt.tail.clone()])
@@ -354,6 +377,50 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
     res
 }
 
+/// Price-weighted size of the last run of a task, from the prompts as they were sent.
+fn weighted_as_sent(r: &TaskResult, tok: &OpenAiTokenizer, read: f64, write: f64, min: usize) -> f64 {
+    use std::hash::{Hash, Hasher};
+    let (Some(raw), Some(logs)) = (r.raw.last(), r.logs.last()) else { return 0.0 };
+    let mut marked: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut total = 0.0;
+    for (c, (blocks, nmark)) in raw.iter().zip(logs) {
+        // boundaries: end of the system prompt, end of the task block, end of every block, as (text so far, tokens so far)
+        let mut text = String::new();
+        let mut so_far = 0;
+        let mut bounds: Vec<(u64, usize, bool)> = Vec::new();
+        let parts: Vec<&str> = if blocks.is_empty() {
+            vec![&c[0], &c[1], &c[2]]
+        } else {
+            std::iter::once(c[0].as_str())
+                .chain(std::iter::once(c[1].as_str()))
+                .chain(blocks.iter().map(String::as_str))
+                .collect()
+        };
+        let first_marked = if blocks.is_empty() { parts.len() } else { parts.len() - (*nmark).min(blocks.len()) };
+        for (i, part) in parts.iter().enumerate() {
+            text.push_str(part);
+            text.push('\n');
+            so_far += tok.count(part);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            // the system prompt and the task block are always marked; blocks only as far as the log marks them
+            let wants_marker = i < 2 || i >= first_marked;
+            bounds.push((h.finish(), so_far, wants_marker && so_far >= min));
+        }
+        let all = so_far;
+        let hit = bounds.iter().rev().find(|(h, _, _)| marked.contains(h)).map_or(0, |b| b.1);
+        let last_marker = bounds.iter().rev().find(|b| b.2).map_or(0, |b| b.1);
+        let written = last_marker.saturating_sub(hit);
+        total += hit as f64 * read + written as f64 * write + (all - hit - written) as f64;
+        for (h, _, m) in &bounds {
+            if *m {
+                marked.insert(*h);
+            }
+        }
+    }
+    total
+}
+
 fn median_usize(v: &[usize]) -> usize {
     let mut v = v.to_vec();
     v.sort_unstable();
@@ -371,11 +438,12 @@ fn report(res: &[TaskResult], args: &Args, machine: &str, browser: &str, launch_
     let _ = writeln!(
         o,
         "\nCommit `{commit}`, {} UTC. Machine: {machine}. Browser: {browser}. Release build, tokens `o200k_base`. Script: `{:?}`, \
-         address in task: {}, compact view: {}, action syntax: `{:?}`, {} runs per task. Browser launch {launch_ms} ms.\n",
+         address in task: {}, compact view: {}, prompt log: {}, action syntax: `{:?}`, {} runs per task. Browser launch {launch_ms} ms.\n",
         cmd("date", &["-u", "+%Y-%m-%d %H:%M"]),
         args.mode,
         args.direct,
         args.compact,
+        if args.append { if args.no_discount { "on, no cache discount" } else { "on" } } else { "off" },
         args.syntax,
         args.runs
     );
@@ -443,6 +511,19 @@ fn report(res: &[TaskResult], args: &Args, machine: &str, browser: &str, launch_
             }
         }
         let _ = writeln!(o, "| {label} | {} |", fmt_n(w.round() as usize));
+    }
+    // what the provider would bill for the prompts as they were sent: markers at the end of the system prompt, the task block and
+    // the last blocks of the log; a request reads the longest marked prefix a request of the same task wrote before
+    let _ = writeln!(o, "\n### Price-weighted input of the prompts as sent (cache markers and log blocks)\n");
+    let _ = writeln!(o, "| Cached read / write price, smallest prefix | Weighted tokens |\n|---|---|");
+    for (label, read, write, min) in [
+        ("0.05 / 1.25, 512 (Claude 5.5/5.6)", 0.05, 1.25, 512usize),
+        ("0.1 / 1.0, 1,024 (assumed)", 0.1, 1.0, 1024),
+        ("0.5 / 1.0, 1,024 (assumed)", 0.5, 1.0, 1024),
+        ("no discount", 1.0, 1.0, usize::MAX),
+    ] {
+        let total: f64 = res.iter().map(|r| weighted_as_sent(r, &tok, read, write, min)).sum();
+        let _ = writeln!(o, "| {label} | {} |", fmt_n(total.round() as usize));
     }
     let _ = writeln!(o, "\n### Step phases without the model (ms, over all steps of all runs)\n");
     let _ = writeln!(o, "| Task | Phase | p50 | p95 | max |\n|---|---|---|---|---|");

@@ -47,6 +47,11 @@ pub struct AgentConfig {
     /// Show the model the compact page view (see `ibos_ctx::observe::render_compact`). Off by default until the view has been
     /// compared with the old one on a real model; `IBOS_COMPACT_VIEW=1` turns it on for the command-line tools.
     pub compact_view: bool,
+    /// Keep the prompt as an append-only log when the provider's cache (see `cache`) makes that cheaper. Needs `compact_view`.
+    /// Off by default; `IBOS_APPEND_LOG=1` turns it on for the command-line tools.
+    pub append_log: bool,
+    /// What cached prompt text costs at the provider. The default assumes no discount, so the log restarts at every step.
+    pub cache: ibos_ctx::CacheTerms,
     /// Called after every step (for progress output).
     pub on_step: Option<StepCallback>,
 }
@@ -64,6 +69,19 @@ impl std::fmt::Debug for AgentConfig {
     }
 }
 
+impl AgentConfig {
+    /// Take the cache terms from the provider profile of the model.
+    #[must_use]
+    pub fn with_profile(mut self, profile: &ibos_llm::ModelProfile) -> Self {
+        self.cache = ibos_ctx::CacheTerms {
+            min_prefix: profile.cache_min_prefix,
+            read: profile.cache_read,
+            write: profile.cache_write,
+        };
+        self
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -77,6 +95,8 @@ impl Default for AgentConfig {
             guard: GuardConfig::default(),
             tokenizer: None,
             compact_view: false,
+            append_log: false,
+            cache: ibos_ctx::CacheTerms::NONE,
             on_step: None,
         }
     }
@@ -282,6 +302,8 @@ impl Agent {
                 system: self.system_prompt(),
                 token_budget: self.cfg.token_budget,
                 compact_view: self.cfg.compact_view,
+                append_log: self.cfg.append_log,
+                cache: self.cfg.cache,
                 ..ContextConfig::default()
             },
             Arc::clone(&tok),
@@ -605,7 +627,12 @@ impl Agent {
                         if let Action::Type { h, .. } | Action::Select { h, .. } = &action {
                             private_handles.insert(*h);
                         }
+                        let before = used_labels.len();
                         used_labels.extend(prepared.labels.iter().cloned());
+                        if used_labels.len() > before {
+                            // a value that is now redacted may sit in an earlier block of the log: start the log again
+                            ctx.restart_log();
+                        }
                     }
                     // Whatever the step produced (the page title after a `go`, the list `more` returned, an error that quotes the
                     // option asked for) passes through redaction before the audit log, the history or the next prompt can see it.

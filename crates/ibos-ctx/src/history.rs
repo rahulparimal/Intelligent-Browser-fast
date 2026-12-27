@@ -67,6 +67,16 @@ impl History {
         }
     }
 
+    /// The lines of the steps after step `n`, as the history shows them.
+    pub fn lines_after(&self, n: u32) -> Vec<String> {
+        self.recent.iter().filter(|s| s.n > n).map(|s| s.line(400)).collect()
+    }
+
+    /// Number of the newest step, `0` when there is none.
+    pub fn last_n(&self) -> u32 {
+        self.recent.back().map_or(0, |s| s.n)
+    }
+
     pub fn len(&self) -> usize {
         self.recent.len()
     }

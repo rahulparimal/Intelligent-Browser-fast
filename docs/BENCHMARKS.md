@@ -162,9 +162,9 @@ Replies stopped by `max_tokens`, `refusal` or any non-end reason are errors and 
 current, older and unknown models. **Not done:** the one manual live call per provider (no API key or network in this
 environment); the parameters were checked against the Claude API reference only, not against the live API.
 <!-- BEGIN perf:agent-batch -->
-## Agent benchmark: batching script, address in task, compact view, line actions
+## Agent benchmark: batching script, address in task, compact view, line actions, prompt log
 
-Commit `f6caa21`, 2026-12-27 06:45 UTC. Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15 GB, Linux 6.18.44-fc-v5796. Browser: Google Chrome for Testing 159.0.8154.112. Release build, tokens `o200k_base`. Script: `Batch`, address in task: true, compact view: true, action syntax: `Line`, 5 runs per task. Browser launch 118 ms.
+Commit `e343569`, 2026-12-27 07:00 UTC. Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15 GB, Linux 6.18.44-fc-v5796. Browser: Google Chrome for Testing 159.0.8154.112. Release build, tokens `o200k_base`. Script: `Batch`, address in task: true, compact view: true, prompt log: on, action syntax: `Line`, 5 runs per task. Browser launch 107 ms.
 
 ### Tokens
 
@@ -175,14 +175,14 @@ A click reply costs 3 output tokens as a line (`click 12`) and 9 as JSON.
 | login | 2 | 3 | 95 | 95 | 115 | 585 | yes |
 | form_single | 2 | 5 | 167 | 167 | 201 | 699 | yes |
 | form_batch | 2 | 5 | 167 | 167 | 201 | 699 | yes |
-| products | 2 | 3 | 337 | 337 | 516 | 1,012 | yes |
-| shop | 9 | 10 | 763 | 827 | 6,289 | 8,760 | yes |
-| inbox | 3 | 11 | 1161 | 1166 | 3,153 | 4,025 | yes |
-| news | 7 | 8 | 412 | 423 | 2,442 | 4,248 | yes |
-| dash | 4 | 5 | 378 | 406 | 1,312 | 2,288 | yes |
-| article | 4 | 5 | 462 | 462 | 1,630 | 2,610 | yes |
-| rustdoc | 5 | 6 | 354 | 488 | 1,743 | 3,043 | yes |
-| **Total** | **40** | | | | **17,602** | **27,969** | |
+| products | 2 | 3 | 337 | 337 | 548 | 1,012 | yes |
+| shop | 9 | 10 | 2109 | 3568 | 19,057 | 21,163 | yes |
+| inbox | 3 | 11 | 1339 | 1642 | 4,019 | 4,727 | yes |
+| news | 7 | 8 | 1379 | 2297 | 9,306 | 10,923 | yes |
+| dash | 4 | 5 | 897 | 1166 | 2,939 | 3,867 | yes |
+| article | 4 | 5 | 1243 | 1649 | 4,026 | 4,958 | yes |
+| rustdoc | 5 | 6 | 665 | 1170 | 3,461 | 4,676 | yes |
+| **Total** | **40** | | | | **43,873** | **53,309** | |
 
 System prompt 179 tokens, task block 29 tokens (first task).
 
@@ -190,73 +190,82 @@ System prompt 179 tokens, task block 29 tokens (first task).
 
 | Cached read / write price, smallest prefix | Weighted tokens |
 |---|---|
-| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 27,969 |
-| 0.1 / 1.0, 1,024 (assumed) | 27,969 |
-| 0.5 / 1.0, 1,024 (assumed) | 27,969 |
-| no discount | 27,969 |
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 53,309 |
+| 0.1 / 1.0, 1,024 (assumed) | 53,309 |
+| 0.5 / 1.0, 1,024 (assumed) | 53,309 |
+| no discount | 53,309 |
+
+### Price-weighted input of the prompts as sent (cache markers and log blocks)
+
+| Cached read / write price, smallest prefix | Weighted tokens |
+|---|---|
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 20,941 |
+| 0.1 / 1.0, 1,024 (assumed) | 26,326 |
+| 0.5 / 1.0, 1,024 (assumed) | 38,319 |
+| no discount | 53,309 |
 
 ### Step phases without the model (ms, over all steps of all runs)
 
 | Task | Phase | p50 | p95 | max |
 |---|---|---|---|---|
-| login | act | 0.00 | 2.32 | 3.49 |
-|  | distil | 0.08 | 0.10 | 0.12 |
-|  | observe | 1.49 | 2.23 | 4.23 |
-|  | prompt | 0.01 | 0.02 | 0.02 |
+| login | act | 0.00 | 1.87 | 2.02 |
+|  | distil | 0.08 | 0.09 | 0.10 |
+|  | observe | 1.44 | 1.82 | 2.64 |
+|  | prompt | 0.02 | 0.03 | 0.04 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| form_single | act | 0.88 | 2.90 | 3.99 |
-|  | distil | 0.00 | 0.15 | 0.15 |
-|  | observe | 0.00 | 2.64 | 3.22 |
-|  | prompt | 0.00 | 0.03 | 0.03 |
+| form_single | act | 0.65 | 1.51 | 2.66 |
+|  | distil | 0.00 | 0.14 | 0.16 |
+|  | observe | 0.00 | 2.22 | 2.69 |
+|  | prompt | 0.00 | 0.04 | 0.04 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| form_batch | act | 0.69 | 1.62 | 4.14 |
-|  | distil | 0.00 | 0.15 | 0.16 |
-|  | observe | 0.00 | 2.16 | 2.21 |
-|  | prompt | 0.00 | 0.02 | 0.03 |
+| form_batch | act | 0.79 | 1.66 | 2.48 |
+|  | distil | 0.00 | 0.15 | 0.17 |
+|  | observe | 0.00 | 2.26 | 3.57 |
+|  | prompt | 0.00 | 0.04 | 0.04 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| products | act | 0.00 | 1.62 | 1.66 |
-|  | distil | 1.46 | 1.55 | 1.69 |
-|  | observe | 20.15 | 22.60 | 22.95 |
-|  | prompt | 0.02 | 0.03 | 0.03 |
+| products | act | 0.00 | 1.54 | 1.57 |
+|  | distil | 1.40 | 1.53 | 1.62 |
+|  | observe | 19.05 | 21.47 | 22.10 |
+|  | prompt | 0.03 | 0.05 | 0.08 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| shop | act | 1.18 | 163.51 | 174.36 |
-|  | distil | 2.11 | 2.25 | 2.68 |
-|  | observe | 28.20 | 31.91 | 33.18 |
-|  | prompt | 0.05 | 0.07 | 0.08 |
+| shop | act | 1.08 | 168.84 | 169.88 |
+|  | distil | 2.07 | 2.28 | 2.40 |
+|  | observe | 26.21 | 28.47 | 28.62 |
+|  | prompt | 0.12 | 0.14 | 0.17 |
 |  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 0.00 | 151.86 | 152.25 |
-| inbox | act | 155.26 | 160.23 | 167.41 |
-|  | distil | 0.00 | 1.14 | 1.20 |
-|  | observe | 0.00 | 15.15 | 16.59 |
-|  | prompt | 0.00 | 0.12 | 0.13 |
+|  | wait | 0.00 | 151.70 | 151.79 |
+| inbox | act | 155.04 | 157.19 | 161.91 |
+|  | distil | 0.00 | 1.15 | 1.19 |
+|  | observe | 0.00 | 14.62 | 15.13 |
+|  | prompt | 0.00 | 0.27 | 0.28 |
 |  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 151.66 | 152.11 | 152.28 |
-| news | act | 0.95 | 2.06 | 2.25 |
-|  | distil | 1.49 | 1.59 | 2.09 |
-|  | observe | 17.35 | 18.98 | 19.88 |
-|  | prompt | 0.03 | 0.03 | 0.06 |
-|  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 0.00 | 0.00 | 0.00 |
-| dash | act | 0.87 | 1.57 | 1.60 |
-|  | distil | 1.94 | 2.01 | 2.05 |
-|  | observe | 24.86 | 26.86 | 27.14 |
-|  | prompt | 0.04 | 0.04 | 0.04 |
+|  | wait | 151.62 | 151.89 | 152.07 |
+| news | act | 0.87 | 1.82 | 2.30 |
+|  | distil | 1.45 | 1.57 | 1.66 |
+|  | observe | 16.74 | 18.68 | 19.11 |
+|  | prompt | 0.06 | 0.08 | 0.09 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| article | act | 0.62 | 3.20 | 4.27 |
-|  | distil | 0.47 | 0.50 | 0.52 |
-|  | observe | 4.81 | 7.11 | 7.49 |
-|  | prompt | 0.03 | 0.03 | 0.04 |
+| dash | act | 0.85 | 1.24 | 1.68 |
+|  | distil | 1.93 | 2.04 | 2.06 |
+|  | observe | 23.30 | 25.59 | 26.05 |
+|  | prompt | 0.08 | 0.10 | 0.11 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| rustdoc | act | 1.66 | 11.02 | 11.42 |
-|  | distil | 139.30 | 141.29 | 141.74 |
-|  | observe | 690.14 | 755.39 | 758.95 |
-|  | prompt | 0.04 | 0.05 | 0.06 |
+| article | act | 0.64 | 1.59 | 2.94 |
+|  | distil | 0.43 | 0.51 | 0.52 |
+|  | observe | 4.61 | 7.64 | 7.92 |
+|  | prompt | 0.06 | 0.07 | 0.09 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| rustdoc | act | 1.43 | 20.36 | 27.69 |
+|  | distil | 133.51 | 137.71 | 137.96 |
+|  | observe | 656.79 | 721.98 | 728.36 |
+|  | prompt | 0.07 | 0.12 | 0.12 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
 
@@ -264,18 +273,18 @@ System prompt 179 tokens, task block 29 tokens (first task).
 
 | Task | Whole task p50 ms | CDP calls | CDP time ms | CDP data MB | Slowest method (ms) |
 |---|---|---|---|---|---|
-| login | 26 | 24 | 62 | 0.04 | Runtime.evaluate (23) |
-| form_single | 32 | 32 | 66 | 0.07 | Runtime.evaluate (24) |
-| form_batch | 28 | 32 | 65 | 0.07 | Runtime.evaluate (23) |
-| products | 75 | 22 | 258 | 1.30 | Runtime.evaluate (108) |
-| shop | 830 | 89 | 1328 | 7.47 | Runtime.evaluate (538) |
-| inbox | 1480 | 104 | 309 | 1.20 | Runtime.evaluate (119) |
-| news | 199 | 60 | 652 | 3.98 | Runtime.evaluate (266) |
-| dash | 145 | 38 | 549 | 3.22 | Runtime.evaluate (228) |
-| article | 50 | 38 | 154 | 0.69 | Runtime.evaluate (61) |
-| rustdoc | 4822 | 48 | 17394 | 90.55 | Runtime.evaluate (7366) |
+| login | 21 | 24 | 52 | 0.04 | Runtime.evaluate (19) |
+| form_single | 26 | 32 | 57 | 0.07 | Runtime.evaluate (22) |
+| form_batch | 27 | 32 | 60 | 0.07 | Runtime.evaluate (22) |
+| products | 72 | 22 | 239 | 1.30 | Runtime.evaluate (99) |
+| shop | 820 | 89 | 1236 | 7.47 | Runtime.evaluate (499) |
+| inbox | 1475 | 104 | 297 | 1.20 | Runtime.evaluate (114) |
+| news | 190 | 60 | 621 | 3.98 | Runtime.evaluate (255) |
+| dash | 140 | 38 | 512 | 3.22 | Runtime.evaluate (211) |
+| article | 46 | 38 | 145 | 0.69 | Runtime.evaluate (58) |
+| rustdoc | 4602 | 46 | 16545 | 90.65 | Runtime.evaluate (7035) |
 
-Start-up: `intelli-rust --help` 1.8 ms (median of 15).
+Start-up: `intelli-rust --help` 1.7 ms (median of 15).
 
 ### Memory of the agent process (the web server is a separate process)
 
@@ -284,15 +293,15 @@ Before the browser starts: 4 MB.
 | After task | Current RSS MB | Peak RSS MB |
 |---|---|---|
 | login | 6 | 6 |
-| form_single | 6 | 6 |
+| form_single | 7 | 7 |
 | form_batch | 7 | 7 |
-| products | 10 | 11 |
-| shop | 9 | 13 |
-| inbox | 10 | 13 |
-| news | 12 | 13 |
-| dash | 12 | 15 |
+| products | 9 | 10 |
+| shop | 10 | 13 |
+| inbox | 11 | 13 |
+| news | 11 | 13 |
+| dash | 11 | 15 |
 | article | 12 | 15 |
-| rustdoc | 148 | 194 |
+| rustdoc | 139 | 189 |
 
 <!-- END perf:agent-batch -->
 
@@ -310,99 +319,110 @@ batching script **40 calls, 50,178 tokens** (was 50 / 52,904). One fewer model c
 `guard.check_action` and the redirect check and is step 1 in the history; a blocked domain receives no request (tested), as do zero
 or two addresses (the model decides).
 <!-- BEGIN perf:agent-compact -->
-## Agent benchmark: single-step script, compact view
+## Agent benchmark: single-step script, compact view (stateless prompts)
 
-Commit `0f4af38`, 2026-12-27 06:40 UTC. Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15 GB, Linux 6.18.44-fc-v5796. Browser: Google Chrome for Testing 159.0.8154.112. Release build, tokens `o200k_base`. Script: `Single`, address in task: false, compact view: true, action syntax: `Json`, 5 runs per task. Browser launch 119 ms.
+Commit `e343569`, 2026-12-27 07:01 UTC. Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15 GB, Linux 6.18.44-fc-v5796. Browser: Google Chrome for Testing 159.0.8154.112. Release build, tokens `o200k_base`. Script: `Single`, address in task: false, compact view: true, prompt log: off, action syntax: `Json`, 5 runs per task. Browser launch 123 ms.
 
 ### Tokens
 
+A click reply costs 3 output tokens as a line (`click 12`) and 9 as JSON.
+
 | Task | Model calls | Steps | Tail/call median | Tail/call max | Page tokens | Input tokens | Stable across runs (same calls, tokens within 0.5%) |
 |---|---|---|---|---|---|---|---|
-| login | 3 | 3 | 74 | 95 | 122 | 1,220 | yes |
-| form_single | 5 | 5 | 134 | 167 | 415 | 2,320 | yes |
-| form_batch | 3 | 5 | 114 | 167 | 208 | 1,335 | yes |
-| products | 3 | 3 | 259 | 337 | 523 | 1,647 | yes |
-| shop | 10 | 10 | 763 | 827 | 6,296 | 10,375 | yes |
-| inbox | 11 | 11 | 1110 | 1160 | 10,473 | 14,991 | yes |
-| news | 8 | 8 | 412 | 423 | 2,449 | 5,583 | yes |
-| dash | 5 | 5 | 347 | 406 | 1,319 | 3,199 | yes |
-| article | 5 | 5 | 449 | 462 | 1,637 | 3,525 | yes |
-| rustdoc | 6 | 6 | 354 | 488 | 1,750 | 4,089 | yes |
-| **Total** | **59** | | | | **25,192** | **48,284** | |
+| login | 3 | 3 | 74 | 95 | 122 | 755 | yes |
+| form_single | 5 | 5 | 134 | 167 | 415 | 1,545 | yes |
+| form_batch | 3 | 5 | 114 | 167 | 208 | 870 | yes |
+| products | 3 | 3 | 259 | 337 | 523 | 1,182 | yes |
+| shop | 10 | 10 | 764 | 827 | 6,301 | 8,830 | yes |
+| inbox | 11 | 11 | 1158 | 1208 | 10,953 | 13,766 | yes |
+| news | 8 | 8 | 430 | 439 | 2,561 | 4,455 | yes |
+| dash | 5 | 5 | 347 | 406 | 1,319 | 2,424 | yes |
+| article | 5 | 5 | 449 | 462 | 1,637 | 2,750 | yes |
+| rustdoc | 6 | 6 | 354 | 488 | 1,750 | 3,159 | yes |
+| **Total** | **59** | | | | **25,789** | **39,736** | |
 
-System prompt 334 tokens, task block 14 tokens (first task).
+System prompt 179 tokens, task block 14 tokens (first task).
 
 ### Price-weighted input (always resend; full-price token equivalents)
 
 | Cached read / write price, smallest prefix | Weighted tokens |
 |---|---|
-| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 48,284 |
-| 0.1 / 1.0, 1,024 (assumed) | 48,284 |
-| 0.5 / 1.0, 1,024 (assumed) | 48,284 |
-| no discount | 48,284 |
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 39,736 |
+| 0.1 / 1.0, 1,024 (assumed) | 39,736 |
+| 0.5 / 1.0, 1,024 (assumed) | 39,736 |
+| no discount | 39,736 |
+
+### Price-weighted input of the prompts as sent (cache markers and log blocks)
+
+| Cached read / write price, smallest prefix | Weighted tokens |
+|---|---|
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 39,736 |
+| 0.1 / 1.0, 1,024 (assumed) | 39,736 |
+| 0.5 / 1.0, 1,024 (assumed) | 39,736 |
+| no discount | 39,736 |
 
 ### Step phases without the model (ms, over all steps of all runs)
 
 | Task | Phase | p50 | p95 | max |
 |---|---|---|---|---|
-| login | act | 1.86 | 58.30 | 64.41 |
-|  | distil | 0.09 | 0.12 | 0.13 |
-|  | observe | 1.88 | 2.76 | 3.84 |
-|  | prompt | 0.02 | 0.02 | 0.02 |
+| login | act | 1.48 | 54.89 | 59.63 |
+|  | distil | 0.08 | 0.09 | 0.09 |
+|  | observe | 1.60 | 2.25 | 3.27 |
+|  | prompt | 0.01 | 0.02 | 0.02 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| form_single | act | 1.52 | 21.11 | 58.77 |
-|  | distil | 0.13 | 0.16 | 0.18 |
-|  | observe | 2.12 | 3.34 | 4.67 |
-|  | prompt | 0.03 | 0.05 | 0.06 |
+| form_single | act | 1.15 | 16.00 | 18.86 |
+|  | distil | 0.12 | 0.15 | 0.16 |
+|  | observe | 1.81 | 2.75 | 3.38 |
+|  | prompt | 0.02 | 0.02 | 0.04 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| form_batch | act | 1.13 | 19.34 | 19.80 |
-|  | distil | 0.03 | 0.17 | 0.19 |
-|  | observe | 1.70 | 2.26 | 2.92 |
+| form_batch | act | 0.95 | 17.72 | 56.24 |
+|  | distil | 0.02 | 0.16 | 0.17 |
+|  | observe | 1.62 | 2.36 | 3.75 |
 |  | prompt | 0.01 | 0.03 | 0.03 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| products | act | 1.59 | 29.16 | 66.66 |
-|  | distil | 1.51 | 1.67 | 1.69 |
-|  | observe | 22.87 | 23.86 | 24.30 |
-|  | prompt | 0.03 | 0.03 | 0.04 |
-|  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 0.00 | 0.00 | 0.00 |
-| shop | act | 2.11 | 163.76 | 166.00 |
-|  | distil | 2.20 | 2.48 | 3.39 |
-|  | observe | 29.79 | 33.11 | 34.27 |
-|  | prompt | 0.06 | 0.07 | 0.13 |
-|  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 0.00 | 151.96 | 153.30 |
-| inbox | act | 155.07 | 157.04 | 169.14 |
-|  | distil | 1.17 | 1.28 | 1.53 |
-|  | observe | 15.15 | 17.27 | 18.82 |
-|  | prompt | 0.12 | 0.15 | 0.17 |
-|  | redact | 0.00 | 0.00 | 0.00 |
-|  | wait | 151.69 | 151.82 | 151.89 |
-| news | act | 1.05 | 58.30 | 59.04 |
-|  | distil | 1.55 | 1.97 | 2.48 |
-|  | observe | 17.75 | 19.76 | 20.18 |
+| products | act | 1.57 | 23.61 | 60.64 |
+|  | distil | 1.45 | 1.55 | 1.65 |
+|  | observe | 19.78 | 22.58 | 22.66 |
 |  | prompt | 0.03 | 0.04 | 0.06 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| dash | act | 1.45 | 28.49 | 30.18 |
-|  | distil | 2.04 | 2.19 | 5.77 |
-|  | observe | 25.70 | 29.14 | 30.81 |
-|  | prompt | 0.04 | 0.05 | 0.08 |
+| shop | act | 1.94 | 169.02 | 169.89 |
+|  | distil | 2.10 | 2.24 | 2.33 |
+|  | observe | 26.29 | 28.52 | 36.82 |
+|  | prompt | 0.06 | 0.07 | 0.10 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 151.86 | 152.25 |
+| inbox | act | 154.53 | 158.61 | 165.59 |
+|  | distil | 1.13 | 1.23 | 1.76 |
+|  | observe | 13.97 | 15.73 | 20.38 |
+|  | prompt | 0.13 | 0.16 | 0.20 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 151.58 | 151.89 | 152.14 |
+| news | act | 0.88 | 55.10 | 60.10 |
+|  | distil | 1.43 | 1.56 | 1.59 |
+|  | observe | 16.23 | 18.55 | 19.37 |
+|  | prompt | 0.03 | 0.03 | 0.04 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| article | act | 0.82 | 19.10 | 19.31 |
-|  | distil | 0.47 | 0.52 | 0.53 |
-|  | observe | 4.96 | 6.75 | 10.76 |
+| dash | act | 0.98 | 25.31 | 25.37 |
+|  | distil | 1.89 | 2.04 | 2.06 |
+|  | observe | 23.32 | 26.53 | 27.00 |
+|  | prompt | 0.04 | 0.04 | 0.06 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| article | act | 0.75 | 50.65 | 53.16 |
+|  | distil | 0.42 | 0.50 | 0.51 |
+|  | observe | 4.54 | 5.88 | 6.81 |
 |  | prompt | 0.03 | 0.03 | 0.03 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
-| rustdoc | act | 1.71 | 530.72 | 642.84 |
-|  | distil | 140.43 | 143.59 | 143.71 |
-|  | observe | 698.48 | 768.42 | 862.43 |
-|  | prompt | 0.04 | 0.08 | 0.08 |
+| rustdoc | act | 2.11 | 451.44 | 473.65 |
+|  | distil | 131.36 | 136.32 | 151.28 |
+|  | observe | 642.75 | 698.59 | 702.21 |
+|  | prompt | 0.04 | 0.07 | 0.07 |
 |  | redact | 0.00 | 0.00 | 0.00 |
 |  | wait | 0.00 | 0.00 | 0.00 |
 
@@ -410,35 +430,35 @@ System prompt 334 tokens, task block 14 tokens (first task).
 
 | Task | Whole task p50 ms | CDP calls | CDP time ms | CDP data MB | Slowest method (ms) |
 |---|---|---|---|---|---|
-| login | 26 | 28 | 73 | 0.04 | Runtime.evaluate (25) |
-| form_single | 36 | 42 | 98 | 0.13 | Runtime.evaluate (37) |
-| form_batch | 31 | 36 | 78 | 0.07 | Runtime.evaluate (27) |
-| products | 82 | 26 | 284 | 1.30 | Runtime.evaluate (118) |
-| shop | 857 | 93 | 1411 | 7.47 | Runtime.evaluate (574) |
-| inbox | 1604 | 129 | 861 | 4.19 | Runtime.evaluate (345) |
-| news | 210 | 64 | 681 | 3.99 | Runtime.evaluate (277) |
-| dash | 149 | 42 | 582 | 3.22 | Runtime.evaluate (240) |
-| article | 48 | 42 | 164 | 0.69 | Runtime.evaluate (65) |
-| rustdoc | 4886 | 51 | 17688 | 90.66 | Runtime.evaluate (7539) |
+| login | 23 | 28 | 62 | 0.04 | Runtime.evaluate (23) |
+| form_single | 29 | 42 | 84 | 0.13 | Runtime.evaluate (32) |
+| form_batch | 29 | 36 | 71 | 0.07 | Runtime.evaluate (25) |
+| products | 73 | 26 | 260 | 1.30 | Runtime.evaluate (107) |
+| shop | 826 | 93 | 1269 | 7.47 | Runtime.evaluate (511) |
+| inbox | 1580 | 129 | 781 | 4.19 | Runtime.evaluate (313) |
+| news | 193 | 64 | 618 | 3.99 | Runtime.evaluate (251) |
+| dash | 136 | 42 | 523 | 3.22 | Runtime.evaluate (218) |
+| article | 43 | 42 | 139 | 0.69 | Runtime.evaluate (54) |
+| rustdoc | 4535 | 51 | 16318 | 90.66 | Runtime.evaluate (6932) |
 
-Start-up: `intelli-rust --help` 1.8 ms (median of 15).
+Start-up: `intelli-rust --help` 1.6 ms (median of 15).
 
 ### Memory of the agent process (the web server is a separate process)
 
-Before the browser starts: 5 MB.
+Before the browser starts: 4 MB.
 
 | After task | Current RSS MB | Peak RSS MB |
 |---|---|---|
 | login | 6 | 6 |
 | form_single | 7 | 7 |
 | form_batch | 7 | 7 |
-| products | 9 | 11 |
-| shop | 9 | 14 |
-| inbox | 11 | 14 |
-| news | 11 | 14 |
-| dash | 14 | 16 |
-| article | 14 | 16 |
-| rustdoc | 140 | 169 |
+| products | 10 | 11 |
+| shop | 11 | 13 |
+| inbox | 11 | 13 |
+| news | 12 | 13 |
+| dash | 14 | 15 |
+| article | 14 | 15 |
+| rustdoc | 69 | 162 |
 
 <!-- END perf:agent-compact -->
 
@@ -463,3 +483,170 @@ whole reply is rejected and the model is told why; remarks without an action wor
 (target at most 180; old JSON prompt 312, unchanged when `compact_view` is off). A click reply costs **3 output tokens** instead of 9.
 Batching script, address in the task, compact view, line replies: **40 calls, 27,969 raw input tokens** (target at most 28,500;
 single-step baseline 59 calls, 71,701).
+<!-- BEGIN perf:agent-append -->
+## Agent benchmark: single-step script, compact view, prompt log (Claude cache prices)
+
+Commit `e343569`, 2026-12-27 07:00 UTC. Machine: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 vCPU, 15 GB, Linux 6.18.44-fc-v5796. Browser: Google Chrome for Testing 159.0.8154.112. Release build, tokens `o200k_base`. Script: `Single`, address in task: false, compact view: true, prompt log: on, action syntax: `Json`, 5 runs per task. Browser launch 116 ms.
+
+### Tokens
+
+A click reply costs 3 output tokens as a line (`click 12`) and 9 as JSON.
+
+| Task | Model calls | Steps | Tail/call median | Tail/call max | Page tokens | Input tokens | Stable across runs (same calls, tokens within 0.5%) |
+|---|---|---|---|---|---|---|---|
+| login | 3 | 3 | 74 | 95 | 122 | 755 | yes |
+| form_single | 5 | 5 | 134 | 167 | 415 | 1,545 | yes |
+| form_batch | 3 | 5 | 114 | 167 | 208 | 870 | yes |
+| products | 3 | 3 | 259 | 337 | 555 | 1,182 | yes |
+| shop | 10 | 10 | 2109 | 3568 | 19,069 | 21,233 | yes |
+| inbox | 11 | 11 | 1222 | 1366 | 12,097 | 14,577 | yes |
+| news | 8 | 8 | 1379 | 2297 | 9,313 | 11,018 | yes |
+| dash | 5 | 5 | 647 | 1166 | 2,946 | 4,003 | yes |
+| article | 5 | 5 | 829 | 1649 | 4,033 | 5,098 | yes |
+| rustdoc | 6 | 6 | 665 | 1170 | 3,468 | 4,792 | yes |
+| **Total** | **59** | | | | **52,226** | **65,073** | |
+
+System prompt 179 tokens, task block 14 tokens (first task).
+
+### Price-weighted input (always resend; full-price token equivalents)
+
+| Cached read / write price, smallest prefix | Weighted tokens |
+|---|---|
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 65,068 |
+| 0.1 / 1.0, 1,024 (assumed) | 65,068 |
+| 0.5 / 1.0, 1,024 (assumed) | 65,068 |
+| no discount | 65,068 |
+
+### Price-weighted input of the prompts as sent (cache markers and log blocks)
+
+| Cached read / write price, smallest prefix | Weighted tokens |
+|---|---|
+| 0.05 / 1.25, 512 (Claude 5.5/5.6) | 25,192 |
+| 0.1 / 1.0, 1,024 (assumed) | 32,421 |
+| 0.5 / 1.0, 1,024 (assumed) | 46,931 |
+| no discount | 65,068 |
+
+### Step phases without the model (ms, over all steps of all runs)
+
+| Task | Phase | p50 | p95 | max |
+|---|---|---|---|---|
+| login | act | 1.51 | 15.45 | 22.12 |
+|  | distil | 0.07 | 0.08 | 0.09 |
+|  | observe | 1.58 | 2.25 | 3.54 |
+|  | prompt | 0.02 | 0.03 | 0.03 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| form_single | act | 1.44 | 16.84 | 18.53 |
+|  | distil | 0.11 | 0.15 | 0.16 |
+|  | observe | 1.76 | 2.46 | 2.58 |
+|  | prompt | 0.03 | 0.04 | 0.04 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| form_batch | act | 0.92 | 15.41 | 16.01 |
+|  | distil | 0.02 | 0.14 | 0.17 |
+|  | observe | 1.57 | 2.22 | 2.98 |
+|  | prompt | 0.01 | 0.04 | 0.04 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| products | act | 1.57 | 23.29 | 56.44 |
+|  | distil | 1.39 | 1.53 | 1.58 |
+|  | observe | 18.95 | 22.00 | 22.49 |
+|  | prompt | 0.03 | 0.07 | 0.08 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| shop | act | 1.98 | 167.12 | 171.57 |
+|  | distil | 2.12 | 2.27 | 2.54 |
+|  | observe | 26.61 | 28.10 | 31.42 |
+|  | prompt | 0.12 | 0.17 | 0.17 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 151.84 | 152.24 |
+| inbox | act | 154.59 | 162.54 | 167.27 |
+|  | distil | 1.14 | 1.21 | 1.23 |
+|  | observe | 14.26 | 16.30 | 16.86 |
+|  | prompt | 0.24 | 0.28 | 0.31 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 151.60 | 151.77 | 152.02 |
+| news | act | 0.92 | 54.46 | 59.25 |
+|  | distil | 1.50 | 1.74 | 2.73 |
+|  | observe | 16.75 | 18.79 | 19.19 |
+|  | prompt | 0.07 | 0.10 | 0.12 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| dash | act | 1.00 | 58.29 | 58.61 |
+|  | distil | 1.91 | 2.10 | 2.12 |
+|  | observe | 23.54 | 26.09 | 26.19 |
+|  | prompt | 0.08 | 0.11 | 0.12 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| article | act | 0.73 | 52.02 | 52.57 |
+|  | distil | 0.44 | 0.48 | 0.49 |
+|  | observe | 4.64 | 6.32 | 6.53 |
+|  | prompt | 0.06 | 0.07 | 0.07 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+| rustdoc | act | 2.00 | 454.84 | 472.29 |
+|  | distil | 133.59 | 155.26 | 157.08 |
+|  | observe | 657.28 | 720.02 | 729.92 |
+|  | prompt | 0.07 | 0.13 | 0.15 |
+|  | redact | 0.00 | 0.00 | 0.00 |
+|  | wait | 0.00 | 0.00 | 0.00 |
+
+### Whole task and DevTools traffic (per run)
+
+| Task | Whole task p50 ms | CDP calls | CDP time ms | CDP data MB | Slowest method (ms) |
+|---|---|---|---|---|---|
+| login | 21 | 28 | 59 | 0.04 | Runtime.evaluate (22) |
+| form_single | 30 | 42 | 80 | 0.13 | Runtime.evaluate (31) |
+| form_batch | 26 | 36 | 64 | 0.07 | Runtime.evaluate (23) |
+| products | 71 | 26 | 246 | 1.30 | Runtime.evaluate (101) |
+| shop | 821 | 93 | 1252 | 7.47 | Runtime.evaluate (504) |
+| inbox | 1590 | 129 | 798 | 4.19 | Runtime.evaluate (318) |
+| news | 195 | 64 | 636 | 3.99 | Runtime.evaluate (258) |
+| dash | 141 | 42 | 526 | 3.22 | Runtime.evaluate (216) |
+| article | 45 | 42 | 146 | 0.69 | Runtime.evaluate (56) |
+| rustdoc | 4628 | 50 | 16656 | 90.66 | Runtime.evaluate (7080) |
+
+Start-up: `intelli-rust --help` 1.8 ms (median of 15).
+
+### Memory of the agent process (the web server is a separate process)
+
+Before the browser starts: 4 MB.
+
+| After task | Current RSS MB | Peak RSS MB |
+|---|---|---|
+| login | 6 | 6 |
+| form_single | 7 | 7 |
+| form_batch | 7 | 7 |
+| products | 10 | 11 |
+| shop | 11 | 14 |
+| inbox | 11 | 14 |
+| news | 11 | 14 |
+| dash | 13 | 15 |
+| article | 13 | 15 |
+| rustdoc | 126 | 155 |
+
+<!-- END perf:agent-append -->
+
+### Step 7: append-only prompt log with a cost model (`append_log`, off by default; needs `compact_view`)
+The prompt is a prefix, a task block and a list of blocks in one user message. Block 0 is the history window and the whole page; each
+later block is `n. action -> outcome` lines plus what changed, written as regions (`@A..B`: the lines between the unchanged lines
+with handles A and B are now these; plain text that changed is covered by the region around it, so no handle is needed for it).
+Every step the engine prices appending against starting again (horizon two steps, the provider's read, write and minimum prefix) and
+restarts always when there is no discount, on a new address or title, after 8 appended blocks, at 12,000 tokens, when the prefix or
+task block changed, and when a private label was used (I5). Anthropic requests mark the last two blocks, and leave out markers
+whose prefix is shorter than the minimum. The task budget counts price-weighted tokens; `UsageLedger` keeps the raw count.
+
+| Measure | Result | Target |
+|---|---|---|
+| Raw input, 40-call batching script, no cache discount, log on vs Step 6 | 28,220 vs 28,220 (identical prompts, tested) | within 1% |
+| Price-weighted input at Claude prices, 59-call single-step script (prompts as sent, markers and reads simulated) | **25,192** (stateless compact view: 39,736) | at most 23,000: **NOT MET** |
+| Same, 40-call batching script with address in task and line actions | 20,941 (stateless: 28,220) | no target |
+| Raw input, 59 calls, log on (Claude prices) | 65,073 (stateless 39,736): appending sends more, and only pays through the cache | design: about +60% |
+| Live check that `cache_read_input_tokens` is above zero | **not done**: no API key or network in this environment | |
+
+The 23,000 target (design simulation 21,423) is not reached: 25,192. Scrolling tasks (news, dash, article, rustdoc, shop) replace
+most of the page every step, so their changes cost about a whole page at the cache write price (1.25) and gain little; the design's
+simulation wrote removed elements as ranges, which this format cannot do for plain text without handles. Tasks that change a few
+lines (inbox 13,766 → 4,618, form fills) gain 60 to 70%. Earlier blocks are byte-identical between two requests of one log
+(tested), the old view plus the delta rebuilds the new view in order (property test), a value shown before its label is used is in no
+block sent afterwards (new canary test over every block and the Anthropic wire body).

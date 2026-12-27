@@ -176,11 +176,27 @@ struct Row<'a> {
 /// - Text that says a value is withheld (`[hidden]`, `[private`) is never merged or shortened.
 pub fn render_compact(s: &Snapshot) -> String {
     let mut out = header(s);
-    write_compact(&mut out, &s.elems, s.elems.keys());
-    if s.more_below > 0 {
-        let _ = writeln!(out, "(+{} more below; scroll to see)", s.more_below);
+    for r in compact_rows(s) {
+        out.push_str(&r.text);
+        out.push('\n');
     }
     out
+}
+
+/// One line of the compact view: the handle if the model can act on it, and the line as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRow {
+    pub key: Option<u32>,
+    pub text: String,
+}
+
+/// The lines of the compact view of `s` (without the `page:` header), the closing `more below` line included.
+pub fn compact_rows(s: &Snapshot) -> Vec<ViewRow> {
+    let mut rows = rows_of(&s.elems);
+    if s.more_below > 0 {
+        rows.push(ViewRow { key: None, text: format!("(+{} more below; scroll to see)", s.more_below) });
+    }
+    rows
 }
 
 /// The words that end both `text` and `other` (state flags such as `[checked]` aside), if they are at least 10 characters long and
@@ -212,8 +228,8 @@ fn shared_tail(text: &str, other: &str) -> Option<String> {
     best
 }
 
-fn write_compact(out: &mut String, page: &Page, ids: impl Iterator<Item = u32>) {
-    let elems: Vec<(u32, &Elem)> = ids.filter_map(|h| page.get(&h).map(|e| (h, e))).collect();
+fn rows_of(page: &Page) -> Vec<ViewRow> {
+    let elems: Vec<(u32, &Elem)> = page.iter().collect();
     let mut rows: Vec<Row<'_>> = Vec::with_capacity(elems.len());
     let mut at = 0;
     while at < elems.len() {
@@ -295,17 +311,26 @@ fn write_compact(out: &mut String, page: &Page, ids: impl Iterator<Item = u32>) 
             r.text = r.text.replacen(run.as_str(), "~", 1);
         }
     }
-    for r in rows {
-        if r.actionable {
-            let _ = writeln!(out, "{} {} {}", r.handle, r.role, r.text);
-        } else if is_heading(r.role) {
-            let _ = writeln!(out, "# {}", r.text);
-        } else if r.role == "img" {
-            let _ = writeln!(out, "img {}", r.text);
-        } else {
-            let _ = writeln!(out, "{}", r.text);
-        }
-    }
+    rows.into_iter()
+        .map(|r| {
+            if r.actionable {
+                ViewRow { key: Some(r.handle), text: format!("{} {} {}", r.handle, r.role, r.text) }
+            } else if is_heading(r.role) {
+                ViewRow { key: None, text: format!("# {}", r.text) }
+            } else if r.role == "img" {
+                ViewRow { key: None, text: format!("img {}", r.text) }
+            } else if r
+                .text
+                .split_once(' ')
+                .is_some_and(|(w, _)| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+            {
+                // plain text that starts with a number and a space would read as `handle role text`
+                ViewRow { key: None, text: format!("- {}", r.text) }
+            } else {
+                ViewRow { key: None, text: r.text }
+            }
+        })
+        .collect()
 }
 
 /// Send only what changed since `prev`, falling back to the full page when the URL changed, when there is no previous

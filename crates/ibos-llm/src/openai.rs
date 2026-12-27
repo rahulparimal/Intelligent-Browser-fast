@@ -140,7 +140,7 @@ mod tests {
         assert!(matches!(OpenAiCompat::parse(&v).unwrap().complete(), Err(LlmError::Truncated)));
         let body = OpenAiCompat::body(&crate::ChatRequest {
             model: "m".into(),
-            prompt: ibos_ctx::Prompt { prefix: String::new(), task_block: String::new(), tail: String::new() },
+            prompt: ibos_ctx::Prompt::default(),
             max_tokens: 5,
             temperature: 0.0,
         });

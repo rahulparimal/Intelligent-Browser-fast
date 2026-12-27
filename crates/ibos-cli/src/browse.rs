@@ -124,11 +124,16 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         tokenizer: Some(tokenizer()),
         // off until the compact page view has been compared with the old one on a real model
         compact_view: std::env::var("IBOS_COMPACT_VIEW").is_ok_and(|v| v == "1"),
+        append_log: std::env::var("IBOS_APPEND_LOG").is_ok_and(|v| v == "1"),
         on_step: Some(Arc::new(|s| {
             eprintln!("step {}: {} -> {}", s.n, s.action, s.outcome.lines().next().unwrap_or(""));
         })),
         ..AgentConfig::default()
-    };
+    }
+    .with_profile(&ibos_llm::ModelProfile::for_model(
+        if resolved.provider == "anthropic" { ibos_llm::Provider::Anthropic } else { ibos_llm::Provider::OpenAiCompat },
+        &resolved.model,
+    ));
     eprintln!("model: {}:{}", resolved.provider, resolved.model);
     if a.private && matches!(a.confirm, Confirm::Off) {
         eprintln!("warning: --confirm off also switches off the question before passwords and cards are typed.");

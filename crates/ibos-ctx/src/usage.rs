@@ -14,6 +14,18 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+impl Usage {
+    /// What the call costs in ordinary-input tokens under `terms`: cached reads and cache writes at their prices, the rest at 1.0,
+    /// plus the completion. Under [`CacheTerms::NONE`] this is `prompt + completion`.
+    pub fn weighted(&self, terms: &crate::log::CacheTerms) -> u64 {
+        let cached = self.cached_prompt.min(self.prompt);
+        let written = self.cache_write.min(self.prompt - cached);
+        let fresh = self.prompt - cached - written;
+        let w = fresh as f64 + cached as f64 * terms.read + written as f64 * terms.write + self.completion as f64;
+        w.round() as u64
+    }
+}
+
 /// Accumulates usage over a task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageLedger {
