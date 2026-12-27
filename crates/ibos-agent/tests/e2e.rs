@@ -670,6 +670,15 @@ async fn a_form_is_filled_from_private_data_and_no_value_ever_reaches_the_model_
         assert!(!log.contains(secret), "{secret} is in the audit log");
         assert!(!steps.contains(secret), "{secret} is in the run report");
     }
+    // without the time stamps and the port of the test server, which can hold the digits 4242 by chance
+    let port = base.rsplit(':').next().unwrap().trim_end_matches('/').to_owned();
+    let without_ts = |l: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+        v.as_object_mut().unwrap().remove("ts");
+        v.to_string()
+    };
+    let log = log.lines().map(without_ts).collect::<String>().replace(&port, "PORT");
+    let everything = everything.replace(&port, "PORT");
     for part in ["Canary", "4242", "pw-"] {
         assert!(!everything.contains(part), "a piece of a private value reached the model: {part}");
         assert!(!log.contains(part), "a piece is in the audit log: {part}");
