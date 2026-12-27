@@ -417,7 +417,7 @@ impl Vault {
                 let marker = format!("[private:{label}]");
                 let digits: String = e.value.chars().filter(char::is_ascii_digit).collect();
                 let mostly_digits =
-                    digits.len() >= 8 && e.value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'));
+                    digits.len() >= 8 && e.value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.'));
                 let chars: Vec<(usize, char)> = e.value.char_indices().collect();
                 let cuts = if chars.len() < 8 {
                     Vec::new()
@@ -553,7 +553,7 @@ fn digit_run_max(text: &str) -> usize {
                 now += 1;
                 best = best.max(now);
             }
-            b' ' | b'-' => {}
+            b' ' | b'-' | b'.' => {}
             _ => now = 0,
         }
     }
@@ -653,7 +653,7 @@ fn split_csv(line: &str) -> Option<Vec<String>> {
 /// any run of digits, spaces and dashes whose digits equal the saved digits is replaced.
 fn redact_digit_runs(text: &str, value: &str, marker: &str) -> String {
     let digits: String = value.chars().filter(char::is_ascii_digit).collect();
-    let mostly_digits = digits.len() >= 8 && value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'));
+    let mostly_digits = digits.len() >= 8 && value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.'));
     if !mostly_digits {
         return text.to_owned();
     }
@@ -667,11 +667,11 @@ fn redact_digit_runs_of(text: &str, digits: &str, marker: &str) -> String {
     while i < chars.len() {
         if chars[i].is_ascii_digit() {
             let mut j = i;
-            while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], ' ' | '-')) {
+            while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], ' ' | '-' | '.')) {
                 j += 1;
             }
             let run: String = chars[i..j].iter().collect();
-            let trimmed = run.trim_end_matches([' ', '-']);
+            let trimmed = run.trim_end_matches([' ', '-', '.']);
             let run_digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
             if run_digits == digits {
                 out.push_str(marker);
@@ -731,6 +731,9 @@ fn variants(value: &str) -> Vec<String> {
         .replace('\'', "&#39;");
     let mut v = vec![value.to_owned(), enc(false), enc(true), html];
     v.extend(loose::base64_forms(value));
+    if value.len() >= 4 {
+        v.extend(loose::hex_forms(value));
+    }
     v.sort_by_key(|x| std::cmp::Reverse(x.len()));
     v.dedup();
     v
@@ -748,8 +751,26 @@ fn chosen_keys(v: &Vault, also: &std::collections::HashSet<String>) -> Vec<loose
 fn loose_keys(label: &str, e: &Entry) -> Vec<loose::Key> {
     let marker = format!("[private:{label}]");
     let min = if e.sensitive { 5 } else { 7 };
-    let mut keys: Vec<loose::Key> = loose::Key::new(&e.value, &marker, min).into_iter().collect();
+    // a short number is found only as it was typed: in other spacings it would take the page numbers of a list
+    let short_number = e.value.len() < 8 && e.value.bytes().all(|b| b.is_ascii_digit());
+    let mut keys: Vec<loose::Key> =
+        if short_number { Vec::new() } else { loose::Key::new(&e.value, &marker, min).into_iter().collect() };
     keys.extend(loose::date_forms(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 6)));
+    keys.extend(loose::swapped_name(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 7)));
+    if e.sensitive && !short_number {
+        // inside a longer base64 text (`user:` + value), as bytes in hexadecimal
+        keys.extend(loose::base64_inside(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 8)));
+        keys.extend(loose::hex_forms(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 8)));
+        // Parts of the value, for a page that shows it in pieces that no search for the whole value can join (separated by other
+        // elements, a title and a heading, one character per tag): each half of a value of 10 or more characters.
+        let folded: Vec<char> = loose::fold(&e.value).text.chars().collect();
+        let n = folded.len();
+        let part = |a: usize, b: usize| loose::Key::from_folded(folded[a..b].iter().collect(), &marker, 5);
+        if n >= 10 {
+            keys.extend(part(0, n.div_ceil(2)));
+            keys.extend(part(n.div_ceil(2), n));
+        }
+    }
     keys
 }
 
@@ -1114,6 +1135,51 @@ mod tests {
         // the labels used decide what is redacted
         let none = std::collections::HashSet::new();
         assert_eq!(v.redactor(&none).apply("Springfield 12 Canary Lane & Co"), "Springfield 12 Canary Lane & Co");
+    }
+
+    /// C104: every layer has a test of its own, so that taking one away is seen even though another layer would still catch the text.
+    #[test]
+    fn each_layer_of_redaction_has_a_test_of_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        v.set("site_password", "S3cr3t&Canary 4471", &["bank.example"], true).unwrap();
+        v.set("full_name", "Ada Canaryson", &["bank.example"], false).unwrap();
+        v.set("birth_date", "1987-03-14", &["bank.example"], false).unwrap();
+        let none = std::collections::HashSet::new();
+        let used: std::collections::HashSet<String> = ["full_name".to_owned(), "birth_date".to_owned()].into();
+        // the exact layer: the value in its usual encodings, whole
+        let forms = variants("S3cr3t&Canary 4471");
+        for want in ["UzNjcjN0JkNhbmFyeSA0NDcx", "533363723374", "S3cr3t%26Canary%204471", "S3cr3t&amp;Canary 4471"] {
+            assert!(forms.iter().any(|f| f.contains(want)), "{want} is not among the exact forms");
+        }
+        // the loose layer, one thing at a time: only `spans` uses it
+        let r = v.redactor(&used);
+        let found = |text: &str| !r.spans(text).is_empty();
+        assert!(found("x dXNlcjpTM2NyM3QmQ2FuYXJ5IDQ0NzE y"), "base64 inside a longer base64 text (user:value)");
+        assert!(found("x S3cr3t&Ca y"), "the first half of a sensitive value");
+        assert!(found("x nary 4471 y"), "the second half of a sensitive value");
+        assert!(
+            found("x 14/03/87 y") && found("x 14. M\u{e4}rz 1987 y"),
+            "a date with a short year, with a German month"
+        );
+        assert!(found("x Canaryson, Ada y"), "a name the other way round");
+        assert!(found("x S-3-c-r-3-t&Canary-4471 y"), "dashes between the letters");
+        assert!(found("x \\u0026 S3cr3t\\u0026Canary 4471 y"), "a JSON escape");
+        assert!(found("x S3cr3t%2526Canary%25204471 y"), "encoded twice");
+        assert!(found("x \u{ff33}\u{ff13}\u{ff43}\u{ff52}\u{ff13}\u{ff54}&Canary 4471 y"), "full-width letters");
+        // not found: ordinary words, and halves of a value that is not sensitive
+        assert!(!found("the canary sings") && !found("x Ada y"), "ordinary words stay");
+        let r = v.redactor(&none);
+        assert!(
+            r.spans("Canaryson, Ada 14/03/87 Ada Cana").is_empty(),
+            "values that were not typed and are not sensitive stay"
+        );
+        // a short number is found as typed only
+        let d2 = tempfile::tempdir().unwrap();
+        let mut v2 = fresh(d2.path());
+        v2.set("bank_pin", "123456", &["bank.example"], true).unwrap();
+        assert!(v2.redactor(&none).spans("1 2 3 4 5 6 7").is_empty());
+        assert_eq!(v2.redactor(&none).apply("pin 123456 end"), "pin [private:bank_pin] end");
     }
 
     #[test]

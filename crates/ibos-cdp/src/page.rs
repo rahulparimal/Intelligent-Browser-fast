@@ -49,7 +49,7 @@ pub struct Page {
     target: String,
     nav_timeout: Duration,
     /// What JavaScript dialogs (alert, confirm, prompt) said since the last [`take_dialogs`](Page::take_dialogs).
-    dialogs: Arc<std::sync::Mutex<Vec<String>>>,
+    dialogs: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// The document, script, XHR and fetch requests that have started and not finished: request id -> frame id.
     open_requests: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Requests that were already open when the current action began (a long poll, a hanging fetch): the page is not waiting
@@ -65,6 +65,9 @@ impl std::fmt::Debug for Page {
 
 /// Runs in every document: remembers when anything in it last changed.
 const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now() }; window.__ibosQuiet = q; new MutationObserver(() => { q.last = performance.now(); }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
+
+/// The most characters of a dialog's message that are kept.
+const MAX_DIALOG: usize = 8000;
 
 fn fmt_err(method: &str, detail: impl Into<String>) -> CdpError {
     CdpError::Format { method: method.to_owned(), detail: detail.into() }
@@ -119,8 +122,10 @@ impl Page {
                 let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
                 let kind = p["type"].as_str().unwrap_or("alert").to_owned();
                 let accept = matches!(kind.as_str(), "alert" | "beforeunload");
-                let message: String = p["message"].as_str().unwrap_or("").chars().take(200).collect();
-                log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{kind}: {message}"));
+                // The whole message is kept (up to a bound for memory only): whoever shows it to a model cuts it, after it has been
+                // checked for private values. A cut here would leave the front of a value in the text, where no check can see it.
+                let message: String = p["message"].as_str().unwrap_or("").chars().take(MAX_DIALOG).collect();
+                log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((kind, message));
                 let _ = conn.call("Page.handleJavaScriptDialog", json!({"accept": accept}), Some(&session)).await;
             }
         });
@@ -224,9 +229,22 @@ impl Page {
         }
     }
 
-    /// Dialogs that appeared since the last call, as `kind: message`.
-    pub fn take_dialogs(&self) -> Vec<String> {
+    /// Dialogs that appeared since the last call, as `(kind, whole message)`.
+    pub fn take_dialog_events(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.dialogs.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Dialogs that appeared since the last call, as `kind: message` (the message cut to 200 characters).
+    pub fn take_dialogs(&self) -> Vec<String> {
+        self.take_dialog_events()
+            .into_iter()
+            .map(|(k, m)| format!("{k}: {}", m.chars().take(200).collect::<String>()))
+            .collect()
+    }
+
+    /// Whether a dialog has appeared since the last [`take_dialog_events`](Self::take_dialog_events).
+    pub fn has_dialogs(&self) -> bool {
+        !self.dialogs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {

@@ -1,0 +1,254 @@
+//! Regression tests for the third critic round (C88-C116): each one reproduces what the critic found, against real Chromium and a
+//! local site, and asserts the fixed behaviour. The privacy tests run in the default configuration, with the compact view, and with
+//! the compact view and the append-only log. Skipped without a browser unless `IBOS_REQUIRE_BROWSER=1`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::many_single_char_names, clippy::too_many_lines)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use ibos_agent::{Agent, Guard, GuardConfig};
+use ibos_llm::{ChatRequest, FnLlm};
+
+// ---- privacy: what a page echoes (C88, C93, C94, C100, C105) ----------------------------------------------------------------
+
+/// `(name, script run when Continue is clicked, field to type into, placeholder, needles that must not reach anything)`.
+type Case = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+
+const SITE_PW: &str = "{{private:site_password}}";
+const TOKEN: &str = "{{private:api_token}}";
+const CARD: &str = "{{private:card_number}}";
+
+fn echo_page(script: &str) -> String {
+    let form = "<label>Password <input id=p></label><label>Full name <input id=n></label><label>Birth date <input id=d></label><label>Token <input id=t></label><button id=go>Continue</button><div id=r></div>";
+    page("T", &format!("{form}<script>document.getElementById('go').onclick=()=>{{ {script} }}</script>"))
+}
+
+/// Type the private value into `field`, click Continue, finish: nothing the page then shows may hold the needles.
+async fn echo(m: (&'static str, bool, bool), cases: &[Case]) {
+    let Some((_b, p)) = browser().await else { return };
+    let mut pages: Pages = vec![];
+    for (i, c) in cases.iter().enumerate() {
+        pages.push((Box::leak(format!("/c{i}").into_boxed_str()), echo_page(c.1)));
+    }
+    let (b, _) = serve(pages).await;
+    for (i, c) in cases.iter().enumerate() {
+        let (u, field, ph) = (format!("{b}/c{i}"), c.2.to_owned(), c.3.to_owned());
+        let o = run_private(p.clone(), m, "fill it", true, move |r, n| match n {
+            0 => go(&u),
+            1 => typ(h(r, "input", &field), &ph),
+            2 => click(h(r, "btn", "Continue")),
+            _ => done(),
+        })
+        .await;
+        no_leak(c.0, m.0, &o, 0, c.4);
+    }
+}
+
+/// C88: a dialog is cut after the value is removed, not before, and a value over several dialogs is one value.
+async fn dialogs(m: (&'static str, bool, bool)) {
+    echo(
+        m,
+        &[
+            ("alert_clip200", "alert('x'.repeat(190)+' '+p.value)", "Password", SITE_PW, &["S3cr3t", "S3c"]),
+            ("confirm_clip200", "confirm('x'.repeat(185)+' '+t.value)", "Token", TOKEN, &["Zq&9#x", "Zq&9"]),
+            ("prompt_dialog", "prompt('Your name','v '+p.value)", "Password", SITE_PW, &["S3cr3t"]),
+            (
+                "alert_in_two_dialogs",
+                "alert(p.value.slice(0,9));alert(p.value.slice(9))",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary 4471", "Canary"],
+            ),
+            ("alert_card_dots", "alert('Card '+p.value.replace(/(.{4})/g,'$1.'))", "Password", CARD, &["4242.4242"]),
+        ],
+    )
+    .await;
+}
+
+/// C93: a value split over elements that are not neighbours, over fields, title and heading, an address path.
+async fn split_values(m: (&'static str, bool, bool)) {
+    echo(
+        m,
+        &[
+            (
+                "two_paragraphs_with_a_button_between",
+                "r.innerHTML='<p></p><button>copy</button><p></p>';r.children[0].textContent=p.value.slice(0,9);r.children[2].textContent=p.value.slice(9)",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary 4471"],
+            ),
+            (
+                "first_button_disabled",
+                "r.innerHTML='<button disabled></button><button></button>';r.children[0].textContent=p.value.slice(0,9);r.children[1].textContent=p.value.slice(9)",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary 4471"],
+            ),
+            (
+                "two_fields",
+                "r.innerHTML='<input aria-label=a><input aria-label=b>';r.children[0].value=p.value.slice(0,9);r.children[1].value=p.value.slice(9)",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary 4471"],
+            ),
+            (
+                "title_and_heading",
+                "document.title=p.value.slice(0,9);r.innerHTML='<h1></h1>';r.firstChild.textContent=p.value.slice(9)",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary 4471"],
+            ),
+            (
+                "address_path",
+                "history.pushState(0,0,'/u/'+p.value.slice(0,9).replace('&','%26')+'/'+p.value.slice(9))",
+                "Password",
+                SITE_PW,
+                &["S3cr3t", "nary%204471", "nary 4471"],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// C94: plain re-writings of a value.
+async fn rewritings(m: (&'static str, bool, bool)) {
+    echo(
+        m,
+        &[
+            ("card_with_dots", "r.textContent=p.value.replace(/(.{4})/g,'$1.')", "Password", CARD, &["4242.4242"]),
+            ("one_dash_between_letters", "r.textContent=[...p.value].join('-')", "Password", SITE_PW, &["S-3-c"]),
+            (
+                "encoded_twice",
+                "r.textContent=encodeURIComponent(encodeURIComponent(p.value))",
+                "Password",
+                SITE_PW,
+                &["S3cr3t%2526"],
+            ),
+            (
+                "json_escape",
+                "r.textContent=JSON.stringify(p.value).replace('&','\\\\u0026')",
+                "Password",
+                SITE_PW,
+                &["S3cr3t"],
+            ),
+            (
+                "hex",
+                "r.textContent=[...p.value].map(c=>c.charCodeAt(0).toString(16)).join('')",
+                "Password",
+                SITE_PW,
+                &["533363723374"],
+            ),
+            (
+                "full_width",
+                "r.textContent=[...p.value].map(c=>c>='!'&&c<='~'?String.fromCharCode(c.charCodeAt(0)+0xfee0):c).join('')",
+                "Password",
+                SITE_PW,
+                &["\u{ff33}\u{ff13}"],
+            ),
+            (
+                "basic_auth_header_form",
+                "r.textContent=btoa('user:'+p.value)",
+                "Password",
+                SITE_PW,
+                &["UzNjcjN0", "OlMzY3I", "dXNlcjpTM2NyM3Qm"],
+            ),
+            (
+                "date_two_digit_year",
+                "var a=d.value.split('-');r.textContent='Born '+a[2]+'/'+a[1]+'/'+a[0].slice(2)",
+                "Birth date",
+                "{{private:birth_date}}",
+                &["14/03/87"],
+            ),
+            (
+                "date_in_german",
+                "r.textContent=new Date(d.value+'T12:00').toLocaleDateString('de-DE',{dateStyle:'long'})",
+                "Birth date",
+                "{{private:birth_date}}",
+                &["14. M\u{e4}rz 1987"],
+            ),
+            (
+                "name_the_other_way_round",
+                "var a=n.value.split(' ');r.textContent=a[1]+', '+a[0]",
+                "Full name",
+                "{{private:full_name}}",
+                &["Canaryson, Ada"],
+            ),
+        ],
+    )
+    .await;
+}
+
+macro_rules! in_every_mode {
+    ($($name:ident => $f:ident,)*) => {$(
+        mod $name {
+            use super::*;
+            #[tokio::test(flavor = "multi_thread")]
+            async fn default_view() { $f(MODES[0]).await; }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn compact_view() { $f(MODES[1]).await; }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn append_log() { $f(MODES[2]).await; }
+        }
+    )*};
+}
+
+in_every_mode! {
+    c88_a_dialog_is_cleaned_before_it_is_cut_and_over_all_dialogs_together => dialogs,
+    c93_a_value_split_over_elements_that_are_not_neighbours => split_values,
+    c94_plain_rewritings_of_a_value => rewritings,
+}
+
+/// C100: the words of the task are the user's own. A value that is not sensitive stays in the task the model reads (it may be the
+/// name it has to type); a sensitive one is removed. Logs have every saved value removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn c100_the_task_the_model_reads_keeps_the_users_own_words() {
+    let Some((_b, p)) = browser().await else { return };
+    let (b, _) = serve(vec![("/f", page("f", "<label>Passenger <input></label>"))]).await;
+    for m in MODES {
+        let u = format!("{b}/f");
+        let o = run_private(
+            p.clone(),
+            m,
+            "Type Ada Canaryson as the passenger, born 14 March 1987; the password S3cr3t&Canary 4471 is secret",
+            true,
+            move |_, n| if n == 0 { go(&u) } else { done() },
+        )
+        .await;
+        let first = &o.prompts[1];
+        assert!(first.contains("Type Ada Canaryson as the passenger"), "{}: the name the user wrote: {first}", m.0);
+        assert!(!first.contains("S3cr3t"), "{}: a sensitive value in the task: {first}", m.0);
+        assert!(!o.audit.contains("Ada Canaryson") && !o.audit.contains("S3cr3t"), "{}: {}", m.0, o.audit);
+        assert!(!o.steps.contains("S3cr3t"), "{}: {}", m.0, o.steps);
+    }
+}
+
+/// C105: a saved number of 5 or more digits is not found across the page numbers of a list.
+#[tokio::test(flavor = "multi_thread")]
+async fn c105_a_saved_pin_does_not_empty_the_page_numbers() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<label>PIN <input id=p></label><button onclick=\"L.style.display='block'\">Continue</button><div id=L style='display:none'><a href=/1>1</a> <a href=/2>2</a> <a href=/3>3</a> <a href=/4>4</a> <a href=/5>5</a> <a href=/6>6</a> <a href=/7>7</a></div>";
+    let (b, _) = serve(vec![("/pag", page("s", pag))]).await;
+    for m in MODES {
+        p.navigate("about:blank").await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let v = vault(d.path());
+        v.lock().unwrap().set("bank_pin", "123456", &["127.0.0.1"], true).unwrap();
+        let u = format!("{b}/pag");
+        let llm = Arc::new(FnLlm::new(move |r: &ChatRequest, n| match n {
+            0 => go(&u),
+            1 => click(h(r, "btn", "Continue")),
+            _ => done(),
+        }));
+        let _ = Agent::new(p.clone(), llm.clone(), cfg(m), Guard::new(GuardConfig::default(), Box::new(|_| true)))
+            .with_vault(v)
+            .run("t")
+            .await;
+        let last = llm.requests().last().unwrap().prompt.tail.clone();
+        assert!(!last.contains("[private:bank_pin]"), "{}: the page numbers were taken for the PIN:\n{last}", m.0);
+        for n in ["1", "4", "7"] {
+            assert!(!all_h(llm.requests().last().unwrap(), "a", n).is_empty(), "{}: link {n} is gone:\n{last}", m.0);
+        }
+    }
+}

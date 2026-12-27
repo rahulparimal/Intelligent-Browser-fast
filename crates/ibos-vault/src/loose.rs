@@ -62,12 +62,16 @@ fn entity(s: &str) -> Option<(char, usize)> {
 
 /// Characters that take no space in the text a person reads.
 fn invisible(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '+' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
+    c.is_whitespace()
+        || matches!(c, '+' | '-' | '\u{ad}' | '\u{2010}'..='\u{2015}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
 }
 
 pub(crate) fn fold(text: &str) -> Folded {
     let mut f = Folded { text: String::with_capacity(text.len()), starts: Vec::new(), spans: Vec::new() };
     let push = |f: &mut Folded, c: char, from: usize, to: usize| {
+        // full-width letters, digits and signs are the ASCII ones
+        let c =
+            if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c) } else { c };
         if invisible(c) {
             return;
         }
@@ -89,42 +93,53 @@ pub(crate) fn fold(text: &str) -> Folded {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() {
-            // a run of %XX bytes is read as UTF-8 text
-            let (mut j, mut bytes) = (i, Vec::new());
+            // a run of %XX bytes is read as UTF-8 text; `%2526` (encoded twice) is the byte `%26`, `%252526` the same, and so on
+            let (mut j, mut bytes, mut ends) = (i, Vec::<u8>::new(), Vec::<(usize, usize)>::new());
             while j + 2 < b.len() && b[j] == b'%' {
-                match (hex(b[j + 1]), hex(b[j + 2])) {
+                let mut q = j + 1;
+                while q + 3 < b.len() && &b[q..q + 2] == b"25" && hex(b[q + 2]).is_some() && hex(b[q + 3]).is_some() {
+                    q += 2;
+                }
+                match (b.get(q).copied().and_then(hex), b.get(q + 1).copied().and_then(hex)) {
                     (Some(h), Some(l)) => bytes.push((h << 4) | l),
                     _ => break,
                 }
-                j += 3;
+                ends.push((j, q + 2));
+                j = q + 2;
             }
             let mut at = 0;
             while at < bytes.len() {
-                match std::str::from_utf8(&bytes[at..]) {
-                    Ok(s) => {
-                        let mut k = at;
-                        for c in s.chars() {
-                            push(&mut f, c, i + 3 * k, i + 3 * (k + c.len_utf8()));
-                            k += c.len_utf8();
-                        }
-                        at = bytes.len();
-                    }
+                let (s, good, skip) = match std::str::from_utf8(&bytes[at..]) {
+                    Ok(s) => (s, bytes.len() - at, bytes.len() - at),
                     Err(e) => {
                         let good = e.valid_up_to();
                         let s = std::str::from_utf8(&bytes[at..at + good]).unwrap_or("");
-                        let mut k = at;
-                        for c in s.chars() {
-                            push(&mut f, c, i + 3 * k, i + 3 * (k + c.len_utf8()));
-                            k += c.len_utf8();
-                        }
-                        at += good + e.error_len().unwrap_or(bytes.len() - at - good).max(1);
+                        (s, good, good + e.error_len().unwrap_or(bytes.len() - at - good).max(1))
                     }
+                };
+                let mut k = at;
+                for c in s.chars() {
+                    let n = c.len_utf8();
+                    push(&mut f, c, ends[k].0, ends[k + n - 1].1);
+                    k += n;
                 }
+                let _ = good;
+                at += skip;
             }
             i = j;
             continue;
         }
         let Some(c) = text[i..].chars().next() else { break };
+        // `\u0026` as JSON writes it
+        if c == '\\'
+            && b.get(i + 1) == Some(&b'u')
+            && let Some(code) = text.get(i + 2..i + 6).and_then(|h| u32::from_str_radix(h, 16).ok())
+            && let Some(d) = char::from_u32(code)
+        {
+            push(&mut f, d, i, i + 6);
+            i += 6;
+            continue;
+        }
         if c == '&'
             && let Some((d, n)) = entity(&text[i..])
         {
@@ -158,6 +173,11 @@ fn mask_of(s: &str) -> u128 {
 }
 
 impl Key {
+    /// A key for text that is already folded (a part of a folded value).
+    pub(crate) fn from_folded(folded: String, marker: &str, min: usize) -> Option<Self> {
+        (folded.chars().count() >= min).then(|| Self { mask: mask_of(&folded), folded, marker: marker.to_owned() })
+    }
+
     /// `None` if the folded value is shorter than `min` characters (too short to look for in another form without hiding
     /// ordinary text).
     pub(crate) fn new(value: &str, marker: &str, min: usize) -> Option<Self> {
@@ -173,7 +193,7 @@ pub(crate) fn spans(text: &str, keys: &[Key]) -> Vec<(Range<usize>, usize)> {
         return Vec::new();
     }
     // Without a `%` or an `&` an ASCII text is not decoded, so its letters can be counted before it is folded
-    let text_mask = if text.is_ascii() && !text.contains(['%', '&']) {
+    let text_mask = if text.is_ascii() && !text.contains(['%', '&', '\\']) {
         text.bytes().fold(0u128, |m, b| m | 1u128 << b.to_ascii_lowercase())
     } else {
         u128::MAX
@@ -243,6 +263,22 @@ const MONTHS: [(&str, &str); 12] = [
     ("december", "dec"),
 ];
 
+/// The month names of other languages a browser may print a date in (German, French, Spanish, Italian, Dutch), index = month - 1.
+const MONTHS_OTHER: [[&str; 5]; 12] = [
+    ["januar", "janvier", "enero", "gennaio", "januari"],
+    ["februar", "f\u{e9}vrier", "febrero", "febbraio", "februari"],
+    ["m\u{e4}rz", "mars", "marzo", "marzo", "maart"],
+    ["april", "avril", "abril", "aprile", "april"],
+    ["mai", "mai", "mayo", "maggio", "mei"],
+    ["juni", "juin", "junio", "giugno", "juni"],
+    ["juli", "juillet", "julio", "luglio", "juli"],
+    ["august", "ao\u{fb}t", "agosto", "agosto", "augustus"],
+    ["september", "septembre", "septiembre", "settembre", "september"],
+    ["oktober", "octobre", "octubre", "ottobre", "oktober"],
+    ["november", "novembre", "noviembre", "novembre", "november"],
+    ["dezember", "d\u{e9}cembre", "diciembre", "dicembre", "december"],
+];
+
 /// `(year, month, day)` if `value` is a calendar date written with digits and one kind of separator, in the order year-month-day or
 /// day-month-year / month-day-year (both readings are returned for the last, since a number such as 03/04/1987 is ambiguous).
 fn parse_date(value: &str) -> Vec<(u32, u32, u32)> {
@@ -279,6 +315,11 @@ pub(crate) fn date_forms(value: &str) -> Vec<String> {
                 for pad in [true, false] {
                     let w = |x: u32| if x == y { f(x, 4, pad) } else { f(x, 2, pad) };
                     out.push(format!("{}{sep}{}{sep}{}", w(a), w(b), w(c)));
+                    // a two-digit year
+                    let w2 = |x: u32| if x == y { format!("{:02}", y % 100) } else { f(x, 2, pad) };
+                    if sep != " " {
+                        out.push(format!("{}{sep}{}{sep}{}", w2(a), w2(b), w2(c)));
+                    }
                 }
             }
         }
@@ -292,6 +333,15 @@ pub(crate) fn date_forms(value: &str) -> Vec<String> {
                 out.push(format!("{name} {day} {y}"));
                 out.push(format!("{name} {day}th {y}"));
                 out.push(format!("{day}th {name} {y}"));
+            }
+        }
+        for name in MONTHS_OTHER[(m - 1) as usize] {
+            for pad in [true, false] {
+                let day = if pad { format!("{d:02}") } else { d.to_string() };
+                out.push(format!("{day}. {name} {y}"));
+                out.push(format!("{day} {name} {y}"));
+                out.push(format!("{day}. {name}, {y}"));
+                out.push(format!("{day} de {name} de {y}"));
             }
         }
     }
@@ -328,6 +378,62 @@ pub(crate) fn base64_forms(value: &str) -> Vec<String> {
     v.sort();
     v.dedup();
     v
+}
+
+/// The text a value takes inside a longer base64 text, at the three alignments (the value may begin after 0, 1 or 2 bytes of
+/// another text such as `user:`), standard and URL-safe, without the characters that depend on what comes before or after.
+pub(crate) fn base64_inside(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for lead in 0..3usize {
+        let mut bytes = vec![0u8; lead];
+        bytes.extend_from_slice(value.as_bytes());
+        for url in [false, true] {
+            let alpha: &[u8; 64] = if url {
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            } else {
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            };
+            let mut enc = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = (u32::from(chunk[0]) << 16)
+                    | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*chunk.get(2).unwrap_or(&0));
+                for k in 0..=chunk.len() {
+                    enc.push(alpha[((n >> (18 - 6 * k)) & 63) as usize] as char);
+                }
+            }
+            let skip = [0, 2, 3][lead];
+            let chars: Vec<char> = enc.chars().collect();
+            if chars.len() > skip + 2 {
+                out.push(chars[skip..chars.len() - 2].iter().collect());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The bytes of `value` in hexadecimal, in lower and upper case.
+pub(crate) fn hex_forms(value: &str) -> Vec<String> {
+    use std::fmt::Write as _;
+    let (mut lo, mut up) = (String::new(), String::new());
+    for b in value.bytes() {
+        let _ = write!(lo, "{b:02x}");
+        let _ = write!(up, "{b:02X}");
+    }
+    vec![lo, up]
+}
+
+/// `Last, First` and `Last First` for a value of two words (a name written the other way round).
+pub(crate) fn swapped_name(value: &str) -> Vec<String> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    match parts.as_slice() {
+        [a, b] if a.chars().all(char::is_alphabetic) && b.chars().all(char::is_alphabetic) => {
+            vec![format!("{b}, {a}"), format!("{b} {a}")]
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

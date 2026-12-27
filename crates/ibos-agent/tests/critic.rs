@@ -300,8 +300,29 @@ async fn run_private(
     }
 }
 
+/// The text without the address of the test site (`127.0.0.1:44471`): a port can contain a needle such as `4471`, and it is not a leak.
+fn without_ports(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("127.0.0.1:").or_else(|| rest.find("localhost:")) {
+        let colon = rest[i..].find(':').unwrap_or(0) + i + 1;
+        out.push_str(&rest[..colon]);
+        let digits = rest[colon..].bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str("PORT");
+        rest = &rest[colon + digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Fail if a needle is in a prompt (from `from_prompt` on), in the audit log, in the step log or in a question put to the user.
 fn no_leak(what: &str, mode: &str, o: &Out, from_prompt: usize, needles: &[&str]) {
+    let o = &Out {
+        prompts: o.prompts.iter().map(|p| without_ports(p)).collect(),
+        audit: without_ports(&o.audit),
+        steps: without_ports(&o.steps),
+        approvals: without_ports(&o.approvals),
+    };
     for n in needles {
         let inp: Vec<usize> =
             o.prompts.iter().enumerate().skip(from_prompt).filter(|(_, p)| p.contains(n)).map(|(i, _)| i).collect();

@@ -77,6 +77,24 @@ The obvious path (the model's prompt) is the easy one. These are the ones that n
 - **You approving a fill you should not.** The guard asks; it cannot decide for you.
 - **A hosted model seeing ordinary page content.** If you use a hosted model, the *non-secret* page text goes to it. For nothing to leave the machine, use a local model (see [`../LOCAL-LLM.md`](../LOCAL-LLM.md)).
 
+### What the echo check finds, and what it does not (third critic round, C88-C105)
+
+All text bound for the model, the audit log, the step log, the progress output or a question to the user passes one place,
+`crates/ibos-agent/src/redact.rs`, and is cut to its length limit only *after* it has been cleaned. A value is found:
+
+- as typed, in other case, with white space, dashes or `+` between its characters, HTML-escaped, percent-encoded (also twice),
+  as `\uXXXX`, in full-width letters, as base64 (alone, with a `user:` in front, standard or URL-safe), as hexadecimal;
+- a card number with spaces, dashes or dots; a date in the usual orders, with a two-digit year, with English, German, French,
+  Spanish, Italian or Dutch month names; a two-word name the other way round (`Canaryson, Ada`);
+- in pieces: over neighbouring elements, over several dialogs of one run, and (for a sensitive value of 10 or more characters)
+  as either half, which finds a value that a page splits over a title and a heading, two fields, or two paragraphs with a button
+  between them. A number of fewer than 8 digits is found only as typed, so a saved PIN does not empty the page numbers `1 2 3 4 5 6`.
+
+Not found, by design or for lack of a cheap rule: a value shown reversed; the first 12 digits of a card followed by `****`, or
+its last 4 digits alone; a date in three separate drop-downs; a value that a page spells one character per element when the
+characters are not neighbours; a value in a language of month names that is not listed; any other encoding that a page's script
+invents. Over-removal is accepted: a half of a sensitive value that is also an ordinary word is removed from the page text.
+
 ## 7. Local only
 
 - The vault is a separate crate (`ibos-vault`) with no network dependencies; this is enforced in CI.

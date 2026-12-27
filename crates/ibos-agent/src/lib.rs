@@ -8,6 +8,7 @@ mod action;
 mod agent;
 mod guard;
 mod prompt;
+mod redact;
 
 pub use action::{Action, parse_action};
 pub use agent::{Agent, AgentConfig, Phases, RunReport, StepCallback, StepLog, StopReason};

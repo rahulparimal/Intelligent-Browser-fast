@@ -73,12 +73,21 @@ const LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></head><bo
 <button id="go" onclick="var v=document.getElementById('email').value;fetch('/submit?email='+encodeURIComponent(v)).then(function(){document.getElementById('result').textContent='Welcome '+v})">Sign in</button>
 <button id="buy" onclick="document.getElementById('result').textContent='ORDER PLACED'">Place order</button><div id="result"></div></body></html>"#;
 
+/// The handle of the first line of the page with that role and text. Reads both views: `[N]<role> text` (default) and `N role text`
+/// (the compact view, `IBOS_COMPACT_VIEW=1`), so the suite is green in either configuration.
 fn handle(tail: &str, role: &str, needle: &str) -> u32 {
     tail.lines()
         .find_map(|l| {
-            let (h, rest) = l.strip_prefix('[')?.split_once("]<")?;
-            let (r, text) = rest.split_once("> ")?;
-            (r == role && text.contains(needle)).then(|| h.parse().unwrap())
+            let (h, r, text) = if let Some(rest) = l.strip_prefix('[') {
+                let (h, rest) = rest.split_once("]<")?;
+                let (r, text) = rest.split_once('>')?;
+                (h, r, text)
+            } else {
+                let (h, rest) = l.split_once(' ')?;
+                let (r, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                (h, r, text)
+            };
+            (r == role && text.contains(needle)).then(|| h.parse().ok()).flatten()
         })
         .unwrap_or_else(|| panic!("no <{role}> {needle:?} in:\n{tail}"))
 }

@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::action::{Action, Dir, parse_actions};
 use crate::guard::{Guard, GuardConfig, Verdict};
 use crate::prompt::{SYSTEM_PROMPT, SYSTEM_PROMPT_SHORT};
+use crate::redact::{Redaction, redact_pieces};
 
 /// What a `more` action asks for.
 #[derive(Debug, Clone, Copy)]
@@ -164,16 +165,8 @@ pub struct Agent {
     vault: Option<Arc<std::sync::Mutex<ibos_vault::Vault>>>,
     /// Microseconds spent waiting for the page to settle since the step began.
     wait_us: std::sync::atomic::AtomicU64,
-    /// The redaction patterns for the vault as it was and the labels used so far, prepared once and rebuilt when either changes.
-    redactor: std::sync::Mutex<Option<CachedRedactor>>,
-    /// The same for every saved value, used or not: for what the user typed (the task's address) and for the audit log.
-    redactor_all: std::sync::Mutex<Option<CachedRedactor>>,
-}
-
-struct CachedRedactor {
-    edits: u64,
-    used: std::collections::HashSet<String>,
-    redactor: std::sync::Arc<ibos_vault::Redactor>,
+    /// The one place where text is cleaned of saved values before it leaves the process.
+    red: Redaction,
 }
 
 impl std::fmt::Debug for Agent {
@@ -292,36 +285,17 @@ pub(crate) fn single_address(task: &str) -> Option<String> {
     Some(address.clone())
 }
 
-/// Remove saved values that the page shows over several elements (`S3cr3t&Canary` in one line, `4471` in the next): the text of the
-/// elements is searched as one text, and every part of a match is taken out of the element it sits in. Matches inside one element
-/// have been dealt with already.
+/// Remove saved values that the page shows over several elements: see [`redact_pieces`].
 fn redact_across(r: &ibos_vault::Redactor, snap: &mut ibos_ctx::Snapshot) {
     let handles: Vec<u32> = snap.elems.keys().collect();
-    let mut joined = String::new();
-    let mut at: Vec<(u32, usize, usize)> = Vec::with_capacity(handles.len());
-    for h in &handles {
-        if let Some(e) = snap.elems.get(h) {
-            at.push((*h, joined.len(), joined.len() + e.text.len()));
-            joined.push_str(&e.text);
-            joined.push('\n');
-        }
-    }
-    let spans = r.spans(&joined);
-    for (range, marker) in spans.into_iter().rev() {
-        let mut first = true;
-        for (h, start, end) in &at {
-            let (lo, hi) = (range.start.max(*start), range.end.min(*end));
-            if lo >= hi {
-                continue;
-            }
-            if let Some(e) = snap.elems.get_mut(h)
-                && e.text.is_char_boundary(lo - start)
-                && e.text.is_char_boundary(hi - start)
-            {
-                // the first element that holds a part of the match shows the marker, the others lose their part
-                e.text.replace_range(lo - start..hi - start, if first { marker.as_str() } else { "" });
-                first = false;
-            }
+    let mut pieces: Vec<String> =
+        handles.iter().map(|h| snap.elems.get(h).map_or_default(|e| e.text.clone())).collect();
+    redact_pieces(r, &mut pieces);
+    for (h, text) in handles.iter().zip(pieces) {
+        if let Some(e) = snap.elems.get_mut(h)
+            && e.text != text
+        {
+            e.text = text;
         }
     }
 }
@@ -351,8 +325,7 @@ impl Agent {
             cfg,
             vault: None,
             wait_us: std::sync::atomic::AtomicU64::new(0),
-            redactor: std::sync::Mutex::new(None),
-            redactor_all: std::sync::Mutex::new(None),
+            red: Redaction::default(),
         }
     }
 
@@ -360,6 +333,7 @@ impl Agent {
     /// only on a site the entry was saved for, and the page text it sees afterwards has the values removed.
     #[must_use]
     pub fn with_vault(mut self, vault: Arc<std::sync::Mutex<ibos_vault::Vault>>) -> Self {
+        self.red.set_vault(Arc::clone(&vault));
         self.vault = Some(vault);
         self
     }
@@ -429,10 +403,11 @@ impl Agent {
 
     /// Run `task` to completion, a stop condition, or the step limit.
     pub async fn run(&mut self, task: &str) -> RunReport {
-        // the address is read from what the user typed; every other use of the task (prompts, logs) holds it redacted, because the
-        // task may quote a saved value (an address with a token in it) that this run has not used yet
+        // The address is read from what the user typed. The prompt gets the task with sensitive values removed (a token in an address
+        // that this run has not used yet) but not with every saved value: the user's own words, a name they typed as the task asks,
+        // are what the model needs. Logs get the task with every saved value removed.
         let typed = task;
-        let redacted_task = self.redact_all(task);
+        let redacted_task = self.red.for_prompt(task, &std::collections::HashSet::new(), None);
         let task = redacted_task.as_str();
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(FittedTokenizer));
         let mut ctx = ContextEngine::new(
@@ -501,7 +476,7 @@ impl Agent {
             let log = StepLog {
                 n: 1,
                 action: description.clone(),
-                outcome: self.redact_all(&outcome).chars().take(300).collect::<String>(),
+                outcome: self.red.for_log(&outcome, Some(300)),
                 prompt_tokens: 0,
                 prefix_tokens: 0,
                 tail_tokens: 0,
@@ -799,19 +774,21 @@ impl Agent {
                     if let Some(n) = note.as_mut() {
                         *n = self.redact(n, &used_labels);
                     }
-                    let mut dialogs = self.page.take_dialogs();
-                    let dialog_note = if dialogs.is_empty() {
+                    let dialog_events = self.page.take_dialog_events();
+                    let dialog_note = if dialog_events.is_empty() {
                         String::new()
                     } else {
-                        dialogs.truncate(3);
+                        // the whole messages, cleaned together (a value can be cut over two alerts), and only then cut
+                        let messages: Vec<String> = dialog_events.iter().map(|(_, m)| m.clone()).collect();
+                        let clean = self.red.pieces(&messages, &used_labels, false, Some(200));
+                        let listed: Vec<String> =
+                            dialog_events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {m}")).collect();
+                        dialog_shown = true;
                         format!(
                             " (a dialog appeared: {}; alerts are accepted, other dialogs declined)",
-                            dialogs.join(" | ")
+                            listed.join(" | ")
                         )
                     };
-                    if !dialog_note.is_empty() {
-                        dialog_shown = true;
-                    }
                     let text = match &outcome {
                         Ok(o) => format!("{o}{dialog_note}"),
                         Err(e) => format!("error: {e}{dialog_note}"),
@@ -857,7 +834,7 @@ impl Agent {
                 pending.clear();
             }
             // the step log, the history and the progress output keep no saved value at all, used or not
-            log.outcome = self.redact_all(&outcome).chars().take(300).collect::<String>();
+            log.outcome = self.red.for_log(&outcome, Some(300));
             ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
             self.push_step(&mut steps, log);
         }
@@ -909,25 +886,13 @@ impl Agent {
 
     /// `text` with the private values typed during this run, and every sensitive saved value, replaced by `[private:label]`.
     fn redact(&self, text: &str, used: &std::collections::HashSet<String>) -> String {
-        match self.redactor_for(used) {
-            Some(r) => r.apply(text),
-            None => text.to_owned(),
-        }
+        self.red.for_prompt(text, used, None)
     }
 
     /// `text` with every saved value replaced, whether or not it was typed during this run. For text the user wrote (an address in
     /// the task) and for the audit log, which may hold a value that the run has not used yet.
     fn redact_all(&self, text: &str) -> String {
-        let Some(vault) = self.vault.as_ref() else { return text.to_owned() };
-        let v = vault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut cache = self.redactor_all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let all: std::collections::HashSet<String> = v.labels().into_iter().map(|l| l.label).collect();
-        let fresh = cache.as_ref().is_some_and(|c| c.edits == v.edits() && c.used == all);
-        if !fresh {
-            let redactor = std::sync::Arc::new(v.redactor(&all));
-            *cache = Some(CachedRedactor { edits: v.edits(), used: all, redactor });
-        }
-        cache.as_ref().map_or_else(|| text.to_owned(), |c| c.redactor.apply(text))
+        self.red.for_log(text, None)
     }
 
     /// An audit line, with saved values removed from every string in it.
@@ -951,21 +916,9 @@ impl Agent {
         DistillOptions { redact, ..base.clone() }
     }
 
-    /// The prepared redaction patterns. Rebuilt when the vault changed or a new label was used, otherwise reused, so a page of
-    /// 130 elements does not rebuild every pattern 130 times.
+    /// The prepared redaction patterns (see [`Redaction::scoped`]).
     fn redactor_for(&self, used: &std::collections::HashSet<String>) -> Option<std::sync::Arc<ibos_vault::Redactor>> {
-        let v = self.vault.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut cache = self.redactor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(c) = cache.as_ref()
-            && c.edits == v.edits()
-            && &c.used == used
-        {
-            return Some(std::sync::Arc::clone(&c.redactor));
-        }
-        let redactor = std::sync::Arc::new(v.redactor(used));
-        *cache =
-            Some(CachedRedactor { edits: v.edits(), used: used.clone(), redactor: std::sync::Arc::clone(&redactor) });
-        Some(redactor)
+        self.red.scoped(used)
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.
