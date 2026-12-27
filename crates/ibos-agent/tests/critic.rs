@@ -185,13 +185,13 @@ async fn a_request_that_was_open_before_the_action_is_not_waited_for_but_one_the
     p.navigate(&format!("{b}/poll")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(p.open_requests(), 1, "the long poll is open");
-    p.begin_action();
+    p.begin_action().await;
     let (t, quiet) = p.wait_quiet(Duration::from_millis(40), Duration::from_secs(1)).await;
     assert!(quiet && t < Duration::from_millis(400), "a long poll cost {t:?}");
     // a request the action itself starts is still waited for
     p.navigate(&format!("{b}/slow")).await.unwrap();
     let id = p.backend_id_for_selector("button").await.unwrap().unwrap();
-    p.begin_action();
+    p.begin_action().await;
     p.click(id).await.unwrap();
     let (_, quiet) = p.wait_quiet(Duration::from_millis(40), Duration::from_secs(3)).await;
     assert!(quiet);

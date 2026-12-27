@@ -19,14 +19,64 @@ pub struct Viewport {
     pub height: f64,
 }
 
-/// What an element is, as far as can be told from outside: see [`Page::identity_of`].
+/// What an element is, as far as can be told from outside, and what it sits with: see [`Page::identity_of`] and
+/// [`NodeIdentity::compare`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeIdentity {
     pub role: String,
     pub name: String,
     pub disabled: bool,
-    /// Where it sits: its ancestors with their positions, and the text of the row or block around it.
-    pub context: String,
+    /// The words (2 letters or more, lower case, no numbers) of the text around the element: its row, card or label, without the
+    /// element itself and without live regions, times and counters. What tells one row of a list from another.
+    pub text: std::collections::BTreeSet<String>,
+    /// The same for the values of the text fields around it.
+    pub values: std::collections::BTreeSet<String>,
+}
+
+/// How an element now compares with what it was when it was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sameness {
+    /// The same element, as far as can be told. Benign changes (a counter, a message that appears, a field that was typed in) do
+    /// not make it another.
+    Same,
+    /// The same element under another name (`Next` is now `Place order`). The caller must judge the new name.
+    Renamed { was: String, now: String },
+    /// Another element, or one that cannot be used now; the reason says why.
+    Different(String),
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+impl NodeIdentity {
+    /// Compare this identity, taken when the element was chosen, with `now`. One function for every action, the first of a reply
+    /// as much as a queued one.
+    ///
+    /// The role must be the same and the element must not have become disabled. A changed name is [`Sameness::Renamed`]. The words
+    /// around the element must not have been *replaced*: some words gone and others new means the row was rewritten (a re-sort
+    /// that recycles rows), while words that only appear or only go (a validation message, a hint) or numbers that change (a
+    /// counter, a clock) are not a different row.
+    #[must_use]
+    pub fn compare(&self, now: &Self) -> Sameness {
+        if self.role != now.role {
+            return Sameness::Different(format!("it was a {} and is now a {}", self.role, now.role));
+        }
+        if now.disabled && !self.disabled {
+            return Sameness::Different("it is disabled now".into());
+        }
+        let replaced = |then: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>| {
+            then.difference(now).next().is_some() && now.difference(then).next().is_some()
+        };
+        let no_text = self.text.is_empty() && now.text.is_empty();
+        if replaced(&self.text, &now.text) || (no_text && replaced(&self.values, &now.values)) {
+            return Sameness::Different("the row around it was rewritten".into());
+        }
+        if norm(&self.name) != norm(&now.name) {
+            return Sameness::Renamed { was: self.name.clone(), now: now.name.clone() };
+        }
+        Sameness::Same
+    }
 }
 
 /// Raw material for the distiller: the accessibility tree and layout rectangles, as the browser sent them (not parsed here, so
@@ -48,13 +98,36 @@ pub struct Page {
     session: String,
     target: String,
     nav_timeout: Duration,
+    /// The longest a mouse event may take to be handled by the page.
+    action_timeout: Duration,
     /// What JavaScript dialogs (alert, confirm, prompt) said since the last [`take_dialogs`](Page::take_dialogs).
     dialogs: Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    /// The document, script, XHR and fetch requests that have started and not finished: request id -> frame id.
-    open_requests: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// The document, script, XHR and fetch requests that have started and not finished: request id -> (frame id, hash of the address).
+    open_requests: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>>,
+    /// How many requests to each address (by hash) have started since the main document was last replaced, and how many have
+    /// started in all.
+    seen: Arc<std::sync::Mutex<Seen>>,
     /// Requests that were already open when the current action began (a long poll, a hanging fetch): the page is not waiting
     /// for them on account of the action, so [`wait_quiet`](Page::wait_quiet) does not either.
     baseline: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// What was true when the current action began (see [`Page::begin_action`]).
+    began: Arc<std::sync::Mutex<Began>>,
+    /// How many waits in a row ended at their cap: a page that never stops changing.
+    capped: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    per_address: std::collections::HashMap<u64, u32>,
+    started: u64,
+}
+
+#[derive(Debug, Default)]
+struct Began {
+    /// Addresses (by hash) that had been requested twice or more: a page that polls. Its requests are not waited for.
+    polling: std::collections::HashSet<u64>,
+    started: u64,
+    mutations: i64,
 }
 
 impl std::fmt::Debug for Page {
@@ -64,10 +137,15 @@ impl std::fmt::Debug for Page {
 }
 
 /// Runs in every document: remembers when anything in it last changed.
-const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now() }; window.__ibosQuiet = q; new MutationObserver(() => { q.last = performance.now(); }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
+const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now(), n: 0 }; window.__ibosQuiet = q; new MutationObserver(() => { q.last = performance.now(); q.n++; }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
 
 /// The most characters of a dialog's message that are kept.
 const MAX_DIALOG: usize = 8000;
+
+/// FNV-1a: a hash of an address, to count requests to it without keeping it.
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
 
 fn fmt_err(method: &str, detail: impl Into<String>) -> CdpError {
     CdpError::Format { method: method.to_owned(), detail: detail.into() }
@@ -80,9 +158,13 @@ impl Page {
             session,
             target,
             nav_timeout: Duration::from_secs(20),
+            action_timeout: Duration::from_secs(3),
             dialogs: Arc::default(),
             open_requests: Arc::default(),
+            seen: Arc::default(),
             baseline: Arc::default(),
+            began: Arc::default(),
+            capped: Arc::default(),
         }
     }
 
@@ -135,7 +217,7 @@ impl Page {
     /// navigates takes its requests with it: the browser may never report them finished.
     fn watch_requests(&self) {
         let mut events = self.conn.subscribe();
-        let (session, open) = (self.session.clone(), Arc::clone(&self.open_requests));
+        let (session, open, seen) = (self.session.clone(), Arc::clone(&self.open_requests), Arc::clone(&self.seen));
         tokio::spawn(async move {
             let lock = || open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
@@ -157,7 +239,14 @@ impl Page {
                         if let (Some(id), Some("Document" | "Script" | "XHR" | "Fetch")) =
                             (p["requestId"].as_str(), p["type"].as_str())
                         {
-                            lock().insert(id.to_owned(), p["frameId"].as_str().unwrap_or_default().to_owned());
+                            // the address as a hash only: what is kept is how often an address is asked for, never the address
+                            let hash = fnv(p["request"]["url"].as_str().unwrap_or_default());
+                            {
+                                let mut s = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *s.per_address.entry(hash).or_insert(0) += 1;
+                                s.started += 1;
+                            }
+                            lock().insert(id.to_owned(), (p["frameId"].as_str().unwrap_or_default().to_owned(), hash));
                         }
                     }
                     "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -172,8 +261,9 @@ impl Page {
                         if frame["parentId"].is_null() {
                             // the main document was replaced: whatever its old scripts had in flight no longer matters
                             lock().clear();
+                            seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).per_address.clear();
                         } else if let Some(f) = frame["id"].as_str() {
-                            lock().retain(|_, fid| fid != f);
+                            lock().retain(|_, (fid, _)| fid != f);
                         }
                     }
                     _ => {}
@@ -187,26 +277,54 @@ impl Page {
         self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
-    /// Call before an action: requests that are open now are not waited for after it (a page that long-polls would otherwise
-    /// cost the whole cap after every action). Requests the action itself starts are.
-    pub fn begin_action(&self) {
+    /// Call before an action. Requests that are open now are not waited for after it (a long poll would otherwise cost the whole
+    /// cap after every action), and neither are requests to an address that the page has asked for twice or more already (a page
+    /// that polls starts a new request after each one ends). Requests the action itself starts are waited for. Also remembers how
+    /// much had happened in the page, so that [`settle`](Self::settle) can tell whether the action did anything.
+    pub async fn begin_action(&self) {
         let now: std::collections::HashSet<String> =
             self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect();
         *self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        let (polling, started) = {
+            let s = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.per_address.iter().filter(|(_, n)| **n >= 2).map(|(h, _)| *h).collect(), s.started)
+        };
+        let mutations = self
+            .evaluate("window.__ibosQuiet ? window.__ibosQuiet.n : 0")
+            .await
+            .ok()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        *self.began.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Began { polling, started, mutations };
     }
 
-    /// Open requests that count for the wait: not those that were already open when the action began.
+    /// Open requests that count for the wait: not those that were already open when the action began, and not those to an address
+    /// that the page polls.
     fn awaited_requests(&self) -> usize {
         let open = self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let base = self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        open.keys().filter(|id| !base.contains(*id)).count()
+        let began = self.began.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.iter().filter(|(id, (_, hash))| !base.contains(*id) && !began.polling.contains(hash)).count()
     }
 
     /// Wait until the page is quiet: loaded, no change to the DOM for `quiet`, and no document, script or fetch request open.
     /// Gives up after `cap` (a page that never stops changing). A navigation during the wait starts it over on the new page, because
     /// the new document is not loaded yet. Returns the time waited and whether the page was quiet (`false`: the cap was reached).
-    /// It only reads status; the page's requests stay filtered as before.
+    /// It only reads status; the page's requests stay filtered as before. See [`settle`](Self::settle) for the wait after an action.
     pub async fn wait_quiet(&self, quiet: Duration, cap: Duration) -> (Duration, bool) {
+        self.settle(quiet, Duration::ZERO, cap).await
+    }
+
+    /// The wait after an action: like [`wait_quiet`](Self::wait_quiet), and if the action seems to have done nothing (no change to
+    /// the DOM, no request, no dialog) it waits up to `grace` before believing it: a result that a script shows 60 to 150 ms later
+    /// (a timer, a debounced search) is then in the next observation. An action that did something is not held for the grace. A
+    /// page that never becomes quiet is remembered: the next waits are cut to a quarter of the cap.
+    pub async fn settle(&self, quiet: Duration, grace: Duration, cap: Duration) -> (Duration, bool) {
+        let cap = if self.capped.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            (cap / 4).max(quiet + Duration::from_millis(40))
+        } else {
+            cap
+        };
         let start = std::time::Instant::now();
         let left = || cap.saturating_sub(start.elapsed());
         // every call to the page has the time that is left, and no more: a page stuck in a loop must not hold the wait past its cap
@@ -214,19 +332,37 @@ impl Page {
         // the action just ended: count it as the latest change
         let _ = ask("window.__ibosQuiet && (window.__ibosQuiet.last = performance.now())").await;
         let quiet_ms = quiet.as_secs_f64() * 1000.0;
-        loop {
-            let status = ask("(() => { const q = window.__ibosQuiet; return [document.readyState, q ? performance.now() - q.last : 1e9]; })()").await;
+        let result = loop {
+            let status = ask("(() => { const q = window.__ibosQuiet; return [document.readyState, q ? performance.now() - q.last : 1e9, q ? q.n : 0]; })()").await;
             let ok = matches!(&status, Ok(Ok(v)) if v[0] == "complete"
                 && v[1].as_f64().is_some_and(|since| since >= quiet_ms)
                 && self.awaited_requests() == 0);
             if ok {
-                return (start.elapsed(), true);
+                let n = match &status {
+                    Ok(Ok(v)) => v[2].as_i64().unwrap_or(0),
+                    _ => 0,
+                };
+                let did = {
+                    let b = self.began.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    n != b.mutations
+                        || self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).started != b.started
+                        || self.has_dialogs()
+                };
+                if did || start.elapsed() >= grace {
+                    break (start.elapsed(), true);
+                }
             }
             if start.elapsed() >= cap {
-                return (start.elapsed(), false);
+                break (start.elapsed(), false);
             }
             tokio::time::sleep(Duration::from_millis(8).min(left())).await;
+        };
+        if result.1 {
+            self.capped.store(0, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.capped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        result
     }
 
     /// Dialogs that appeared since the last call, as `(kind, whole message)`.
@@ -249,6 +385,14 @@ impl Page {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
         self.conn.call(method, params, Some(&self.session)).await
+    }
+
+    /// The longest a mouse event of a click may take to be handled by the page (default 3 s): a page stuck in a loop must not hold
+    /// the caller for as long as the loop runs.
+    #[must_use]
+    pub fn with_action_timeout(mut self, t: Duration) -> Self {
+        self.action_timeout = t;
+        self
     }
 
     #[must_use]
@@ -319,6 +463,7 @@ impl Page {
     /// Navigate and wait until the document is complete (or the navigation timeout passes).
     pub async fn navigate(&self, url: &str) -> Result<(), CdpError> {
         self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.capped.store(0, std::sync::atomic::Ordering::Relaxed);
         let r = self.call("Page.navigate", json!({"url": url})).await?;
         if let Some(err) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(CdpError::Navigation(format!("{url}: {err}")));
@@ -404,24 +549,78 @@ impl Page {
     }
 
     /// What an element is, for telling later whether it is still the one that was chosen: its role and name as the accessibility
-    /// tree reports them, whether it is disabled, and where it sits (its ancestors and the text of the row, list item or block it is in).
-    /// `None` if it is gone or hidden from the tree.
+    /// tree reports them, whether it is disabled, and the words of the row, card or label it sits in (see [`NodeIdentity`]).
+    /// `None` if it is gone or hidden from the tree. The one function that every check of "is this still the element" uses, at
+    /// observation time and at action time.
     pub async fn identity_of(&self, backend_id: i64) -> Result<Option<NodeIdentity>, CdpError> {
         const WHERE: &str = r"function() {
             const el = this.nodeType === 3 ? this.parentElement : this;
-            const row = el.closest('tr,li,[role=row],[role=listitem],[role=option],article,fieldset,details,[role=group]');
-            const c = row || el.parentElement;
-            const path = [];
-            for (let n = el, i = 0; n && n.parentElement && i < 5; n = n.parentElement, i++) {
-                path.push(n.tagName.toLowerCase() + ':' + Array.prototype.indexOf.call(n.parentElement.children, n));
+            const up = n => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+            const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD)$/;
+            const ROW = 'tr,li,[role=row],[role=listitem],[role=option],[role=treeitem],article';
+            const LIVE = '[role=status],[role=alert],[role=log],[role=timer],[role=progressbar],[aria-live]:not([aria-live=off]),output,time,progress,meter';
+            const words = s => (String(s || '').toLowerCase().match(/\p{L}[\p{L}\p{M}]+/gu) || []);
+            const collect = (root, skip) => {
+                const t = [], v = [];
+                let budget = 1500;
+                const walk = n => {
+                    if (n === skip || budget-- <= 0) return;
+                    if (n.nodeType === 3) { t.push(n.data); return; }
+                    if (n.nodeType !== 1 || SKIP.test(n.tagName) || n.matches(LIVE)) return;
+                    for (const a of ['alt', 'aria-label', 'title']) { const x = n.getAttribute(a); if (x) t.push(x); }
+                    const tag = n.tagName;
+                    if (tag === 'INPUT') {
+                        if (!/^(checkbox|radio|button|submit|reset|hidden|file|image|color|range)$/.test(n.type)) v.push(n.value);
+                        return;
+                    }
+                    if (tag === 'TEXTAREA') { v.push(n.value); return; }
+                    if (tag === 'SELECT') { const o = n.selectedOptions && n.selectedOptions[0]; if (o) v.push(o.text); return; }
+                    for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+                    if (n.shadowRoot) for (let c = n.shadowRoot.firstChild; c; c = c.nextSibling) walk(c);
+                };
+                walk(root);
+                return { t: new Set(words(t.join(' '))), v: new Set(words(v.join(' '))) };
+            };
+            // the nearest ancestor that has words besides the element's own, and up to two more levels (stopping at a row or a
+            // list item); not so far up that it holds the page
+            let best = null, levels = 0, a = up(el);
+            for (let depth = 0; a && depth < 10; depth++, a = up(a)) {
+                if (a === document.body || a === document.documentElement) break;
+                const c = collect(a, el);
+                if (c.t.size + c.v.size > 150) break;
+                if (!best && c.t.size + c.v.size === 0) continue;
+                best = c;
+                levels++;
+                if (levels >= 3 || a.matches(ROW)) break;
             }
-            const volatile = !c || c === document.body || c === document.documentElement;
-            const text = volatile ? '' : (c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160);
-            return path.join('<') + '|' + text;
+            return JSON.stringify({ t: best ? [...best.t].sort() : [], v: best ? [...best.v].sort() : [] });
         }";
         let Some((role, name, disabled)) = self.partial_ax(backend_id).await? else { return Ok(None) };
-        let context = self.call_on(backend_id, WHERE, json!([])).await.unwrap_or_default();
-        Ok(Some(NodeIdentity { role, name, disabled, context }))
+        let around = self.call_on(backend_id, WHERE, json!([])).await.unwrap_or_default();
+        let around: Value = serde_json::from_str(&around).unwrap_or(Value::Null);
+        let set = |k: &str| -> std::collections::BTreeSet<String> {
+            around[k]
+                .as_array()
+                .map_or_else(Default::default, |a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        };
+        Ok(Some(NodeIdentity { role, name, disabled, text: set("t"), values: set("v") }))
+    }
+
+    /// [`identity_of`](Self::identity_of) for many elements at once (their calls overlap), as the page is now. Elements that are
+    /// gone, hidden or too slow are left out. Meant to run beside the model's reply, so that it costs no time.
+    pub async fn identities(&self, ids: &[i64]) -> std::collections::HashMap<i64, NodeIdentity> {
+        use futures_util::StreamExt as _;
+        let mut found = std::collections::HashMap::new();
+        let mut each = futures_util::stream::iter(ids.iter().copied())
+            .map(|id| async move { (id, self.identity_of(id).await) })
+            .buffer_unordered(24);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some((id, r))) = tokio::time::timeout_at(deadline, each.next()).await {
+            if let Ok(Some(i)) = r {
+                found.insert(id, i);
+            }
+        }
+        found
     }
 
     /// `(role, name, disabled)` of one element as the accessibility tree reports it now.
@@ -475,12 +674,23 @@ impl Page {
         ])
     }
 
-    /// Click the element, like a user: at its centre, or, if something else is on top of the centre, at another point of it. If every
-    /// point belongs to another element (an overlay, a dialog, a banner), nothing is clicked and the error says what covers it: a
-    /// click that lands on another element does something the caller did not choose.
+    /// Click the element, like a user: move the mouse to a point of it, look at what is under the pointer *then* (a menu that opens on
+    /// hover can cover the element), and press only if that is the element or what acts for it. If every point belongs to another
+    /// element (an overlay, a dialog, a banner), nothing is clicked and the error says what covers it: a click that lands on another
+    /// element does something the caller did not choose. A disabled element is not clicked.
+    ///
+    /// What counts as the element: it, anything inside it, its label (or the control of its label), the element that acts on a click
+    /// on what was hit when that is the element or an ancestor of it (a custom checkbox drawn over the real one, a card with a
+    /// stretched link, an inert layer over a button whose parent has the listener), the host of the shadow tree it is in, and the
+    /// only link or button of the small block around an element that cannot be clicked itself.
     pub async fn click(&self, backend_id: i64) -> Result<(), CdpError> {
         const HIT: &str = r#"function(x, y) {
+            const INTERACTIVE = 'a[href],button,input,select,textarea,summary,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=tab],[role=option],[onclick],[tabindex]:not([tabindex="-1"])';
             const el = this.nodeType === 3 ? this.parentElement : this; // a run of text is judged by its element
+            // the parent, through the boundary of a shadow tree (open or closed)
+            const up = n => (n.parentNode && n.parentNode.nodeType === 11) ? n.parentNode.host : n.parentNode;
+            const inside = (a, b) => { for (let n = b; n; n = up(n)) if (n === a) return true; return false; };
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true' || (el.closest && el.closest('fieldset[disabled],[aria-disabled=true]'))) return 'disabled';
             let hit = document.elementFromPoint(x, y);
             while (hit && hit.shadowRoot) {
                 const inner = hit.shadowRoot.elementFromPoint(x, y);
@@ -488,28 +698,61 @@ impl Page {
                 hit = inner;
             }
             if (!hit) return 'nothing is at that point of the page';
-            if (hit === el || el.contains(hit)) return 'ok';
-            if (hit.control === el || (el.labels && Array.from(el.labels).includes(hit))) return 'ok';
-            // the element sits inside what was hit, through any number of shadow roots: fine for a link, a button or a label around it
-            for (let n = el; n; n = n.parentNode || (n.getRootNode && n.getRootNode().host)) {
-                if (n === hit) {
-                    if (hit.matches('label,a,button,summary,[role=button],[role=link],[role=checkbox],[role=menuitem],[role=tab]') || hit.shadowRoot) return 'ok';
-                    break;
+            if (inside(el, hit)) return 'ok';
+            // the element sits in the (shadow) tree of what was hit: a custom element covers the point, the element is part of it
+            const crosses = (a, b) => { for (let n = b; n && n !== a; n = up(n)) if (n.parentNode && n.parentNode.nodeType === 11) return true; return false; };
+            if (inside(hit, el) && crosses(hit, el)) return 'ok';
+            // what acts on a click on a node: the control of a label, else the nearest interactive element (never the page itself)
+            const actor = n => {
+                for (let m = n; m && m !== document.body && m !== document.documentElement; m = up(m)) {
+                    if (m.nodeType === 1 && (m.matches(INTERACTIVE) || m.onclick)) return m.tagName === 'LABEL' && m.control ? m.control : m;
+                }
+                return null;
+            };
+            const acts = actor(hit), mine = actor(el);
+            if (acts && (acts === el || acts === mine || inside(acts, el))) return 'ok';
+            // an element that cannot be clicked itself (an image, a heading) inside a small block whose only link or button is what
+            // was hit: a card with a stretched link
+            if (!mine && acts) {
+                let c = el.parentElement;
+                for (let i = 0; c && i < 4; c = c.parentElement, i++) {
+                    if (c.contains(hit)) { if (c.querySelectorAll(INTERACTIVE).length === 1) return 'ok'; break; }
                 }
             }
             const name = (hit.getAttribute('aria-label') || hit.innerText || hit.value || '').trim().replace(/\s+/g, ' ').slice(0, 40);
             return hit.tagName.toLowerCase() + (name ? ' "' + name + '"' : '');
         }"#;
         let mut covered = String::new();
+        let limit = self.action_timeout;
         for (x, y) in self.click_points(backend_id).await? {
+            let mouse = |kind: &'static str, x: f64, y: f64| async move {
+                let params = json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { "left" }, "buttons": u8::from(kind == "mousePressed"), "clickCount": u8::from(kind != "mouseMoved")});
+                // a handler that never returns (an endless loop) must not hold the caller past the limit
+                match tokio::time::timeout(limit, self.call("Input.dispatchMouseEvent", params)).await {
+                    Ok(r) => r.map(|_| ()),
+                    Err(_) => Err(CdpError::Timeout(limit, "the page to take the mouse event (it is busy)".into())),
+                }
+            };
+            // move first: a menu or a layer that the pointer opens is in place before the point is judged
+            mouse("mouseMoved", x, y).await?;
             let verdict = self.call_on(backend_id, HIT, json!([{"value": x}, {"value": y}])).await?;
+            if verdict == "disabled" {
+                return Err(CdpError::Refused("this element is disabled; nothing was clicked".into()));
+            }
             if verdict != "ok" {
                 covered = verdict;
                 continue;
             }
-            for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-                self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { "left" }, "buttons": buttons, "clickCount": 1})).await?;
+            mouse("mousePressed", x, y).await?;
+            // a layer that the press itself opened would take the release: let go outside the page instead
+            let still = self.call_on(backend_id, HIT, json!([{"value": x}, {"value": y}])).await.unwrap_or_default();
+            if still != "ok" {
+                mouse("mouseReleased", -10.0, -10.0).await?;
+                return Err(CdpError::Refused(format!(
+                    "another element appeared over it when the mouse went down ({still}); the click was not completed. Look at the page again"
+                )));
             }
+            mouse("mouseReleased", x, y).await?;
             return Ok(());
         }
         Err(CdpError::Refused(format!(

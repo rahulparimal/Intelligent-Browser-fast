@@ -272,3 +272,34 @@ pub fn all_h(req: &ChatRequest, role: &str, needle: &str) -> Vec<u32> {
         })
         .collect()
 }
+
+// ---- a model that takes its time, while the page changes (C90) -------------------------------------------------------------
+
+/// A scripted model that, on call number `at`, works out its reply, then "thinks" for 600 ms, runs `js` in the page, and answers:
+/// what a page does while a real model is thinking.
+pub struct Thinking<F> {
+    pub inner: FnLlm<F>,
+    pub page: Page,
+    pub at: usize,
+    pub js: &'static str,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl<F: Fn(&ChatRequest, usize) -> String + Send + Sync> Thinking<F> {
+    pub fn new(page: Page, at: usize, js: &'static str, f: F) -> Self {
+        Self { inner: FnLlm::new(f), page, at, js, calls: std::sync::atomic::AtomicUsize::new(0) }
+    }
+}
+
+#[async_trait::async_trait]
+impl<F: Fn(&ChatRequest, usize) -> String + Send + Sync> ibos_llm::Llm for Thinking<F> {
+    async fn chat(&self, req: &ChatRequest) -> Result<ibos_llm::ChatResponse, ibos_llm::LlmError> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let r = self.inner.chat(req).await;
+        if n == self.at {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = self.page.evaluate(self.js).await;
+        }
+        r
+    }
+}

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ibos_cdp::{CdpError, NodeIdentity, Page, RawObservation};
+use ibos_cdp::{CdpError, NodeIdentity, Page, RawObservation, Sameness};
 use ibos_ctx::history::StepRecord;
 use ibos_ctx::usage::{Usage, UsageLedger};
 use ibos_ctx::{ContextConfig, ContextEngine, FittedTokenizer, StepInputs, Tokenizer};
@@ -31,6 +31,9 @@ struct Expansion<'a> {
 const MORE_DEFAULT: usize = 25;
 const MORE_MAX: usize = 200;
 
+/// How many of the elements shown have their identity taken beside the model's reply.
+const MAX_BASELINE: usize = 200;
+
 #[derive(Clone)]
 pub struct AgentConfig {
     pub model: String,
@@ -43,6 +46,9 @@ pub struct AgentConfig {
     /// request open), but at most `settle_cap`.
     pub settle: Duration,
     pub settle_cap: Duration,
+    /// How long an action that seems to have done nothing (no DOM change, no request, no dialog) is waited for before the result
+    /// is believed: a timer or a debounced handler shows its result 60 to 150 ms later.
+    pub settle_grace: Duration,
     /// Stop after this many replies in a row that are not valid actions.
     pub max_invalid_replies: u32,
     pub guard: GuardConfig,
@@ -95,6 +101,7 @@ impl Default for AgentConfig {
             distill: DistillOptions::default(),
             settle: Duration::from_millis(40),
             settle_cap: Duration::from_secs(1),
+            settle_grace: Duration::from_millis(150),
             max_invalid_replies: 3,
             guard: GuardConfig::default(),
             tokenizer: None,
@@ -359,22 +366,34 @@ impl Agent {
     }
 
     async fn settle(&self) {
+        self.settle_with(self.cfg.settle_grace, self.cfg.settle_cap).await;
+    }
+
+    async fn settle_with(&self, grace: Duration, cap: Duration) {
         let t0 = std::time::Instant::now();
-        let _ = self.page.wait_quiet(self.cfg.settle, self.cfg.settle_cap).await;
+        let _ = self.page.settle(self.cfg.settle, grace, cap).await;
         self.wait_us.fetch_add(micros(t0), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The next action of a batch, if it may still run. A batch is the rest of one reply: it runs without asking the model again,
     /// and without reading the page again, only while the page is the one the reply was written for. Before every action the
-    /// address is read, and the target must still be the element the model saw (same role, same full name); otherwise the rest
-    /// of the batch is dropped and the reason is returned.
+    /// address is read and the dialogs are looked at; the target itself is checked, like the target of the first action of a
+    /// reply, by [`Agent::check_target`].
     async fn next_queued(
         &self,
         pending: &mut std::collections::VecDeque<Action>,
         pending_url: &str,
-        expected: &HashMap<u32, NodeIdentity>,
-    ) -> Result<(Action, Option<String>), String> {
+        used: &std::collections::HashSet<String>,
+    ) -> Result<Action, String> {
         let left = pending.len();
+        // a dialog that opened after the last action (a late `alert`) ends the batch: it says something the model must read
+        if self.page.has_dialogs() {
+            pending.clear();
+            let note = self.dialog_note(used);
+            return Err(format!(
+                "a dialog opened after the last action{note}; the {left} queued actions were not run. Look at the page again and decide again"
+            ));
+        }
         let now = self.page.url().await.unwrap_or_default();
         if now != pending_url {
             pending.clear();
@@ -382,23 +401,49 @@ impl Agent {
                 "the page moved on; the {left} queued actions were not run. Look at the page again and decide again"
             ));
         }
-        let Some(action) = pending.pop_front() else { return Err("no queued action".into()) };
-        let mut name = None;
-        if let Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } = &action {
-            // the same element: same role and name, same place on the page (ancestors, and the text of its row), still enabled
-            let now = self.page.identity_of(i64::from(*h)).await.ok().flatten();
-            if now.is_none() || expected.get(h) != now.as_ref() {
-                let skipped = left;
-                pending.clear();
-                return Err(format!(
-                    "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone); it and the {} actions after it were not run. Look at the page again",
-                    action.describe(),
-                    skipped - 1
-                ));
-            }
-            name = now.map(|n| format!("{} {}", n.role, n.name));
+        pending.pop_front().ok_or_else(|| "no queued action".into())
+    }
+
+    /// Is `action`'s target still the element the model chose? Compares what it is now with what it was when the page was
+    /// observed (`baseline`), by the one identity function ([`NodeIdentity::compare`]). `Ok(Some(name))` is the name it has now
+    /// when that differs from the one that was seen (the guard must judge it); `Err` says why the action must not run.
+    async fn check_target(
+        &self,
+        action: &Action,
+        baseline: &HashMap<u32, NodeIdentity>,
+    ) -> Result<Option<String>, String> {
+        let (Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. }) = action else { return Ok(None) };
+        let then = baseline.get(h);
+        let now = self.page.identity_of(i64::from(*h)).await.ok().flatten();
+        let refuse = |why: &str| {
+            format!(
+                "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone): {why}; nothing was done. Look at the page again",
+                action.describe()
+            )
+        };
+        match (then, now) {
+            (Some(_), None) => Err(refuse("it is gone")),
+            (None, now) => Ok(now.map(|n| format!("{} {}", n.role, n.name))),
+            (Some(then), Some(now)) => match then.compare(&now) {
+                Sameness::Same => Ok(None),
+                Sameness::Renamed { .. } => Ok(Some(format!("{} {}", now.role, now.name))),
+                Sameness::Different(why) => Err(refuse(&why)),
+            },
         }
-        Ok((action, name))
+    }
+
+    /// ` (a dialog appeared: alert: ...; alerts are accepted, other dialogs declined)` for the dialogs that opened since the last
+    /// call, or nothing. The messages are whole until they have been cleaned (together: a value can be cut over two alerts), and
+    /// are cut only afterwards.
+    fn dialog_note(&self, used: &std::collections::HashSet<String>) -> String {
+        let events = self.page.take_dialog_events();
+        if events.is_empty() {
+            return String::new();
+        }
+        let messages: Vec<String> = events.iter().map(|(_, m)| m.clone()).collect();
+        let clean = self.red.pieces(&messages, used, false, Some(200));
+        let listed: Vec<String> = events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {m}")).collect();
+        format!(" (a dialog appeared: {}; alerts are accepted, other dialogs declined)", listed.join(" | "))
     }
 
     /// Run `task` to completion, a stop condition, or the step limit.
@@ -426,10 +471,11 @@ impl Agent {
         let mut last_url = String::new();
         // the last page the model was shown; queued actions run against it without reading the page again
         let mut obs: Option<RawObservation> = None;
-        // actions from a multi-action reply that still wait their turn, the page they were meant for, and what each target was
+        // actions from a multi-action reply that still wait their turn, the page they were meant for, and what every element the
+        // model was shown was when it was shown (taken beside the model's reply, so it costs no time)
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
-        let mut expected: HashMap<u32, NodeIdentity> = HashMap::new();
+        let mut baseline: HashMap<u32, NodeIdentity> = HashMap::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -465,7 +511,17 @@ impl Agent {
                         Action::Go { url } => self.go(url).await,
                         _ => Ok(String::new()),
                     };
-                    let outcome = outcome.map_or_else(|e| format!("error: {e}"), |o| self.redact(&o, &used_labels));
+                    // a dialog that the page opens while it loads (`alert('Session expired')`) is part of what the model is told
+                    let dialogs = self.dialog_note(&std::collections::HashSet::new());
+                    let first_note = self.redact_all(dialogs.trim());
+                    if !first_note.is_empty() {
+                        // the first prompt carries it, once, like the note of `more`
+                        note_url = self.page.url().await.unwrap_or_default();
+                        note = Some(first_note);
+                    }
+                    let note = dialogs;
+                    let outcome = outcome
+                        .map_or_else(|e| format!("error: {e}"), |o| self.redact(&format!("{o}{note}"), &used_labels));
                     self.audit(
                         1,
                         &json!({"action": description, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome}),
@@ -493,16 +549,15 @@ impl Agent {
         for n in first_step..first_step + self.cfg.max_steps {
             let mut phases = Phases::default();
             self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
-            let mut queued: Option<(Action, Option<String>)> = None;
+            let mut queued: Option<Action> = None;
             if !pending.is_empty() {
-                match self.next_queued(&mut pending, &pending_url, &expected).await {
+                match self.next_queued(&mut pending, &pending_url, &used_labels).await {
                     Ok(a) => queued = Some(a),
                     Err(why) => {
-                        expected.clear();
                         let log = StepLog {
                             n,
                             action: "(queued actions)".into(),
-                            outcome: why,
+                            outcome: self.red.for_log(&why, Some(300)),
                             prompt_tokens: 0,
                             prefix_tokens: 0,
                             tail_tokens: 0,
@@ -517,10 +572,8 @@ impl Agent {
                 }
             }
             let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
-            let mut queued_name: Option<String> = None;
-            if let Some((a, name)) = queued {
+            if let Some(a) = queued {
                 // no observation, no distilling, no prompt: nothing is asked of the model
-                queued_name = name;
                 (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
                     (a, Usage::default(), 0, 0, 0, false);
             } else {
@@ -590,6 +643,17 @@ impl Agent {
                     (a, b) => a.or(b),
                 };
                 let t0 = std::time::Instant::now();
+                // the elements the model may act on: what each is now is what it was when it was shown
+                let actionable: Vec<i64> = dist
+                    .snapshot
+                    .elems
+                    .iter()
+                    .filter(|(_, e)| {
+                        !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
+                    })
+                    .map(|(h, _)| i64::from(h))
+                    .take(MAX_BASELINE)
+                    .collect();
                 let built = ctx.next(StepInputs { task, snapshot: dist.snapshot, note: note_now });
                 phases.prompt_us = micros(t0);
                 if built.plan.stop {
@@ -601,7 +665,10 @@ impl Agent {
                     max_tokens: self.cfg.max_output_tokens,
                     temperature: 0.0,
                 };
-                let resp = match self.llm.chat(&req).await {
+                // the model thinks, and while it does the identity of every element it may act on is taken
+                let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
+                baseline = seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect();
+                let resp = match reply {
                     Ok(r) => r,
                     Err(e) => {
                         return report(
@@ -633,22 +700,6 @@ impl Agent {
                     Ok(mut list) => {
                         invalid = 0;
                         let first = list.remove(0);
-                        // what each later target was on the page the model saw, to check before it runs
-                        let wanted: Vec<i64> = list
-                            .iter()
-                            .filter_map(|a| match a {
-                                Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => {
-                                    Some(i64::from(*h))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        expected.clear();
-                        for b in wanted {
-                            if let (Ok(h), Ok(Some(id))) = (u32::try_from(b), self.page.identity_of(b).await) {
-                                expected.insert(h, id);
-                            }
-                        }
                         pending = list.into();
                         pending_url.clone_from(&fresh.url);
                         (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) = (
@@ -719,25 +770,39 @@ impl Agent {
                 }
                 _ => None,
             };
-            // A queued action is judged on what the target is *now* as well as on what the model was shown, by the same rules and the
-            // same approval as an action the model chose in this step.
-            if let (Some(e), Some(now)) = (element.as_mut(), queued_name.as_deref()) {
-                let now = self.redact(now, &used_labels);
-                if !e.contains(now.as_str()) {
-                    e.push(' ');
-                    e.push_str(&now);
+            // Every action, the first of a reply as much as a queued one, is judged on what its target is *now* as well as on what the
+            // model was shown, by the same rules and the same approval: a button that was renamed while the model thought is
+            // judged by its new name, and a row that was rewritten (a re-sort) is not acted on.
+            let mut refused: Option<String> = None;
+            match self.check_target(&action, &baseline).await {
+                Ok(Some(now)) => {
+                    let now = self.redact(&now, &used_labels);
+                    if let Some(e) = element.as_mut()
+                        && !e.contains(now.as_str())
+                    {
+                        e.push(' ');
+                        e.push_str(&now);
+                    }
                 }
+                Ok(None) => {}
+                Err(why) => refused = Some(why),
             }
-            let verdict = self.guard.check_action(&action, element.as_deref());
+            let was_refused = refused.is_some();
+            let verdict = if was_refused { None } else { Some(self.guard.check_action(&action, element.as_deref())) };
             let mut dialog_shown = false;
             let outcome = match verdict {
-                Verdict::Deny(reason) => {
+                None => {
+                    let why = self.redact(&refused.unwrap_or_default(), &used_labels);
+                    self.audit(n, &json!({"action": log.action, "decision": "refused", "reason": why}));
+                    why
+                }
+                Some(Verdict::Deny(reason)) => {
                     // the reason can quote the name of the element; whatever its source, no saved value leaves with it
                     let reason = self.redact(&reason, &used_labels);
                     self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                     reason
                 }
-                Verdict::Allow { approved } => 'allow: {
+                Some(Verdict::Allow { approved }) => 'allow: {
                     let mut prepared = match self.prepare(&action, &obs_ref.url).await {
                         Ok(p) => p,
                         Err(reason) => {
@@ -774,21 +839,8 @@ impl Agent {
                     if let Some(n) = note.as_mut() {
                         *n = self.redact(n, &used_labels);
                     }
-                    let dialog_events = self.page.take_dialog_events();
-                    let dialog_note = if dialog_events.is_empty() {
-                        String::new()
-                    } else {
-                        // the whole messages, cleaned together (a value can be cut over two alerts), and only then cut
-                        let messages: Vec<String> = dialog_events.iter().map(|(_, m)| m.clone()).collect();
-                        let clean = self.red.pieces(&messages, &used_labels, false, Some(200));
-                        let listed: Vec<String> =
-                            dialog_events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {m}")).collect();
-                        dialog_shown = true;
-                        format!(
-                            " (a dialog appeared: {}; alerts are accepted, other dialogs declined)",
-                            listed.join(" | ")
-                        )
-                    };
+                    let dialog_note = self.dialog_note(&used_labels);
+                    dialog_shown = !dialog_note.is_empty();
                     let text = match &outcome {
                         Ok(o) => format!("{o}{dialog_note}"),
                         Err(e) => format!("error: {e}{dialog_note}"),
@@ -824,6 +876,7 @@ impl Agent {
                 || matches!(action, Action::Go { .. } | Action::Back | Action::Done { .. })
                 || outcome.starts_with("Blocked")
                 || outcome.starts_with("error")
+                || was_refused
                 || dialog_shown;
             if ends_batch && !pending.is_empty() {
                 let _ = write!(
@@ -981,7 +1034,7 @@ impl Agent {
     async fn go(&self, url: &str) -> Result<String, CdpError> {
         self.page.navigate(url).await?;
         // a page that loads its content by fetch once the document is complete
-        self.settle().await;
+        self.settle_with(Duration::ZERO, self.cfg.settle_cap).await;
         // a redirect can leave the allowed domains: check where we actually are
         let now = self.page.url().await.unwrap_or_default();
         if let Err(reason) = self.guard.check_navigation(&now) {
@@ -1000,7 +1053,7 @@ impl Agent {
         used: &std::collections::HashSet<String>,
     ) -> Result<String, CdpError> {
         // requests that are already open (a long poll, say) are not waited for after this action
-        self.page.begin_action();
+        self.page.begin_action().await;
         match action {
             Action::Go { url } => self.go(url).await,
             Action::Click { h } => {
@@ -1010,12 +1063,12 @@ impl Agent {
             }
             Action::Type { h, t, clear } => {
                 self.page.type_text(i64::from(*h), t, *clear).await?;
-                self.settle().await; // a suggestion list that arrives by fetch
+                self.settle_with(Duration::ZERO, self.cfg.settle_cap).await; // a suggestion list that arrives by fetch
                 Ok("typed".into()) // not the length: with private data it would tell the model how long the secret is
             }
             Action::Select { h, t } => {
                 let chosen = self.page.select_option(i64::from(*h), t).await?;
-                self.settle().await;
+                self.settle_with(self.cfg.settle_grace, self.cfg.settle_cap).await;
                 Ok(format!("selected {chosen}"))
             }
             Action::Scroll { d } => {

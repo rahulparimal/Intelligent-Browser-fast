@@ -252,3 +252,225 @@ async fn c105_a_saved_pin_does_not_empty_the_page_numbers() {
         }
     }
 }
+
+// ---- identity of the target, first action and queued ones (C90, C91) ------------------------------------------------------------
+
+/// C90: a button renamed to "Place order" while the model thinks is judged by its new name, for the first action of a reply too.
+#[tokio::test(flavor = "multi_thread")]
+async fn c90_the_first_action_is_checked_against_what_the_target_is_now() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<button id=b onclick=\"r.textContent='ORDER PLACED'\">Next</button><div id=r></div>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let asked = Arc::new(std::sync::Mutex::new(vec![]));
+        let a = asked.clone();
+        let llm = Arc::new(Thinking::new(
+            p.clone(),
+            1,
+            "document.getElementById('b').textContent='Place order'",
+            move |r: &ChatRequest, n| match n {
+                0 => go(&u),
+                1 => click(h(r, "btn", "Next")),
+                _ => done(),
+            },
+        ));
+        let report = Agent::new(
+            p.clone(),
+            llm.clone(),
+            cfg(m),
+            Guard::new(
+                GuardConfig::default(),
+                Box::new(move |r| {
+                    a.lock().unwrap().push(r.to_string());
+                    false
+                }),
+            ),
+        )
+        .run("t")
+        .await;
+        let text = p.evaluate("document.getElementById('r').textContent").await.unwrap();
+        assert_eq!(text, "", "{}: the renamed button was clicked: {:?}", m.0, steps(&report));
+        assert!(
+            !asked.lock().unwrap().is_empty(),
+            "{}: the guard was not asked about 'Place order': {:?}",
+            m.0,
+            steps(&report)
+        );
+    }
+}
+
+/// C91: queued clicks on elements that are not buttons (cards, long rows, rows with inputs) run, and are still stopped when the
+/// element is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn c91_a_queued_click_on_a_card_a_long_row_or_a_row_with_inputs_still_runs() {
+    let Some((_b, p)) = browser().await else { return };
+    let long = "word ".repeat(300);
+    let pag = format!(
+        "<div id=card role=button tabindex=0 onclick=\"r.textContent+='card;'\">Kettle <span>29 EUR</span></div>\
+         <div id=row role=button tabindex=0 onclick=\"r.textContent+='row;'\">{long}</div>\
+         <div id=f role=button tabindex=0 onclick=\"r.textContent+='form;'\">Qty <input value=2> Note <input value=gift></div><div id=r></div>"
+    );
+    let (b, _) = serve(vec![("/p", page("s", &pag))]).await;
+    let u = format!("{b}/p");
+    // the first click on a div ends the batch, so use checkboxes for the soft clicks: three queued actions that all must run
+    let pag2 = "<label><input type=checkbox id=a onclick=\"r.textContent+='a;'\"> Alpha item with a long description of it</label><label><input type=checkbox id=c onclick=\"r.textContent+='c;'\"> Gamma <input value=3></label><div id=r></div>".to_owned();
+    let (b2, _) = serve(vec![("/q", page("s", &pag2))]).await;
+    let u2 = format!("{b2}/q");
+    let (r, _, _) = plain(p.clone(), MODES[0], "t", true, move |q, n| match n {
+        0 => go(&u2),
+        1 => format!("[{},{}]", click(h(q, "chk", "Alpha")), click(h(q, "chk", "Gamma"))),
+        _ => done(),
+    })
+    .await;
+    assert_eq!(p.evaluate("r.textContent").await.unwrap(), "a;c;", "{:?}", steps(&r));
+    // the three div controls, one after the other, each as the first action of its reply
+    for (i, want) in [("Kettle", "card;"), ("word", "row;"), ("Qty", "form;")].iter().enumerate() {
+        let (u, w) = (u.clone(), want.0);
+        let (r, _, _) = plain(p.clone(), MODES[0], "t", true, move |q, n| match n {
+            0 => go(&u),
+            1 => click(h(q, "btn", w)),
+            _ => done(),
+        })
+        .await;
+        assert_eq!(p.evaluate("r.textContent").await.unwrap(), want.1, "{i}: {:?}", steps(&r));
+    }
+}
+
+// ---- settling and dialogs (C96, C97, C108) ----------------------------------------------------------------------------------------
+
+/// C96: a result that a script shows 120 ms after the click (a timer, a debounced handler) is in the next observation.
+#[tokio::test(flavor = "multi_thread")]
+async fn c96_a_result_shown_a_moment_after_the_click_is_seen_by_the_next_observation() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<button onclick=\"setTimeout(()=>{r.textContent='Saved 2 items'},120)\">Save</button><div id=r></div>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let (_, q, _) = plain(p.clone(), m, "t", true, move |q, n| match n {
+            0 => go(&u),
+            1 => click(h(q, "btn", "Save")),
+            _ => done(),
+        })
+        .await;
+        let last = q.last().unwrap().prompt.flatten();
+        assert!(last.contains("Saved 2 items"), "{}: the result is not in what the model saw next:\n{last}", m.0);
+    }
+}
+
+/// C97: a page that polls (a new request as soon as one ends) does not cost the whole cap after every action.
+#[tokio::test(flavor = "multi_thread")]
+async fn c97_a_page_that_polls_does_not_cost_the_cap_after_every_action() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<button onclick=\"r.textContent+='x'\">Tick</button><div id=r></div><script>const loop=async()=>{for(;;){await fetch('/half')}};loop();setTimeout(loop,200)</script>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    let u = format!("{b}/p");
+    let (r, _, _) = plain(p.clone(), MODES[0], "t", true, move |q, n| match n {
+        0 => go(&u),
+        1..=4 => click(h(q, "btn", "Tick")),
+        _ => done(),
+    })
+    .await;
+    // the first waits may learn that the page polls; the later ones must not take the cap (1 s) each
+    let waits: Vec<u64> = r.steps.iter().map(|s| s.phases.wait_us).collect();
+    assert!(waits.iter().rev().take(2).all(|w| *w < 600_000), "waits in microseconds: {waits:?}");
+}
+
+/// C108: a dialog that the page opens while it loads, from the task's own address, is in the first prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn c108_a_dialog_on_the_opened_address_is_told_to_the_model() {
+    let Some((_b, p)) = browser().await else { return };
+    let (b, _) =
+        serve(vec![("/d", page("d", "<h1>Hello</h1><script>alert('Session expired, sign in again')</script>"))]).await;
+    for m in MODES {
+        p.navigate("about:blank").await.unwrap();
+        let (_, q, _) = plain(p.clone(), m, &format!("read {b}/d"), true, |_, _| done()).await;
+        let first = q[0].prompt.flatten();
+        assert!(first.contains("Session expired"), "{}: the dialog is not in the first prompt:\n{first}", m.0);
+    }
+}
+
+/// C91: a list that is re-sorted while the model thinks, in the layouts that a text-of-the-parent comparison misses: cards made of
+/// `div`, rows whose differing text starts late, rows whose content is in input values. The click must not land on another item;
+/// with nothing changed it still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn c91_a_list_that_is_resorted_while_the_model_thinks_is_not_acted_on() {
+    let Some((_b, p)) = browser().await else { return };
+    let filler = "lorem ipsum dolor sit amet ".repeat(8);
+    let btn = |name: &str| format!("<button onclick=\"r.textContent+='archived {name};'\">Archive</button>");
+    let cards = format!(
+        "<div class=c><b class=t>Alpha</b> <i>first item</i> {}</div><div class=c><b class=t>Gamma</b> <i>third item</i> {}</div><div id=r></div>",
+        btn("A"),
+        btn("G")
+    );
+    let long = format!(
+        "<div class=c><span>{filler}<b class=t>Alpha</b></span> {}</div><div class=c><span>{filler}<b class=t>Gamma</b></span> {}</div><div id=r></div>",
+        btn("A"),
+        btn("G")
+    );
+    let inp = format!(
+        "<div class=c><input class=t value=Alpha> {}</div><div class=c><input class=t value=Gamma> {}</div><div id=r></div>",
+        btn("A"),
+        btn("G")
+    );
+    let (b, _) =
+        serve(vec![("/cards", page("s", &cards)), ("/long", page("s", &long)), ("/inp", page("s", &inp))]).await;
+    let swap = "(()=>{const t=[...document.querySelectorAll('.t')];const a=t[0],b=t[1];if(a.tagName==='INPUT'){[a.value,b.value]=[b.value,a.value]}else{[a.textContent,b.textContent]=[b.textContent,a.textContent]}})()";
+    for m in MODES {
+        for layout in ["cards", "long", "inp"] {
+            for (js, changed) in [(swap, true), ("0", false)] {
+                let u = format!("{b}/{layout}");
+                let llm = Arc::new(Thinking::new(p.clone(), 1, js, move |r: &ChatRequest, n| match n {
+                    0 => go(&u),
+                    1 => click(all_h(r, "btn", "Archive")[0]),
+                    _ => done(),
+                }));
+                let report = Agent::new(p.clone(), llm, cfg(m), Guard::new(GuardConfig::default(), Box::new(|_| true)))
+                    .run("t")
+                    .await;
+                let text = p.evaluate("document.getElementById('r').textContent").await.unwrap();
+                if changed {
+                    assert_eq!(
+                        text,
+                        "",
+                        "{} {layout}: the click landed on a row that was rewritten: {:?}",
+                        m.0,
+                        steps(&report)
+                    );
+                } else {
+                    assert_eq!(
+                        text,
+                        "archived A;",
+                        "{} {layout}: an unchanged row was refused: {:?}",
+                        m.0,
+                        steps(&report)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// C95: benign changes around a queued target (a counter, a message that appears, a ticking clock) do not stop a batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn c95_a_counter_a_new_message_or_a_clock_next_to_the_targets_do_not_stop_a_batch() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<div id=box><label><input type=checkbox id=a onclick=\"u()\"> Alpha</label> <label><input type=checkbox id=b onclick=\"u()\"> Beta</label> <label><input type=checkbox id=c onclick=\"u()\"> Gamma</label> <span id=n></span> <span id=clock>10:00:00</span></div><div id=r></div>\
+        <script>let k=0;function u(){k++;n.textContent=k+' selected of 3';box.insertAdjacentHTML('beforeend','<p>Looks good, '+k+' chosen so far</p>');r.textContent+='x'}setInterval(()=>{clock.textContent=new Date().toTimeString().slice(0,8)},50)</script>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let (r, _, _) = plain(p.clone(), m, "t", true, move |q, n| match n {
+            0 => go(&u),
+            1 => format!(
+                "[{},{},{}]",
+                click(h(q, "chk", "Alpha")),
+                click(h(q, "chk", "Beta")),
+                click(h(q, "chk", "Gamma"))
+            ),
+            _ => done(),
+        })
+        .await;
+        assert_eq!(p.evaluate("r.textContent").await.unwrap(), "xxx", "{}: the batch stopped: {:?}", m.0, steps(&r));
+    }
+}
