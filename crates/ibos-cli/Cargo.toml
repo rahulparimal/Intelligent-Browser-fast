@@ -27,6 +27,7 @@ ibos-ctx.workspace = true
 ibos-dom.workspace = true
 ibos-llm.workspace = true
 ibos-mem.workspace = true
+ibos-model.workspace = true
 ibos-search.workspace = true
 ibos-retrieval.workspace = true
 ibos-vault.workspace = true

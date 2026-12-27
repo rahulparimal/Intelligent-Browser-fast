@@ -1,0 +1,31 @@
+[package]
+name = "ibos-model"
+description = "The small local model: a pinned manifest, a consented and verified download, a supervised localhost server and confidentiality routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ibos-llm.workspace = true
+ibos-search.workspace = true
+async-trait = "0.1"
+hex = "0.4"
+reqwest = "0.13"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+ibos-ctx.workspace = true
+tempfile = "3"

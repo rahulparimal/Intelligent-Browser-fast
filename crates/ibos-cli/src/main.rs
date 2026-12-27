@@ -2,6 +2,7 @@
 
 mod browse;
 mod commands;
+mod model;
 mod private;
 mod provider;
 
@@ -38,6 +39,8 @@ enum Command {
     Run(browse::RunArgs),
     /// Show what the model would see for a page, and how many tokens that is
     Distill(browse::DistillArgs),
+    /// The small local model: status, install (asks first), remove, serve
+    Model(model::ModelArgs),
     /// Check the installation
     Doctor,
 }
@@ -96,6 +99,7 @@ fn main() -> ExitCode {
             Command::Eval(a) => commands::eval(&a),
             Command::Run(a) => browse::run(a).await,
             Command::Distill(a) => browse::distill_cmd(a).await,
+            Command::Model(a) => model::run(a).await,
             Command::Doctor => commands::doctor(),
         }
     });
