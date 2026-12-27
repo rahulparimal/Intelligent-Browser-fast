@@ -8,6 +8,7 @@ mod answer;
 mod job;
 mod picker;
 mod routes;
+mod routes_private;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,6 +46,8 @@ pub struct ServeOptions {
     /// Who the page acts as. Documents with an access list are shown only if one of these principals is on it; with none, the
     /// page sees only documents that have no access list. The AI-answer route can only quote what the page can see.
     pub principals: Vec<String>,
+    /// Where the private data store lives (the "Private data" page). `None` turns the page off.
+    pub vault_path: Option<std::path::PathBuf>,
     /// Timings, overridable in tests.
     pub idle_after_close: Duration,
     pub never_opened: Duration,
@@ -58,6 +61,7 @@ impl Default for ServeOptions {
             exit_when_closed: false,
             path: "/".into(),
             principals: Vec::new(),
+            vault_path: None,
             idle_after_close: IDLE_AFTER_CLOSE,
             never_opened: NEVER_OPENED,
         }
@@ -70,6 +74,8 @@ pub(crate) struct App {
     /// Random secret for this launch. Every request must carry it (cookie or `X-Intelli-Token`), so another program or user
     /// on this machine cannot read the index or change settings just by connecting to the port.
     pub(crate) token: String,
+    /// The private data store, unlocked on the page and locked again after 15 minutes without use. Values never leave it.
+    pub(crate) private: routes_private::Private,
     pub(crate) job: job::Job,
     pub(crate) port: AtomicU64,
     /// Milliseconds since `started` of the last page heartbeat; `0` = never.
@@ -122,6 +128,7 @@ pub async fn start(store: Arc<LiteStore>, opts: &ServeOptions) -> Result<Running
         store,
         access: Access::new(opts.principals.iter().cloned()),
         token: new_token(),
+        private: routes_private::Private::new(opts.vault_path.clone()),
         job: job::Job::default(),
         port: AtomicU64::new(u64::from(addr.port())),
         last_ping: AtomicU64::new(0),

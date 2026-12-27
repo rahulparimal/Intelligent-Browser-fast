@@ -18,6 +18,7 @@ ibos-dom = { path = "crates/ibos-dom" }
 ibos-cdp = { path = "crates/ibos-cdp" }
 ibos-search = { path = "crates/ibos-search" }
 ibos-retrieval = { path = "crates/ibos-retrieval" }
+ibos-vault = { path = "crates/ibos-vault" }
 ibos-server = { path = "crates/ibos-server" }
 ibos-llm = { path = "crates/ibos-llm" }
 ibos-agent = { path = "crates/ibos-agent" }

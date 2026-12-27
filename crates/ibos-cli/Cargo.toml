@@ -29,6 +29,8 @@ ibos-llm.workspace = true
 ibos-mem.workspace = true
 ibos-search.workspace = true
 ibos-retrieval.workspace = true
+ibos-vault.workspace = true
+rpassword = "7"
 ibos-server.workspace = true
 anyhow.workspace = true
 clap = { version = "4", features = ["derive", "env"] }

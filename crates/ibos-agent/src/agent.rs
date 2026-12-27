@@ -116,11 +116,27 @@ pub struct Agent {
     llm: Arc<dyn Llm>,
     guard: Guard,
     cfg: AgentConfig,
+    /// Private data the model may *name* (`{{private:label}}`) but never sees.
+    vault: Option<Arc<std::sync::Mutex<ibos_vault::Vault>>>,
 }
 
 impl std::fmt::Debug for Agent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Agent").field("cfg", &self.cfg).finish_non_exhaustive()
+    }
+}
+
+/// An action ready to run, and the private labels it uses (empty for an ordinary action).
+struct Prepared {
+    action: Action,
+    labels: Vec<String>,
+}
+
+/// `label = "value"` becomes `label = [private]` in an element's text.
+fn hide_value(text: &str) -> String {
+    match (text.find(" = \""), text.rfind('"')) {
+        (Some(start), Some(end)) if end > start + 3 => format!("{} = [private]{}", &text[..start], &text[end + 1..]),
+        _ => text.to_owned(),
     }
 }
 
@@ -142,7 +158,30 @@ fn report(
 impl Agent {
     /// `guard` decides which actions need approval; with no one to ask use [`Guard::deny_risky`].
     pub fn new(page: Page, llm: Arc<dyn Llm>, cfg: AgentConfig, guard: Guard) -> Self {
-        Self { page, llm, guard, cfg }
+        Self { page, llm, guard, cfg, vault: None }
+    }
+
+    /// Let the model type saved private values by name. It is told which labels exist (never the values); each value is typed
+    /// only on a site the entry was saved for, and the page text it sees afterwards has the values removed.
+    #[must_use]
+    pub fn with_vault(mut self, vault: Arc<std::sync::Mutex<ibos_vault::Vault>>) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+
+    /// The system prompt, plus the list of private labels (names and sites only) when a vault is attached.
+    fn system_prompt(&self) -> String {
+        let mut s = SYSTEM_PROMPT.to_owned();
+        if let Some(v) = &self.vault {
+            let labels = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).labels();
+            if !labels.is_empty() {
+                s.push_str("\nPrivate values you can type without seeing them: write {{private:label}} as the text of a type action. Only on the listed sites. ");
+                let list: Vec<String> = labels.iter().map(|l| format!("{} ({})", l.label, l.sites.join("/"))).collect();
+                s.push_str(&list.join(", "));
+                s.push('.');
+            }
+        }
+        s
     }
 
     fn push_step(&self, steps: &mut Vec<StepLog>, log: StepLog) {
@@ -162,7 +201,7 @@ impl Agent {
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(ApproxTokenizer));
         let mut ctx = ContextEngine::new(
             ContextConfig {
-                system: SYSTEM_PROMPT.to_owned(),
+                system: self.system_prompt(),
                 token_budget: self.cfg.token_budget,
                 ..ContextConfig::default()
             },
@@ -171,6 +210,9 @@ impl Agent {
         let mut arena = StepArena::with_capacity(64 * 1024);
         let mut shown: HashMap<u32, String> = HashMap::new();
         let mut last_url = String::new();
+        // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
+        let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut note: Option<String> = None;
         let (mut invalid, mut steps) = (0u32, Vec::new());
         // With site rules set, every request the page makes (images, scripts, fetch), not only the agent's own navigation, is checked.
@@ -197,12 +239,25 @@ impl Agent {
                     );
                 }
             };
-            let d = match Self::distil(&obs, &arena, &self.cfg.distill) {
+            let mut d = match Self::distil(&obs, &arena, &self.cfg.distill) {
                 Ok(d) => d,
                 Err(e) => {
                     return report(steps, ctx.usage().clone(), &self.guard, StopReason::BrowserError(e), "", false);
                 }
             };
+            if let Some(v) = &self.vault {
+                let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                d.snapshot.title = v.redact_scoped(&d.snapshot.title, &used_labels);
+                let keys: Vec<u32> = d.snapshot.elems.keys().collect();
+                for k in keys {
+                    if let Some(e) = d.snapshot.elems.get_mut(&k) {
+                        if private_handles.contains(&k) {
+                            e.text = hide_value(&e.text);
+                        }
+                        e.text = v.redact_scoped(&e.text, &used_labels);
+                    }
+                }
+            }
             if obs.url != last_url {
                 shown.clear();
                 last_url.clone_from(&obs.url);
@@ -290,8 +345,24 @@ impl Agent {
                     self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                     reason
                 }
-                Verdict::Allow { approved } => {
-                    let outcome = self.execute(&action, &obs, &mut note, &arena).await;
+                Verdict::Allow { approved } => 'allow: {
+                    let mut prepared = match self.prepare(&action, &obs.url) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
+                            break 'allow reason;
+                        }
+                    };
+                    let outcome = self.execute(&prepared.action, &obs, &mut note, &arena).await;
+                    if let Action::Type { t, .. } = &mut prepared.action {
+                        zeroize::Zeroize::zeroize(t); // the real value is wiped as soon as it has been typed
+                    }
+                    if outcome.is_ok() && !prepared.labels.is_empty() {
+                        if let Action::Type { h, .. } = &action {
+                            private_handles.insert(*h);
+                        }
+                        used_labels.extend(prepared.labels.iter().cloned());
+                    }
                     self.guard.audit(n, &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome.as_ref().map_or_else(ToString::to_string, Clone::clone)}));
                     match outcome {
                         Ok(o) => o,
@@ -315,6 +386,41 @@ impl Agent {
             self.push_step(&mut steps, log);
         }
         report(steps, ctx.usage().clone(), &self.guard, StopReason::MaxSteps, "", false)
+    }
+
+    /// Turn a `type` action that names private values into one that carries them. Any other action is returned unchanged. The
+    /// error text may name labels and sites, never values.
+    fn prepare(&self, action: &Action, url: &str) -> Result<Prepared, String> {
+        let Action::Type { h, t, clear } = action else {
+            return Ok(Prepared { action: action.clone(), labels: vec![] });
+        };
+        if !ibos_vault::has_placeholder(t) {
+            return Ok(Prepared { action: action.clone(), labels: vec![] });
+        }
+        let Some(vault) = &self.vault else {
+            return Err(
+                "Blocked: no private data is attached to this run, so {{private:...}} cannot be typed. Ask the user."
+                    .into(),
+            );
+        };
+        let resolved = vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(t, url)
+            .map_err(|e| format!("Blocked by guardrail: {e}."))?;
+        if resolved.sensitive {
+            let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            let reason = format!("types private data ({}) into a form on {host}", resolved.labels.join(", "));
+            if !self.guard.ask(&reason) {
+                return Err(format!(
+                    "Blocked by guardrail: the agent {reason}. The user did not approve. Choose a different approach or finish."
+                ));
+            }
+        }
+        Ok(Prepared {
+            action: Action::Type { h: *h, t: (*resolved.text).clone(), clear: *clear },
+            labels: resolved.labels,
+        })
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.

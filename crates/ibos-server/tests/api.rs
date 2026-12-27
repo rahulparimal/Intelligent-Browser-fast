@@ -657,3 +657,96 @@ async fn unlabelled_documents_are_confidential_by_default() {
     assert_eq!(llm.calls.load(Ordering::SeqCst), 0);
     f.server.shutdown().await;
 }
+
+// ------------------------------------------------------------------------- the Private data page
+
+#[tokio::test]
+async fn private_values_go_in_through_the_page_and_never_come_out() {
+    let f = fixture().await;
+    let vault_path = f.dir.path().join("p").join("private.vault");
+    let srv = start(
+        Arc::clone(&f.store),
+        &ServeOptions { port: 0, open_browser: false, vault_path: Some(vault_path.clone()), ..ServeOptions::default() },
+    )
+    .await
+    .unwrap();
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert("x-intelli-token", srv.token().parse().unwrap());
+    let http = reqwest::Client::builder().default_headers(h).build().unwrap();
+    let base = srv.url();
+    let call = |path: &'static str, body: Value| {
+        let (http, url) = (http.clone(), format!("{base}{path}"));
+        async move {
+            let r = http.post(url).header("X-Intelli", "1").json(&body).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let state = || {
+        let (http, url) = (http.clone(), format!("{base}/api/private/state"));
+        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // the page itself is served (behind the token like everything else)
+    let page = http.get(format!("{base}/private")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page.text().await.unwrap().contains("The AI model never sees the values"));
+
+    assert_eq!(state().await["exists"], false);
+    assert_eq!(
+        call("/api/private/set", json!({"label": "x", "value": "v", "sites": ["a.example"]})).await.0,
+        401,
+        "locked: nothing can be added"
+    );
+    assert_eq!(
+        call("/api/private/unlock", json!({"passphrase": "short", "create": true})).await.0,
+        422,
+        "a short passphrase is refused"
+    );
+    assert_eq!(call("/api/private/unlock", json!({"passphrase": "a long passphrase", "create": true})).await.0, 200);
+
+    let canary = "S3cr3t-PAGE-CANARY-77";
+    let (code, out) =
+        call("/api/private/set", json!({"label": "shop.password", "value": canary, "sites": ["shop.example"]})).await;
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(
+        call("/api/private/set", json!({"label": "card", "value": "4242", "sites": ["*"], "sensitive": true})).await.0,
+        422,
+        "a sensitive value cannot be put on every site"
+    );
+    let (code, out) = call(
+        "/api/private/import",
+        json!({"text": "FULL_NAME=Ada CANARY\nWORK_EMAIL=ada@canary.example\n", "sites": ["shop.example"]}),
+    )
+    .await;
+    assert_eq!((code, out["added"].as_u64()), (200, Some(2)), "{out}");
+
+    let s = state().await;
+    assert_eq!(s["unlocked"], true);
+    assert_eq!(s["labels"].as_array().unwrap().len(), 3);
+    let shown = s.to_string();
+    assert!(shown.contains("shop.password") && shown.contains("shop.example"));
+    assert!(
+        !shown.contains(canary) && !shown.contains("CANARY") && !shown.contains("canary.example"),
+        "a value came back: {shown}"
+    );
+    let raw = String::from_utf8_lossy(&std::fs::read(&vault_path).unwrap()).to_string();
+    assert!(!raw.contains("CANARY") && !raw.contains("shop.password"), "readable data in the file");
+
+    // lock, then only the right passphrase gets back in
+    assert_eq!(call("/api/private/lock", json!({})).await.0, 200);
+    assert_eq!(state().await["unlocked"], false);
+    assert_eq!(call("/api/private/unlock", json!({"passphrase": "the wrong one"})).await.0, 401);
+    assert_eq!(call("/api/private/unlock", json!({"passphrase": "a long passphrase"})).await.0, 200);
+    assert_eq!(state().await["labels"].as_array().unwrap().len(), 3, "everything was saved");
+    assert_eq!(call("/api/private/remove", json!({"label": "FULL_NAME"})).await.1["removed"], true);
+    assert_eq!(state().await["labels"].as_array().unwrap().len(), 2);
+    srv.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_private_page_is_off_unless_a_store_location_is_given() {
+    let f = fixture().await;
+    assert_eq!(f.get("/api/private/state").await.0, 404);
+    f.server.shutdown().await;
+}

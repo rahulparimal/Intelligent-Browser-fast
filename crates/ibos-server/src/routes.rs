@@ -22,17 +22,17 @@ const HOME: &str = include_str!("../assets/home.html");
 const ADMIN: &str = include_str!("../assets/admin.html");
 const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'";
 
-type Api = Result<Json<Value>, ApiError>;
+pub(crate) type Api = Result<Json<Value>, ApiError>;
 
 #[derive(Debug)]
-pub(crate) struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl ApiError {
-    fn new(status: StatusCode, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, msg: impl Into<String>) -> Self {
         Self(status, msg.into())
     }
 
-    fn invalid(msg: impl Into<String>) -> Self {
+    pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, msg)
     }
 }
@@ -60,6 +60,8 @@ pub(crate) fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(HOME) }))
         .route("/admin", get(|| async { Html(ADMIN) }))
+        .route("/private", get(|| async { Html(include_str!("../assets/private.html")) }))
+        .merge(crate::routes_private::routes())
         .route("/health", get(health))
         .route("/api/ping", get(ping))
         .route("/api/search", get(search))

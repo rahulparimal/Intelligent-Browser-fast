@@ -50,6 +50,9 @@ pub(crate) struct RunArgs {
     /// Start Chromium without its security sandbox (needed as root). Pages then run with your full rights: use only on trusted sites
     #[arg(long)]
     allow_no_sandbox: bool,
+    /// Let the agent type your saved private data by name (it never sees the values); asks for your passphrase
+    #[arg(long)]
+    private: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -125,7 +128,11 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         ..AgentConfig::default()
     };
     eprintln!("model: {}:{}", resolved.provider, resolved.model);
-    let report = Agent::new(page, resolved.llm, cfg, guard).run(&a.task).await;
+    let mut agent = Agent::new(page, resolved.llm, cfg, guard);
+    if a.private {
+        agent = agent.with_vault(Arc::new(std::sync::Mutex::new(crate::private::open()?)));
+    }
+    let report = agent.run(&a.task).await;
     print_report(&report);
     browser.close().await;
     Ok(if report.success { ExitCode::SUCCESS } else { ExitCode::FAILURE })

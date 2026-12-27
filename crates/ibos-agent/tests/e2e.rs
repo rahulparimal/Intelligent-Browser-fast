@@ -24,7 +24,19 @@ struct Site {
     home_loads: AtomicUsize,
     /// (Host header, path) of every request to the tracking routes.
     seen: Mutex<Vec<(String, String)>>,
+    /// Every submission of the sign-up form, as received by the server.
+    forms: Mutex<Vec<std::collections::HashMap<String, String>>>,
 }
+
+const SIGNUP: &str = r#"<!doctype html><html><head><title>Sign up</title></head><body>
+<h1>Create your account</h1>
+<label>Full name <input id="name" type="text"></label>
+<label>Work email <input id="email" type="text"></label>
+<label>Password <input id="pw" type="password"></label>
+<label>Card number <input id="card" type="text"></label>
+<label>Home address <input id="addr" type="text"></label>
+<button id="go" onclick="var q=['name','email','pw','card','addr'].map(function(i){return i+'='+encodeURIComponent(document.getElementById(i).value)}).join('&');fetch('/signup-submit?'+q).then(function(){document.getElementById('result').textContent='Thanks '+document.getElementById('name').value+', we charged card '+document.getElementById('card').value+' and will post to '+document.getElementById('addr').value})">Create account</button>
+<div id="result"></div></body></html>"#;
 
 const LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></head><body>
 <h1>Sign in</h1>
@@ -52,6 +64,11 @@ async fn serve_site() -> (Arc<Site>, String) {
                 let _ = write!(rows, "<li><span>Row {i}</span> <button onclick=\"document.getElementById('result').textContent='deleted {i}'\">Delete item {i}</button></li>");
             }
             Html(format!("<html><head><title>Many</title></head><body><h1>Items</h1><ul>{rows}</ul><div id=\"result\"></div></body></html>"))
+        }))
+        .route("/signup", get(|| async { Html(SIGNUP) }))
+        .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            s.forms.lock().unwrap().push(q);
+            "ok"
         }))
         .route("/subs", get(|headers: axum::http::HeaderMap| async move {
             let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("127.0.0.1").replace("127.0.0.1", "localhost");
@@ -498,4 +515,165 @@ async fn sub_requests_to_other_sites_are_blocked_before_they_leave_the_browser()
         "a request reached the server on the disallowed host: {seen:?}"
     );
     assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!("blocked"));
+}
+
+// ------------------------------------------------------------------------- filling forms with private data
+
+mod private_forms {
+    use super::*;
+
+    pub(super) const NAME: &str = "Ada Canary-Lovelace";
+    pub(super) const EMAIL: &str = "ada.canary@example.test";
+    pub(super) const PASSWORD: &str = "pw-CANARY-9f2e1d";
+    pub(super) const CARD: &str = "4242 4242 4242 4242";
+    pub(super) const ADDRESS: &str = "12 Canary Lane, Springfield";
+    pub(super) const ALL: [&str; 5] = [NAME, EMAIL, PASSWORD, CARD, ADDRESS];
+
+    pub(super) fn vault(dir: &std::path::Path) -> Arc<Mutex<ibos_vault::Vault>> {
+        let mut v =
+            ibos_vault::Vault::create(&dir.join("private.vault"), "pass", ibos_vault::KdfParams::light()).unwrap();
+        v.set("full_name", NAME, &["127.0.0.1"], false).unwrap();
+        v.set("work_email", EMAIL, &["127.0.0.1"], false).unwrap();
+        v.set("shop.password", PASSWORD, &["127.0.0.1"], true).unwrap();
+        v.set("card_number", CARD, &["127.0.0.1"], true).unwrap();
+        v.set("home_address", ADDRESS, &["127.0.0.1"], false).unwrap();
+        Arc::new(Mutex::new(v))
+    }
+
+    /// Everything the model was ever sent in one run.
+    pub(super) type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// A model that fills the sign-up form field by field with placeholders, then submits and finishes.
+    pub(super) fn filling_model(url: String, seen: Seen) -> Arc<dyn Llm> {
+        Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+            seen.lock().unwrap().push(format!("{}\n{}\n{}", req.prompt.prefix, req.prompt.task_block, req.prompt.tail));
+            let fill = |field: &str, label: &str| {
+                json!({"a": "type", "h": handle(req, "input", field), "t": format!("{{{{private:{label}}}}}")})
+                    .to_string()
+            };
+            match n {
+                0 => json!({"a": "go", "url": url}).to_string(),
+                1 => fill("Full name", "full_name"),
+                2 => fill("Work email", "work_email"),
+                3 => fill("Password", "shop.password"),
+                4 => fill("Card number", "card_number"),
+                5 => fill("Home address", "home_address"),
+                6 => json!({"a": "click", "h": handle(req, "btn", "Create account")}).to_string(),
+                _ => json!({"a": "done", "t": "account created", "ok": true}).to_string(),
+            }
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_form_is_filled_from_private_data_and_no_value_ever_reaches_the_model_or_the_logs() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+    let seen: Seen = Arc::default();
+    let approvals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let a2 = Arc::clone(&approvals);
+    let guard = Guard::new(
+        GuardConfig { audit_path: Some(audit.clone()), ..GuardConfig::default() },
+        Box::new(move |reason: &str| {
+            a2.lock().unwrap().push(reason.to_owned());
+            true
+        }),
+    );
+    let report = Agent::new(page.clone(), filling_model(format!("{base}/signup"), Arc::clone(&seen)), cfg(), guard)
+        .with_vault(vault(dir.path()))
+        .run("create an account")
+        .await;
+    assert!(report.success, "{report:?}");
+
+    // the server received the real values
+    let forms = site.forms.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1, "{forms:?}");
+    let f = &forms[0];
+    assert_eq!((f["name"].as_str(), f["email"].as_str(), f["pw"].as_str()), (NAME, EMAIL, PASSWORD));
+    assert_eq!((f["card"].as_str(), f["addr"].as_str()), (CARD, ADDRESS));
+
+    // ... and the model never did: not in any prompt, not in the history, not in the audit log, not in the report
+    let everything = seen.lock().unwrap().join("\n===\n");
+    let log = std::fs::read_to_string(&audit).unwrap();
+    let steps = format!("{:?}", report.steps);
+    for secret in ALL {
+        assert!(!everything.contains(secret), "{secret} reached the model");
+        assert!(!log.contains(secret), "{secret} is in the audit log");
+        assert!(!steps.contains(secret), "{secret} is in the run report");
+    }
+    for part in ["Canary", "4242", "pw-"] {
+        assert!(!everything.contains(part), "a piece of a private value reached the model: {part}");
+        assert!(!log.contains(part), "a piece is in the audit log: {part}");
+    }
+    // what the model is told: the labels and where they work (so it can use them), and that fields were filled
+    assert!(
+        everything.contains("{{private:label}}") && everything.contains("work_email (127.0.0.1)"),
+        "the label list is in the prompt"
+    );
+    assert!(everything.contains("[private]"), "filled fields are shown as filled, not with their value");
+    // the page echoed the card and name after submitting; the model saw them replaced
+    assert!(
+        everything.contains("[private:card_number]") && everything.contains("[private:full_name]"),
+        "echoed values are redacted"
+    );
+    // the user was asked about the two sensitive entries, by name, without their values
+    let asked = approvals.lock().unwrap().join(" | ");
+    assert!(asked.contains("shop.password") && asked.contains("card_number") && !asked.contains(PASSWORD), "{asked}");
+}
+
+#[tokio::test]
+async fn private_values_are_not_typed_on_the_wrong_site_or_without_approval_or_without_a_vault() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. a look-alike site: the page is on `localhost`, the entries are saved for `127.0.0.1`
+    let seen: Seen = Arc::default();
+    let lookalike = base.replace("127.0.0.1", "localhost");
+    let report =
+        Agent::new(page.clone(), filling_model(format!("{lookalike}/signup"), Arc::clone(&seen)), cfg(), deny())
+            .with_vault(vault(dir.path()))
+            .run("create an account")
+            .await;
+    let steps = format!("{:?}", report.steps);
+    assert!(steps.contains("not saved for localhost"), "the model is told why: {steps}");
+    for f in ["name", "email", "pw", "card", "addr"] {
+        assert_eq!(
+            page.evaluate(&format!("document.getElementById('{f}').value")).await.unwrap(),
+            json!(""),
+            "{f} was typed on the wrong site"
+        );
+    }
+    // (the scripted model still clicks Submit; whatever was sent is empty)
+    assert!(
+        site.forms.lock().unwrap().iter().all(|f| f.values().all(String::is_empty)),
+        "{:?}",
+        site.forms.lock().unwrap()
+    );
+
+    // 2. the right site but nobody to approve: ordinary fields fill, the password and card do not
+    let (site2, base2) = serve_site().await;
+    let seen2: Seen = Arc::default();
+    let report = Agent::new(page.clone(), filling_model(format!("{base2}/signup"), Arc::clone(&seen2)), cfg(), deny())
+        .with_vault(vault(&dir.path().join("b")))
+        .run("create an account")
+        .await;
+    assert!(report.denied >= 2, "{report:?}");
+    assert_eq!(page.evaluate("document.getElementById('name').value").await.unwrap(), json!(NAME));
+    assert_eq!(page.evaluate("document.getElementById('pw').value").await.unwrap(), json!(""));
+    assert_eq!(page.evaluate("document.getElementById('card').value").await.unwrap(), json!(""));
+    let _ = site2;
+
+    // 3. a placeholder with no vault attached is refused and typed nowhere
+    let (_s3, base3) = serve_site().await;
+    let seen3: Seen = Arc::default();
+    let report = Agent::new(page.clone(), filling_model(format!("{base3}/signup"), seen3), cfg(), deny())
+        .run("create an account")
+        .await;
+    assert!(format!("{:?}", report.steps).contains("no private data is attached"));
+    assert_eq!(page.evaluate("document.getElementById('name').value").await.unwrap(), json!(""));
 }

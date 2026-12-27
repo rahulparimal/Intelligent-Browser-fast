@@ -159,6 +159,7 @@ fn open_store() -> Result<Arc<LiteStore>> {
 pub(crate) async fn ui(a: UiArgs, path: &str) -> Result<ExitCode> {
     let store = open_store()?;
     let opts = ServeOptions {
+        vault_path: Some(crate::private::vault_path()),
         port: a.port,
         open_browser: !a.no_open,
         exit_when_closed: a.exit_when_closed,

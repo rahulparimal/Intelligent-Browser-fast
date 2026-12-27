@@ -208,6 +208,19 @@ impl Guard {
         host_allowed(url, &self.cfg.allowed_domains, &self.cfg.blocked_domains)
     }
 
+    /// Ask the user about something the guard cannot judge by itself (typing private data). With questions switched off this says
+    /// yes; with nobody to ask it says no.
+    pub fn ask(&self, reason: &str) -> bool {
+        if self.cfg.confirm_mode == ConfirmMode::Off {
+            return true;
+        }
+        let ok = (self.confirm)(reason);
+        if !ok {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
     /// A filter for every request the page makes, if any site rules are set (otherwise there is nothing to enforce).
     pub fn request_filter(&self) -> Option<ibos_cdp::RequestFilter> {
         if self.cfg.allowed_domains.is_empty() && self.cfg.blocked_domains.is_empty() {

@@ -2,6 +2,7 @@
 
 mod browse;
 mod commands;
+mod private;
 mod provider;
 
 use std::process::ExitCode;
@@ -27,6 +28,8 @@ enum Command {
     Acl(commands::AclArgs),
     /// Say which documents a hosted model may see (everything else is confidential)
     Label(commands::LabelArgs),
+    /// Private data (passwords, cards, addresses) the browser agent can type by name, kept encrypted
+    Private(private::PrivateArgs),
     /// Search your documents from the terminal
     Search(commands::SearchArgs),
     /// Score search quality on a file of judged queries (keyword, fuzzy, dense, hybrid)
@@ -81,6 +84,7 @@ fn main() -> ExitCode {
             Command::Index(a) => commands::index(&a),
             Command::Acl(a) => commands::acl(&a),
             Command::Label(a) => commands::label(&a),
+            Command::Private(a) => private::run(&a),
             Command::Search(a) => commands::search(&a),
             Command::Eval(a) => commands::eval(&a),
             Command::Run(a) => browse::run(a).await,

@@ -114,6 +114,7 @@ mod tests {
             store,
             access: ibos_search::acl::Access::anonymous(),
             token: "test-token".into(),
+            private: crate::routes_private::Private::new(None),
             job: Job::default(),
             port: AtomicU64::new(0),
             last_ping: AtomicU64::new(0),

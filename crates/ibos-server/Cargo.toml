@@ -15,6 +15,7 @@ workspace = true
 ibos-search.workspace = true
 ibos-llm.workspace = true
 ibos-ctx.workspace = true
+ibos-vault.workspace = true
 axum = "0.8"
 bytes = "1"
 serde.workspace = true
