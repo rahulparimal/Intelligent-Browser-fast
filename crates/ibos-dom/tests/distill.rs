@@ -444,3 +444,25 @@ fn secrets_typed_into_fields_never_reach_the_model() {
     assert!(text.contains("cheap flights") && text.contains("12345"), "ordinary values stay visible:\n{text}");
     assert_eq!(text.matches("[hidden]").count(), 4, "{text}");
 }
+
+#[test]
+fn the_address_shown_to_the_model_drops_tracking_noise() {
+    let tree = [root(&[1]), n(1, "button", "Go", &[])];
+    let show = |url: &str| {
+        distill(url, "T", &ax(&tree), None, (1280.0, 800.0), &DistillOptions::default(), &StepArena::new())
+            .unwrap()
+            .snapshot
+            .url
+    };
+    assert_eq!(
+        show("https://shop.example/p/1?id=7&utm_source=mail&utm_campaign=x&gclid=abc#reviews"),
+        "https://shop.example/p/1?id=7"
+    );
+    assert_eq!(show("https://shop.example/p/1?utm_medium=cpc&fbclid=z"), "https://shop.example/p/1");
+    assert_eq!(
+        show("https://shop.example/search?q=laptop&page=2"),
+        "https://shop.example/search?q=laptop&page=2",
+        "real parameters stay"
+    );
+    assert!(show(&format!("https://x.example/{}", "a".repeat(400))).chars().count() <= 140);
+}

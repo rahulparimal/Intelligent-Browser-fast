@@ -83,6 +83,22 @@ enum Frame {
     Marker { backend: i64, items: usize, visible: bool },
 }
 
+/// The address as the model needs to see it: no fragment, no tracking parameters (`utm_*`, `gclid`, `fbclid`, ...), at most 140
+/// characters. Real addresses are often hundreds of characters of tracking noise, repeated in every step's prompt.
+fn display_url(url: &str) -> String {
+    const TRACKING: [&str; 8] = ["gclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "_ga", "ref_src", "igshid"];
+    let no_fragment = url.split('#').next().unwrap_or(url);
+    let Some((base, query)) = no_fragment.split_once('?') else { return clip(no_fragment, 140) };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|kv| {
+            let key = kv.split('=').next().unwrap_or("").to_lowercase();
+            !(key.starts_with("utm_") || TRACKING.contains(&key.as_str()))
+        })
+        .collect();
+    if kept.is_empty() { clip(base, 140) } else { clip(&format!("{base}?{}", kept.join("&")), 140) }
+}
+
 fn clip(s: &str, max: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= max {
@@ -383,7 +399,7 @@ pub fn distill(
         kept.truncate(opts.max_elements);
     }
     let mut snapshot = Snapshot {
-        url: clip(url, 200),
+        url: display_url(url),
         title: clip(title, opts.max_title_chars),
         more_below: 0,
         ..Snapshot::default()

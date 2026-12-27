@@ -63,6 +63,19 @@ Without it the built-in hashing embedder is used: it finds typos and word forms,
 
 The search index and settings use the **same files as the Python Intelli Browser OS**, so an index built by one is read by the other.
 
+## Private data and confidential documents
+
+- **Give the browser agent your private details safely.** Save passwords, cards and addresses in an encrypted store with
+  `intelli-rust private add|import`, or on the **Private data** page of the local web UI (`/private`: type values, or upload a JSON,
+  `.env` or CSV file). The agent is told only the *names* and the sites each works on, and types `{{private:name}}` into forms. The
+  value is filled in at the last moment, only on a site you listed, with your approval for passwords and cards, and is removed from
+  any page text the model sees afterwards. Run it with `intelli-rust run --private "..."`. Design and limits:
+  [`docs/security/VAULT-DESIGN.md`](docs/security/VAULT-DESIGN.md).
+- **Confidential documents never go to a hosted model.** Unlabelled documents are confidential. They are answered by quoting the
+  matching passages (no model), unless you vouch for a local model. `intelli-rust label doc|folder ...` or `index --allow-hosted`
+  releases documents to hosted models.
+- **Fewer tokens**: see [`docs/TOKENS.md`](docs/TOKENS.md).
+
 ## Crates
 
 | crate | purpose |
@@ -76,6 +89,8 @@ The search index and settings use the **same files as the Python Intelli Browser
 | `ibos-search` | SQLite FTS5 index, extraction (txt, md, html, pdf, docx), settings |
 | `ibos-retrieval` | fuzzy words, vectors, RRF, rerank, de-dupe, access control, evidence packing, grounding check, eval |
 | `ibos-server` | local web UI: home page, admin, optional AI answers |
+| `ibos-vault` | encrypted private data (Argon2id + XChaCha20-Poly1305), placeholders, site binding |
+| `ibos-launcher` | the double-click launcher (`intelli-search`) |
 | `ibos-cli` | the `intelli-rust` binary |
 
 Architecture and implementation approach: [`docs/IntelliRust-Technical-Architecture.docx`](docs/IntelliRust-Technical-Architecture.docx)
