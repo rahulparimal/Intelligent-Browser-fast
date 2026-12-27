@@ -3,10 +3,11 @@
 //! Thread-safe (one lock around the connection, never held while parsing a file), prunes files that disappeared, finds
 //! `email` in `e-mail`, ignores stopwords in questions, and shows each document once unless told otherwise.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -113,6 +114,9 @@ pub struct LiteStore {
     /// indexer's commits (a connection never sees its own).
     vocab: crate::fuzzy::VocabCache,
     reader: Mutex<Connection>,
+    /// Callers waiting for the connection. The indexer yields between batches while this is non-zero, so a label or access-list
+    /// write is never starved by a long run of batches.
+    waiting: AtomicUsize,
 }
 
 /// Explicit labels: `(documents, folders)`, each `(path, label)`.
@@ -152,6 +156,8 @@ impl LiteStore {
         let settings = settings.unwrap_or_else(|| SettingsStore::open(path.with_file_name("settings.json")));
         let db = Connection::open(&path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // FULL protects access lists, labels and deletions; the indexer lowers it to NORMAL only around its own batches
+        db.pragma_update(None, "synchronous", "FULL")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let reader = Connection::open(&path)?;
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -162,6 +168,7 @@ impl LiteStore {
             sandbox: Mutex::new(None),
             vocab: crate::fuzzy::VocabCache::default(),
             reader: Mutex::new(reader),
+            waiting: AtomicUsize::new(0),
         };
         store.migrate()?;
         Ok(store)
@@ -173,7 +180,10 @@ impl LiteStore {
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        g
     }
 
     pub fn path(&self) -> &Path {
@@ -251,31 +261,63 @@ impl LiteStore {
                 .collect()
         };
         let max_bytes = u64::try_from(cfg.max_file_mb).unwrap_or(20) * 1024 * 1024;
-        let mut stats = IndexStats::default();
-        let mut seen: HashSet<String> = HashSet::new();
-        for (n, f) in files.iter().enumerate() {
-            if let Some(p) = progress {
-                p(n + 1, files.len());
-            }
-            let ext =
-                f.extension().and_then(|e| e.to_str()).map_or_else(String::new, |e| format!(".{}", e.to_lowercase()));
-            let too_big = std::fs::metadata(f).map_or(true, |m| m.len() > max_bytes);
-            if !cfg.extensions.contains(&ext) || too_big {
-                stats.skipped += 1;
-                continue;
-            }
-            let canonical = f.canonicalize().unwrap_or_else(|_| f.clone());
-            seen.insert(canonical.to_string_lossy().into_owned());
-            match self.index_file(&canonical, &cfg, opts.force) {
-                Ok(FileResult::Indexed) => stats.indexed += 1,
-                Ok(FileResult::Unchanged) => stats.unchanged += 1,
-                Ok(FileResult::Empty) => stats.empty += 1,
-                Err(e) => {
-                    tracing::debug!(file = %canonical.display(), error = %e, "index failed");
-                    stats.failed += 1;
-                }
-            }
+        let known: HashMap<String, String> = if opts.force {
+            HashMap::new()
+        } else {
+            let db = self.conn();
+            let mut st = db.prepare("SELECT path, sha FROM docs")?;
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let job = IndexJob {
+            files: &files,
+            cfg: &cfg,
+            max_bytes,
+            known: &known,
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            abort: AtomicBool::new(false),
+            gate: Gate::new(INFLIGHT_BYTES),
+            stats: Mutex::new(IndexStats::default()),
+            seen: Mutex::new(HashSet::new()),
+            progress,
+        };
+        let workers =
+            std::thread::available_parallelism().map_or(2, usize::from).clamp(1, MAX_WORKERS).min(files.len().max(1));
+        // Merging index segments as they appear costs about a fifth of the write time. For a bulk load, merge once at the end
+        // instead; a small update keeps the default so it never rewrites the whole index.
+        let bulk = files.iter().filter(|f| !known.contains_key(f.to_string_lossy().as_ref())).count() >= BULK_DOCS;
+        if bulk {
+            self.conn().execute("INSERT INTO chunks(chunks, rank) VALUES('automerge', 0)", [])?;
         }
+        let (tx, rx) = mpsc::sync_channel::<Prepared>(CHANNEL_DEPTH);
+        let written = std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let job = &job;
+                scope.spawn(move || self.prepare_loop(job, &tx));
+            }
+            drop(tx);
+            self.write_batches(&job, &rx)
+        });
+        let restored = if bulk {
+            self.conn().execute("INSERT INTO chunks(chunks, rank) VALUES('automerge', 4)", []).map(|_| ())
+        } else {
+            Ok(())
+        };
+        let mut stats = job.stats.into_inner().unwrap_or_else(PoisonError::into_inner);
+        restored?;
+        if bulk {
+            let db = self.conn();
+            db.execute("INSERT INTO chunks(chunks) VALUES('optimize')", [])?;
+            // the rewrite sits in the log until checkpointed, and a large log slows every read
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            db.execute_batch("PRAGMA shrink_memory")?;
+        }
+        let (indexed, empty, failed) = written?;
+        stats.indexed += indexed;
+        stats.empty += empty;
+        stats.failed += failed;
+        let seen = job.seen.into_inner().unwrap_or_else(PoisonError::into_inner);
         if opts.prune && root.is_dir() {
             stats.removed = self.prune(Some(&root.to_string_lossy()), Some(&seen))?;
         }
@@ -283,50 +325,150 @@ impl LiteStore {
         Ok(stats)
     }
 
-    fn index_file(&self, f: &Path, cfg: &Settings, force: bool) -> Result<FileResult, IndexError> {
+    /// Worker: claim files, skip what cannot or need not be indexed, and read, hash, extract and chunk the rest. Never touches
+    /// the database lock, so a slow document delays only this worker.
+    fn prepare_loop(&self, job: &IndexJob<'_>, tx: &mpsc::SyncSender<Prepared>) {
+        loop {
+            if job.abort.load(Ordering::Acquire) {
+                return;
+            }
+            let n = job.next.fetch_add(1, Ordering::AcqRel);
+            let Some(f) = job.files.get(n) else { return };
+            if let Some(p) = job.progress {
+                p(job.done.fetch_add(1, Ordering::AcqRel) + 1, job.files.len());
+            }
+            let ext =
+                f.extension().and_then(|e| e.to_str()).map_or_else(String::new, |e| format!(".{}", e.to_lowercase()));
+            let len = std::fs::metadata(f).map_or(u64::MAX, |m| m.len());
+            if !job.cfg.extensions.contains(&ext) || len > job.max_bytes {
+                job.count(|s| s.skipped += 1);
+                continue;
+            }
+            let canonical = f.canonicalize().unwrap_or_else(|_| f.clone());
+            let key = canonical.to_string_lossy().into_owned();
+            job.seen.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone());
+            let cost = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(3);
+            let charged = job.gate.acquire(cost);
+            match self.prepare_file(&canonical, key, job, charged) {
+                Ok(Some(p)) => {
+                    if tx.send(p).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    job.gate.release(charged);
+                    job.count(|s| s.unchanged += 1);
+                }
+                Err(e) => {
+                    job.gate.release(charged);
+                    tracing::debug!(file = %canonical.display(), error = %e, "index failed");
+                    job.count(|s| s.failed += 1);
+                }
+            }
+        }
+    }
+
+    /// `None` when the file is unchanged since it was indexed.
+    fn prepare_file(
+        &self,
+        f: &Path,
+        key: String,
+        job: &IndexJob<'_>,
+        charged: usize,
+    ) -> Result<Option<Prepared>, IndexError> {
         let raw = std::fs::read(f)?;
         let sha = hex::encode(Sha256::digest(&raw));
-        let key = f.to_string_lossy().into_owned();
-        let existing: Option<(i64, String)> = self
-            .conn()
-            .query_row("SELECT id, sha FROM docs WHERE path=?1", [&key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if !force && existing.as_ref().is_some_and(|(_, s)| *s == sha) {
-            return Ok(FileResult::Unchanged);
+        if job.known.get(&key).is_some_and(|s| *s == sha) {
+            return Ok(None);
         }
+        let bytes = raw.len() as i64;
+        drop(raw);
         // parsing happens outside the database lock: it can be slow
         let sandbox = self.sandbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (title, pages) = match sandbox {
             Some(sb) => sb.extract(f)?,
             None => extract(f)?,
         };
-        let size = usize::try_from(cfg.chunk_chars).unwrap_or(900);
-        let pieces: Vec<(usize, String)> =
-            pages.iter().enumerate().flat_map(|(n, p)| chunk(p, size).into_iter().map(move |c| (n + 1, c))).collect();
-        let mut db = self.conn();
-        let tx = db.transaction()?;
-        let doc_id = if let Some((id, _)) = existing {
-            tx.execute("DELETE FROM chunks WHERE doc_id=?1", [id])?;
-            tx.execute(
-                "UPDATE docs SET title=?1, sha=?2, bytes=?3, indexed_at=?4 WHERE id=?5",
-                params![title, sha, raw.len() as i64, now(), id],
-            )?;
-            id
-        } else {
-            tx.execute(
-                "INSERT INTO docs(path,title,sha,bytes,indexed_at) VALUES(?1,?2,?3,?4,?5)",
-                params![key, title, sha, raw.len() as i64, now()],
-            )?;
-            tx.last_insert_rowid()
-        };
-        {
-            let mut ins = tx.prepare("INSERT INTO chunks(text,title,alt,doc_id,page) VALUES(?1,?2,?3,?4,?5)")?;
-            for (page, c) in &pieces {
-                ins.execute(params![c, title, alt_forms(&format!("{title} {c}")), doc_id, *page as i64])?;
+        let size = usize::try_from(job.cfg.chunk_chars).unwrap_or(900);
+        let pieces: Vec<(i64, String, String)> = pages
+            .iter()
+            .enumerate()
+            .flat_map(|(n, p)| chunk(p, size).into_iter().map(move |c| (n as i64 + 1, c)))
+            .map(|(page, c)| {
+                let alt = alt_forms(&format!("{title} {c}"));
+                (page, c, alt)
+            })
+            .collect();
+        Ok(Some(Prepared { key, title, sha, bytes, pieces, charged }))
+    }
+
+    /// The single writer. A transaction is opened only once a document is ready and is committed after 256 documents, 32 MB
+    /// or 250 ms, so the lock is held briefly and other callers (labels, searches) get it between batches. Passages are
+    /// committed with `synchronous=NORMAL`; a power cut can lose the last batches, never corrupt the file, and the next run
+    /// re-reads whatever is missing. The connection returns to `FULL` before the lock is released.
+    fn write_batches(
+        &self,
+        job: &IndexJob<'_>,
+        rx: &mpsc::Receiver<Prepared>,
+    ) -> Result<(usize, usize, usize), SearchError> {
+        let (mut indexed, mut empty, mut failed) = (0, 0, 0);
+        let mut fatal: Option<SearchError> = None;
+        let mut next = rx.recv().ok();
+        while let Some(first) = next.take() {
+            if fatal.is_some() {
+                job.gate.release(first.charged);
+                next = rx.recv().ok();
+                continue;
             }
+            let mut db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = (|| -> Result<(), SearchError> {
+                db.pragma_update(None, "synchronous", "NORMAL")?;
+                let mut tx = db.transaction()?;
+                let started = Instant::now();
+                let (mut docs, mut bytes) = (0usize, 0usize);
+                let mut item = Some(first);
+                loop {
+                    if let Some(p) = item.take() {
+                        bytes += p.charged;
+                        job.gate.release(p.charged);
+                        match write_doc(&mut tx, &p) {
+                            Ok(true) => indexed += 1,
+                            Ok(false) => empty += 1,
+                            Err(e) => {
+                                tracing::debug!(file = %p.key, error = %e, "index failed");
+                                failed += 1;
+                            }
+                        }
+                        docs += 1;
+                    }
+                    let left = BATCH_TIME.saturating_sub(started.elapsed());
+                    if docs >= BATCH_DOCS || bytes >= BATCH_BYTES || left.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(left) {
+                        Ok(p) => item = Some(p),
+                        Err(_) => break,
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = db.pragma_update(None, "synchronous", "FULL");
+            drop(db);
+            if let Err(e) = result {
+                job.abort.store(true, Ordering::Release);
+                fatal = Some(e);
+            }
+            // let anyone waiting for the connection (a label write, a search) go first
+            while self.waiting.load(Ordering::Acquire) > 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            next = rx.recv().ok();
         }
-        tx.commit()?;
-        Ok(if pieces.is_empty() { FileResult::Empty } else { FileResult::Indexed })
+        match fatal {
+            Some(e) => Err(e),
+            None => Ok((indexed, empty, failed)),
+        }
     }
 
     /// Drop documents whose file no longer exists, optionally only under `root` and never those in `keep`.
@@ -718,10 +860,104 @@ impl LiteStore {
     }
 }
 
-enum FileResult {
-    Indexed,
-    Unchanged,
-    Empty,
+const MAX_WORKERS: usize = 4;
+const CHANNEL_DEPTH: usize = 16;
+/// Bytes (raw file times three, for the text and its forms) being prepared or waiting for the writer at any moment.
+const INFLIGHT_BYTES: usize = 32 << 20;
+/// New documents in one run that make it a bulk load.
+const BULK_DOCS: usize = 1000;
+const BATCH_DOCS: usize = 256;
+const BATCH_BYTES: usize = 32 << 20;
+const BATCH_TIME: Duration = Duration::from_millis(250);
+
+/// A document read, hashed, extracted and chunked, ready for the writer.
+struct Prepared {
+    key: String,
+    title: String,
+    sha: String,
+    bytes: i64,
+    /// `(page, text, alternative word forms)`
+    pieces: Vec<(i64, String, String)>,
+    charged: usize,
+}
+
+struct IndexJob<'a> {
+    files: &'a [PathBuf],
+    cfg: &'a Settings,
+    max_bytes: u64,
+    known: &'a HashMap<String, String>,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    abort: AtomicBool,
+    gate: Gate,
+    stats: Mutex<IndexStats>,
+    seen: Mutex<HashSet<String>>,
+    progress: Progress<'a>,
+}
+
+impl IndexJob<'_> {
+    fn count(&self, f: impl FnOnce(&mut IndexStats)) {
+        f(&mut self.stats.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Bounds the bytes held by documents that are being prepared or are waiting to be written. A document larger than the whole
+/// allowance is admitted alone.
+struct Gate {
+    used: Mutex<usize>,
+    cv: Condvar,
+    cap: usize,
+}
+
+impl Gate {
+    fn new(cap: usize) -> Self {
+        Self { used: Mutex::new(0), cv: Condvar::new(), cap }
+    }
+
+    fn acquire(&self, n: usize) -> usize {
+        let n = n.min(self.cap);
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        while *used > 0 && *used + n > self.cap {
+            used = self.cv.wait(used).unwrap_or_else(PoisonError::into_inner);
+        }
+        *used += n;
+        n
+    }
+
+    fn release(&self, n: usize) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        *used = used.saturating_sub(n);
+        self.cv.notify_all();
+    }
+}
+
+/// Insert or replace one document inside the open transaction. `Ok(false)` for a document with no passages. A failure rolls
+/// back only this document.
+fn write_doc(tx: &mut rusqlite::Transaction<'_>, p: &Prepared) -> Result<bool, rusqlite::Error> {
+    let sp = tx.savepoint()?;
+    let existing: Option<i64> = sp.query_row("SELECT id FROM docs WHERE path=?1", [&p.key], |r| r.get(0)).optional()?;
+    let doc_id = if let Some(id) = existing {
+        sp.execute("DELETE FROM chunks WHERE doc_id=?1", [id])?;
+        sp.execute(
+            "UPDATE docs SET title=?1, sha=?2, bytes=?3, indexed_at=?4 WHERE id=?5",
+            params![p.title, p.sha, p.bytes, now(), id],
+        )?;
+        id
+    } else {
+        sp.execute(
+            "INSERT INTO docs(path,title,sha,bytes,indexed_at) VALUES(?1,?2,?3,?4,?5)",
+            params![p.key, p.title, p.sha, p.bytes, now()],
+        )?;
+        sp.last_insert_rowid()
+    };
+    {
+        let mut ins = sp.prepare_cached("INSERT INTO chunks(text,title,alt,doc_id,page) VALUES(?1,?2,?3,?4,?5)")?;
+        for (page, text, alt) in &p.pieces {
+            ins.execute(params![text, p.title, alt, doc_id, page])?;
+        }
+    }
+    sp.commit()?;
+    Ok(!p.pieces.is_empty())
 }
 
 #[derive(Debug, thiserror::Error)]
