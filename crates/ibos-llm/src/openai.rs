@@ -45,8 +45,21 @@ impl OpenAiCompat {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn body(req: &ChatRequest) -> Value {
-        json!({"model": req.model, "messages": req.prompt.to_openai(), "max_tokens": req.max_tokens, "temperature": req.temperature})
+        Self::body_for(req, reasoning_model(&req.model))
+    }
+
+    /// The request body. A reasoning model (o-series, gpt-5) takes `max_completion_tokens`, which also covers the tokens it thinks
+    /// with, and refuses `temperature`; every other server gets `max_tokens` and `temperature`, which all of them accept.
+    fn body_for(req: &ChatRequest, reasoning: bool) -> Value {
+        let messages = req.prompt.to_openai();
+        if reasoning {
+            // thinking counts towards the limit: leave room for it, or the reply is cut off before it starts
+            json!({"model": req.model, "messages": messages, "max_completion_tokens": req.max_tokens.max(2048)})
+        } else {
+            json!({"model": req.model, "messages": messages, "max_tokens": req.max_tokens, "temperature": req.temperature})
+        }
     }
 
     pub(crate) fn parse(v: &Value) -> Result<ChatResponse, LlmError> {
@@ -75,7 +88,21 @@ impl OpenAiCompat {
 #[async_trait]
 impl Llm for OpenAiCompat {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
-        let body = Self::body(req);
+        let reasoning = reasoning_model(&req.model);
+        match self.chat_with(req, reasoning).await {
+            // a server that does not know the form chosen for this model name (a new model, a proxy that renames models) is asked
+            // once more with the other form
+            Err(LlmError::Http { status, body }) if parameter_refused(status, &body, reasoning) => {
+                self.chat_with(req, !reasoning).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl OpenAiCompat {
+    async fn chat_with(&self, req: &ChatRequest, reasoning: bool) -> Result<ChatResponse, LlmError> {
+        let body = Self::body_for(req, reasoning);
         self.retry
             .run(|| async {
                 let mut r = self.http.post(format!("{}/chat/completions", self.base_url)).json(&body);
@@ -107,6 +134,28 @@ impl Llm for OpenAiCompat {
     }
 }
 
+/// Models that only take the newer parameter set: `o1`, `o3`, `o4-mini`, `gpt-5` and what follows them, with or without a vendor
+/// prefix (`openai/o3`).
+pub(crate) fn reasoning_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    m.starts_with("gpt-5")
+        || m.strip_prefix('o').is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Whether a refusal says that the request has a parameter this server does not take, and which of the two forms to try instead.
+fn parameter_refused(status: u16, body: &str, tried_reasoning: bool) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    if tried_reasoning {
+        b.contains("max_completion_tokens")
+    } else {
+        b.contains("max_tokens") || b.contains("temperature")
+    }
+}
+
 /// Remove the API key from text that may be shown to the user or logged.
 pub(crate) fn redact(text: &str, key: Option<&str>) -> String {
     match key {
@@ -132,6 +181,31 @@ mod tests {
             Usage::default()
         );
         assert!(matches!(OpenAiCompat::parse(&json!({"choices": []})), Err(LlmError::Format(_))));
+    }
+
+    #[test]
+    fn a_reasoning_model_gets_max_completion_tokens_and_no_temperature_and_others_the_old_form() {
+        let req = |model: &str| ChatRequest {
+            model: model.into(),
+            prompt: crate::Prompt { tail: "x".into(), ..crate::Prompt::default() },
+            max_tokens: 300,
+            temperature: 0.2,
+        };
+        for m in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "openai/o3"] {
+            let b = OpenAiCompat::body(&req(m));
+            assert!(b.get("temperature").is_none() && b.get("max_tokens").is_none(), "{m}: {b}");
+            assert_eq!(b["max_completion_tokens"], 2048, "{m}");
+        }
+        for m in ["gpt-4o", "gpt-4.1", "llama3", "mistral-large", "ollama/orca", "omni-1"] {
+            let b = OpenAiCompat::body(&req(m));
+            assert_eq!(b["max_tokens"].as_u64(), Some(300), "{m}");
+            assert!((b["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6, "{m}");
+            assert!(b.get("max_completion_tokens").is_none(), "{m}");
+        }
+        assert!(parameter_refused(400, "Unsupported parameter: 'max_tokens' is not supported", false));
+        assert!(parameter_refused(400, "Unsupported value: 'temperature'", false));
+        assert!(parameter_refused(400, "unknown field max_completion_tokens", true));
+        assert!(!parameter_refused(401, "max_tokens", false) && !parameter_refused(400, "bad key", false));
     }
 
     #[test]

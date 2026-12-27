@@ -237,8 +237,16 @@ pub(crate) async fn ask(cfg: &Settings, question: &str, hits: &[Hit], route: Rou
 pub(crate) async fn test_connection(cfg: &Settings) -> Result<String, String> {
     let prompt = Prompt { tail: "Reply with the single word: ok".into(), ..Prompt::default() };
     let req = ChatRequest { model: cfg.llm_model.clone(), prompt, max_tokens: 5, temperature: 0.0 };
-    let resp = client(cfg, 1)?.chat(&req).await.map_err(|e| friendly(&e, cfg, false))?;
-    Ok(format!("Connected. Model replied: {:?}", resp.text.trim().chars().take(40).collect::<String>()))
+    match client(cfg, 1)?.chat(&req).await {
+        Ok(resp) => {
+            Ok(format!("Connected. Model replied: {:?}", resp.text.trim().chars().take(40).collect::<String>()))
+        }
+        // a model that writes (or thinks) more than the five tokens of this test is working: the server answered
+        Err(LlmError::Truncated) => {
+            Ok("Connected. The model answered (its reply was longer than this test allows).".into())
+        }
+        Err(e) => Err(friendly(&e, cfg, false)),
+    }
 }
 
 #[cfg(test)]

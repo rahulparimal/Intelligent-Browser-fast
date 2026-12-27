@@ -300,7 +300,11 @@ async fn fake_llm(reply: &str) -> (Arc<FakeLlm>, String) {
                         return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "bad key"})));
                     }
                     let reply = s.reply.lock().unwrap().clone();
-                    (axum::http::StatusCode::OK, axum::Json(json!({"choices": [{"message": {"content": reply}}]})))
+                    let finish = if reply == "<cut>" { "length" } else { "stop" };
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"choices": [{"message": {"content": reply}, "finish_reason": finish}]})),
+                    )
                 },
             ),
         )
@@ -377,11 +381,16 @@ async fn bad_citations_are_removed_and_no_hits_means_no_call() {
 #[tokio::test]
 async fn model_errors_are_friendly_and_connection_test_works() {
     let f = fixture().await;
-    let (_, url) = fake_llm("ok").await;
+    let (llm, url) = fake_llm("ok").await;
     assert_eq!(f.post("/api/admin/llm/test", &json!({})).await.0, 422, "nothing saved yet");
     configure(&f, &url, "good").await;
     let (_, out) = f.post("/api/admin/llm/test", &json!({})).await;
     assert_eq!((out["ok"].clone(), out["message"].as_str().unwrap().starts_with("Connected")), (json!(true), true));
+    // a model that writes more than the few tokens of the test is a working model, not a failed connection
+    *llm.reply.lock().unwrap() = "<cut>".into();
+    let (_, out) = f.post("/api/admin/llm/test", &json!({})).await;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    *llm.reply.lock().unwrap() = "ok".into();
     configure(&f, &url, "wrong").await;
     let (code, out) = f.post("/api/answer", &json!({"q": "annual leave"})).await;
     assert!(

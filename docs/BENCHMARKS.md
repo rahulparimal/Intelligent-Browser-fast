@@ -462,9 +462,21 @@ Before the browser starts: 4 MB.
 
 <!-- END perf:agent-compact -->
 
+### Round 2 corrections (findings C74, C75)
+- **Page tokens of the compact view:** 25,789 in the stateless compact table (26,018 after the round-2 fixes, target 26,500). The
+  25,192 quoted elsewhere is the **price-weighted** input of the append log (raw 65,073; target 23,000: not met).
+- **Batching, what a default configuration gets:** with the default view (no `IBOS_COMPACT_VIEW`), address in the task and the
+  batching script: **40 calls, 50,178 input tokens** (this is what is off the shelf). With `IBOS_COMPACT_VIEW=1` the same script is
+  about 34,000 raw; the figure of about 28,000 needs the compact view, the address in the task and line actions together.
+- **Round-2 effect on the compact view:** the view keeps more than before (two links with different addresses, options of an ARIA
+  combobox, a line for an embedded frame, quoted view-like text): total input 39,736 → 39,965 (+0.6%) single-step compact;
+  65,073 → 65,651 (+0.9%) with the append log. A first block cut at the observation cap is no longer appended to, which costs the
+  append saving on pages over the cap.
+
 ### Step 5: compact page view (switch `compact_view`, off by default)
-Page text alone, summed over the 59 calls of the single-step script (o200k): **49,907 → 25,192 tokens (-49.5%)**; design target at most
-26,500, design simulation 25,085. Whole prompts: 71,701 → 48,284 (the system prompt grew 22 tokens to describe the new lines; Step 6
+Page text alone, summed over the 59 calls of the single-step script (o200k): **49,907 → 25,789 tokens (-48.3%)** for the compact
+view (after the round-2 fixes to the view: 26,018, still within the 26,500 target); design simulation 25,085. The figure 25,192 that
+earlier text quotes here is the price-weighted total of the append log, not page tokens. Whole prompts: 71,701 → 48,284 (the system prompt grew 22 tokens to describe the new lines; Step 6
 shortens it). With the address in the task and the batching script, 40 calls, **34,169** raw input tokens (target 28,500 comes with
 Step 6). Rules as in the design: no handle on passive text, images and headings unless the page reacts to a click (listener, or
 `cursor: pointer` on the node or up to two parents); equal names merged only when adjacent in one block, keeping the link; options
