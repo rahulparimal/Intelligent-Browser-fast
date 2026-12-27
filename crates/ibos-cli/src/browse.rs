@@ -18,6 +18,7 @@ use ibos_search::paths::config_dir;
 use crate::provider::resolve;
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line switches
 pub(crate) struct RunArgs {
     /// What to do, in plain English
     task: String,
@@ -53,6 +54,10 @@ pub(crate) struct RunArgs {
     /// Let the agent type your saved private data by name (it never sees the values); asks for your passphrase
     #[arg(long)]
     private: bool,
+    /// The task is confidential: only a model on this machine may see it (`--model local`, the default here, or a loopback server).
+    /// Never falls back to a hosted model
+    #[arg(long)]
+    confidential: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -104,7 +109,27 @@ fn default_audit_path() -> PathBuf {
 }
 
 pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
-    let resolved = resolve(a.model.as_deref(), a.base_url.as_deref(), &|k| std::env::var(k).ok())?;
+    // kept alive for the whole run: the model server dies with it
+    let mut local_server = None;
+    let spec = a.model.as_deref();
+    if a.confidential {
+        crate::provider::confidential_allows(spec, a.base_url.as_deref())?;
+    }
+    let mut resolved = if spec == Some("local") || (a.confidential && spec.is_none()) {
+        let server = crate::model::start_local().await?;
+        let llm: Arc<dyn ibos_llm::Llm> = Arc::new(server.llm()?);
+        local_server = Some(server);
+        crate::provider::Resolved { llm, model: "local".into(), provider: "local" }
+    } else {
+        resolve(spec, a.base_url.as_deref(), &|k| std::env::var(k).ok())?
+    };
+    if a.confidential {
+        // the invariant lives in ibos-model: this task holds only the local model, so nothing it does can reach a hosted one
+        let routed = ibos_model::Router::new(Some(resolved.llm.clone()), None)
+            .for_task(ibos_search::sensitivity::Sensitivity::Confidential)?;
+        resolved.llm = Arc::new(routed);
+        eprintln!("confidential task: local model only");
+    }
     let browser =
         Browser::launch(launch_options(a.headless, a.allow_no_sandbox)).await.context("could not start a browser")?;
     let page = browser.new_page().await?;
@@ -145,6 +170,9 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
     let report = agent.run(&a.task).await;
     print_report(&report);
     browser.close().await;
+    if let Some(mut s) = local_server {
+        s.stop().await;
+    }
     Ok(if report.success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 

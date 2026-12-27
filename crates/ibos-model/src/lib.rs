@@ -4,15 +4,18 @@
 //! * [`install`]: a download that happens only after explicit consent, resumes, is verified and is installed atomically.
 //! * [`ram`]: can this machine run it next to a browser?
 //! * [`runner`]: supervises `llama-server` on 127.0.0.1 and hands out an `ibos-llm` client for it.
+//! * [`route`]: confidential tasks go to the local model only; there is no fall-back to a hosted one.
 
 pub mod install;
 pub mod manifest;
 pub mod ram;
+pub mod route;
 pub mod runner;
 
 pub use install::{Consent, Installer, ModelStatus};
 pub use manifest::{Manifest, ModelEntry};
 pub use ram::{RamVerdict, assess};
+pub use route::{RouteError, Routed, Router};
 pub use runner::{LocalServer, ServerConfig};
 
 use std::path::PathBuf;

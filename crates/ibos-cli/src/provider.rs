@@ -24,6 +24,26 @@ fn nonempty(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     env(key).filter(|v| !v.trim().is_empty())
 }
 
+/// A confidential task may use only a model on this machine: `local`, or `ollama` / `compat` pointing at a loopback address.
+/// A hosted provider, or a remote `--base-url`, is refused rather than quietly used.
+pub(crate) fn confidential_allows(spec: Option<&str>, base_url: Option<&str>) -> Result<()> {
+    let provider = spec.map_or("local", |s| s.split_once(':').map_or(s, |(p, _)| p));
+    let loopback = |default: Option<&str>| base_url.or(default).is_some_and(ibos_llm::net::is_loopback_url);
+    let ok = match provider {
+        "local" => base_url.is_none(),
+        "ollama" => loopback(Some("http://localhost:11434/v1")),
+        "compat" | "openai-compatible" => loopback(None),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        bail!(
+            "--confidential: {provider} would send the task off this machine. Use --model local (install it with `intelli-rust model install`), or a server on localhost; the task is not sent to a hosted model."
+        )
+    }
+}
+
 /// `spec` is `provider`, `provider:model` or nothing (auto-detect from API keys). `env` looks up environment variables, so the
 /// logic is testable without touching the real environment.
 pub(crate) fn resolve(
@@ -127,6 +147,31 @@ mod tests {
         );
         let c = resolve(Some("compat:my-model"), Some("http://127.0.0.1:1/v1"), &env(&[])).unwrap();
         assert_eq!((c.provider, c.model.as_str()), ("compat", "my-model"));
+    }
+
+    #[test]
+    fn confidential_tasks_only_use_models_on_this_machine() {
+        for (spec, base) in [
+            (None, None),
+            (Some("local"), None),
+            (Some("ollama:qwen"), None),
+            (Some("ollama"), Some("http://127.0.0.1:11434/v1")),
+            (Some("compat:m"), Some("http://localhost:8080/v1")),
+        ] {
+            assert!(confidential_allows(spec, base).is_ok(), "{spec:?} {base:?}");
+        }
+        for (spec, base) in [
+            (Some("anthropic"), None),
+            (Some("openai:gpt-4o"), None),
+            (Some("openai"), Some("http://127.0.0.1:1/v1")),
+            (Some("ollama"), Some("http://gpu-box.lan:11434/v1")),
+            (Some("compat:m"), None),
+            (Some("compat:m"), Some("https://api.example.com/v1")),
+            (Some("local"), Some("https://evil.example/v1")),
+            (Some("nope"), None),
+        ] {
+            assert!(confidential_allows(spec, base).is_err(), "{spec:?} {base:?}");
+        }
     }
 
     #[test]
