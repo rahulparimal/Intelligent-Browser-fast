@@ -237,3 +237,51 @@ async fn http_errors_are_reported() {
     let e = entry(&url, &[1]);
     assert!(matches!(inst.install(&e, Consent::Given, |_, _| {}).await.unwrap_err(), ModelError::Http(500)));
 }
+
+/// C147 (rule: id and file name are plain slugs): an entry that would write outside its own folder is refused before anything is
+/// touched, even with consent and a pin.
+#[tokio::test]
+async fn an_unsafe_id_or_file_name_is_refused_before_anything_happens() {
+    let data = blob(1000);
+    let (url, seen) = serve(data.clone(), Mode::Normal).await;
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let inst = Installer::new(&models).unwrap();
+    for (id, file) in [("../evil", "m.gguf"), ("a/b", "m.gguf"), (".hidden", "m.gguf"), ("ok-id", "../escape.gguf"), ("ok-id", "a\\b.gguf")] {
+        let mut e = entry(&url, &data);
+        id.clone_into(&mut e.id);
+        file.clone_into(&mut e.file_name);
+        let err = inst.install(&e, Consent::Given, |_, _| {}).await.unwrap_err();
+        assert!(matches!(err, ModelError::Unknown(_)), "{id} {file}: {err}");
+    }
+    assert_eq!(seen.hits.load(Ordering::SeqCst), 0, "a request was made");
+    assert!(!models.exists() && !root.path().join("escape.gguf").exists());
+}
+
+/// C147 (rule: redirects only to https or this machine): a download that is redirected to plain http on another address stops.
+/// `0.0.0.0` is not loopback for this rule, but a local server answers on it, so a followed redirect would install the file.
+#[tokio::test]
+async fn a_redirect_to_plain_http_is_not_followed() {
+    let data = blob(1000);
+    let (target, hits) = serve(data.clone(), Mode::Normal).await;
+    let target = target.replace("127.0.0.1", "0.0.0.0");
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}/model.gguf", l.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+    let root = tempfile::tempdir().unwrap();
+    let inst = Installer::new(root.path()).unwrap();
+    let e = entry(&url, &data);
+    let err = inst.install(&e, Consent::Given, |_, _| {}).await.unwrap_err();
+    assert!(matches!(err, ModelError::Http(302)), "{err}");
+    assert_eq!(hits.hits.load(Ordering::SeqCst), 0, "the redirect was followed");
+    assert!(!inst.status(&e).installed);
+}
