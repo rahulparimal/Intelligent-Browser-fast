@@ -95,6 +95,11 @@ All text bound for the model, the audit log, the step log, the progress output o
   shown; a page that shows other lines between the pieces is not found by this check (each piece did reach the model, one per
   request, in the stateless views too).
 
+A value that is replaced, removed or marked as ordinary while the vault is open is still looked for, in every place above, until the
+vault is closed (C132): a page can go on showing the old password after the new one is saved. The old values are kept in memory only.
+When the vault changes during a run, the task, the history and the pending note are cleaned again and the prompt log starts again
+(C119, C131). What was sent before the value was saved has been sent.
+
 Not found, by design or for lack of a cheap rule: a value shown reversed; the first 12 digits of a card followed by `****`, or
 its last 4 digits alone; a date in three separate drop-downs; a value that a page spells one character per element when the
 characters are not neighbours; a value in a language of month names that is not listed; any other encoding that a page's script

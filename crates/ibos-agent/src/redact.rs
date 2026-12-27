@@ -121,7 +121,7 @@ impl Redaction {
         let vault = self.vault.as_ref()?;
         let v = vault.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cache = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-        let all: HashSet<String> = v.labels().into_iter().map(|l| l.label).collect();
+        let all: HashSet<String> = v.labels_ever();
         if let Some(c) = cache.as_ref()
             && c.edits == v.edits()
             && c.used == all
@@ -271,6 +271,18 @@ mod tests {
         assert!(!out.contains("S3cr3t") && !out.contains("S3c"), "{out}");
         let out = red.for_log(Layer::StepLog, &text, Some(200));
         assert!(!out.contains("S3cr3t") && out.ends_with("..."), "{out}");
+    }
+
+    #[test]
+    fn the_logs_keep_no_ordinary_value_that_was_removed_or_replaced() {
+        let red = r(&[("full_name", "Ada Canaryson", false), ("home_city", "Canaryville", false)]);
+        {
+            let mut v = red.vault.as_ref().unwrap().lock().unwrap();
+            assert!(v.remove("full_name"));
+            v.set("home_city", "Springfield", &["127.0.0.1"], false).unwrap();
+        }
+        let out = red.for_log(Layer::StepLog, "Ada Canaryson of Canaryville", None);
+        assert!(!out.contains("Canary"), "{out}");
     }
 
     #[test]

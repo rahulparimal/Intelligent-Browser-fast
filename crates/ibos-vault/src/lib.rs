@@ -133,6 +133,10 @@ pub struct Vault {
     disk: u64,
     /// Counts changes to the entries in memory, so a prepared [`Redactor`] can tell it is out of date.
     edits: u64,
+    /// Values that were replaced, removed or made ordinary since the vault was opened, with their labels. In memory only: they are
+    /// never typed and never written to disk, but a page may still show them (the change of a password that is not submitted yet),
+    /// so everything that cleans text goes on looking for them until the vault is closed.
+    retired: Vec<(String, Entry)>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -213,7 +217,16 @@ impl Vault {
         }
         let salt = random::<16>();
         let key = derive(passphrase, &salt, kdf)?;
-        let mut v = Self { path: path.to_path_buf(), key, kdf, salt, entries: BTreeMap::new(), disk: 0, edits: 0 };
+        let mut v = Self {
+            path: path.to_path_buf(),
+            key,
+            kdf,
+            salt,
+            entries: BTreeMap::new(),
+            disk: 0,
+            edits: 0,
+            retired: Vec::new(),
+        };
         v.save()?;
         Ok(v)
     }
@@ -240,7 +253,16 @@ impl Vault {
             cipher.decrypt(&xnonce, Payload { msg: &ct, aad: &aad(f.kdf, &f.salt) }).map_err(|_| VaultError::Unlock)?,
         );
         let entries: BTreeMap<String, Entry> = serde_json::from_slice(&plain).map_err(|_| VaultError::Format)?;
-        Ok(Self { path: path.to_path_buf(), key, kdf: f.kdf, salt, entries, disk: fingerprint(&raw), edits: 0 })
+        Ok(Self {
+            path: path.to_path_buf(),
+            key,
+            kdf: f.kdf,
+            salt,
+            entries,
+            disk: fingerprint(&raw),
+            edits: 0,
+            retired: Vec::new(),
+        })
     }
 
     /// Encrypt and write atomically (temporary file, then rename), readable only by the owner.
@@ -301,13 +323,43 @@ impl Vault {
             return Err(VaultError::SensitiveWildcard);
         }
         self.edits += 1;
-        self.entries.insert(label.to_owned(), Entry { value: value.to_owned(), sites, sensitive });
+        let old = self.entries.insert(label.to_owned(), Entry { value: value.to_owned(), sites, sensitive });
+        if let Some(old) = old.filter(|o| o.value != value || (o.sensitive && !sensitive)) {
+            self.retire(label, old);
+        }
         Ok(())
+    }
+
+    /// Go on looking for a value that is no longer in the vault.
+    fn retire(&mut self, label: &str, old: Entry) {
+        if !self.retired.iter().any(|(l, e)| l == label && e.value == old.value && e.sensitive == old.sensitive) {
+            self.retired.push((label.to_owned(), old));
+        }
+    }
+
+    /// The entries whose values are looked for in text, longest value first: the sensitive ones and those in `also` (`None`: all),
+    /// as they are now and as they were since the vault was opened. Values of fewer than 4 characters are not looked for.
+    fn guarded(&self, also: Option<&std::collections::HashSet<String>>) -> Vec<(&String, &Entry)> {
+        let mut chosen: Vec<(&String, &Entry)> = self
+            .entries
+            .iter()
+            .chain(self.retired.iter().map(|(l, e)| (l, e)))
+            .filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.is_none_or(|a| a.contains(*l))))
+            .collect();
+        chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
+        chosen
     }
 
     pub fn remove(&mut self, label: &str) -> bool {
         self.edits += 1;
-        self.entries.remove(label).is_some()
+        let Some(old) = self.entries.remove(label) else { return false };
+        self.retire(label, old);
+        true
+    }
+
+    /// Every label there is or was since the vault was opened: what [`redactor`](Self::redactor) must be given to look for all values.
+    pub fn labels_ever(&self) -> std::collections::HashSet<String> {
+        self.entries.keys().chain(self.retired.iter().map(|(l, _)| l)).cloned().collect()
     }
 
     /// Every entry's label, sites and sensitivity (never values).
@@ -366,10 +418,7 @@ impl Vault {
     /// is about to leave this process (page text echoing what was typed, error messages).
     pub fn redact(&self, text: &str) -> String {
         let mut out = text.to_owned();
-        let mut by_len: Vec<(&String, &Entry)> =
-            self.entries.iter().filter(|(_, e)| e.value.chars().count() >= 4).collect();
-        by_len.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
-        for (label, e) in by_len {
+        for (label, e) in self.guarded(None) {
             out = out.replace(&e.value, &format!("[private:{label}]"));
         }
         out
@@ -379,13 +428,7 @@ impl Vault {
     /// Ordinary entries that were not typed are left alone, so a city name in the page is not mangled.
     pub fn redact_scoped(&self, text: &str, also: &std::collections::HashSet<String>) -> String {
         let mut out = text.to_owned();
-        let mut chosen: Vec<(&String, &Entry)> = self
-            .entries
-            .iter()
-            .filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.contains(*l)))
-            .collect();
-        chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
-        for (label, e) in chosen {
+        for (label, e) in self.guarded(Some(also)) {
             let marker = format!("[private:{label}]");
             for form in variants(&e.value) {
                 out = out.replace(&form, &marker);
@@ -405,13 +448,8 @@ impl Vault {
     /// The patterns of [`redact_scoped`](Self::redact_scoped) for these labels, prepared once. Rebuild it whenever
     /// [`edits`](Self::edits) or the labels change.
     pub fn redactor(&self, also: &std::collections::HashSet<String>) -> Redactor {
-        let mut chosen: Vec<(&String, &Entry)> = self
-            .entries
-            .iter()
-            .filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.contains(*l)))
-            .collect();
-        chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
-        let steps = chosen
+        let steps = self
+            .guarded(Some(also))
             .into_iter()
             .map(|(label, e)| {
                 let marker = format!("[private:{label}]");
@@ -740,10 +778,7 @@ fn variants(value: &str) -> Vec<String> {
 }
 
 fn chosen_keys(v: &Vault, also: &std::collections::HashSet<String>) -> Vec<loose::Key> {
-    let mut chosen: Vec<(&String, &Entry)> =
-        v.entries.iter().filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.contains(*l))).collect();
-    chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
-    chosen.into_iter().flat_map(|(l, e)| loose_keys(l, e)).collect()
+    v.guarded(Some(also)).into_iter().flat_map(|(l, e)| loose_keys(l, e)).collect()
 }
 
 /// The keys to look for in another case, spacing or encoding: the value itself and, for a date, its other written forms. A
@@ -1184,6 +1219,36 @@ mod tests {
         v2.set("bank_pin", "123456", &["bank.example"], true).unwrap();
         assert!(v2.redactor(&none).spans("1 2 3 4 5 6 7").is_empty());
         assert_eq!(v2.redactor(&none).apply("pin 123456 end"), "pin [private:bank_pin] end");
+    }
+
+    /// C132: a page may still show the value that was replaced or removed.
+    #[test]
+    fn a_value_that_was_replaced_removed_or_made_ordinary_is_still_looked_for_until_the_vault_is_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        let none = std::collections::HashSet::new();
+        v.set("site_password", "Old&Secret 4471", &["bank.example"], true).unwrap();
+        v.set("site_password", "N3w&Passw0rd 9920", &["bank.example"], true).unwrap();
+        v.set("note_x", "blue-harbour-7", &["bank.example"], true).unwrap();
+        v.set("note_x", "blue-harbour-7", &["bank.example"], false).unwrap();
+        v.set("recovery", "RC-Canary-77812-XQ", &["bank.example"], true).unwrap();
+        assert!(v.remove("recovery"));
+        let page = "Old&Secret 4471 | N3w&Passw0rd 9920 | blue-harbour-7 | RC-Canary-77812-XQ";
+        for out in [v.redactor(&none).apply(page), v.redact_scoped(page, &none), v.redact(page)] {
+            for gone in ["4471", "9920", "harbour", "77812"] {
+                assert!(!out.contains(gone), "{gone} in {out}");
+            }
+        }
+        // an ordinary value is looked for only when its label is asked for, removed or not
+        v.set("city", "Springfield", &["bank.example"], false).unwrap();
+        assert!(v.remove("city"));
+        assert_eq!(v.redactor(&none).apply("Springfield"), "Springfield");
+        assert_eq!(v.redactor(&v.labels_ever()).apply("Springfield"), "[private:city]");
+        // it is not typed, listed or kept: only looked for
+        assert!(v.labels().iter().all(|l| l.label != "recovery"));
+        v.save().unwrap();
+        let again = Vault::open(&d.path().join("v.vault"), "correct horse").unwrap();
+        assert!(again.redactor(&none).apply(page).contains("Old&Secret 4471"));
     }
 
     #[test]

@@ -545,14 +545,12 @@ impl Agent {
         format!(" (a dialog appeared: {}; alerts are accepted, other dialogs declined)", listed.join(" | "))
     }
 
-    /// Run `task` to completion, a stop condition, or the step limit.
-    pub async fn run(&mut self, task: &str) -> RunReport {
+    /// Run the task the user `typed` to completion, a stop condition, or the step limit.
+    pub async fn run(&mut self, typed: &str) -> RunReport {
         // The address is read from what the user typed. The prompt gets the task with sensitive values removed (a token in an address
         // that this run has not used yet) but not with every saved value: the user's own words, a name they typed as the task asks,
         // are what the model needs. Logs get the task with every saved value removed.
-        let typed = task;
-        let redacted_task = self.red.for_prompt(Layer::Task, task, &std::collections::HashSet::new(), None);
-        let task = redacted_task.as_str();
+        let mut task = self.red.for_prompt(Layer::Task, typed, &std::collections::HashSet::new(), None);
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(FittedTokenizer));
         let mut ctx = ContextEngine::new(
             ContextConfig {
@@ -663,6 +661,8 @@ impl Agent {
             let edits = vault_edits();
             if edits != seen_edits {
                 seen_edits = edits;
+                // C131: the task is in every request
+                task = self.red.for_prompt(Layer::Task, typed, &std::collections::HashSet::new(), None);
                 ctx.redact_history(&|t| self.redact(Layer::History, t, &used_labels));
                 if let Some(n) = note.as_mut() {
                     *n = self.redact(Layer::Note, n, &used_labels);
@@ -835,7 +835,7 @@ impl Agent {
                 actionable.extend(
                     note_handles.iter().map(|h| i64::from(*h)).filter(|h| !actionable.contains(h)).collect::<Vec<_>>(),
                 );
-                let built = ctx.next(StepInputs { task, snapshot: dist.snapshot, note: note_now });
+                let built = ctx.next(StepInputs { task: &task, snapshot: dist.snapshot, note: note_now });
                 if log_on && note_handles.is_empty() && built.prompt.blocks.len() <= 1 {
                     // the log started again without a note: nothing it remembered is left to go stale
                     listed_by_more.clear();
