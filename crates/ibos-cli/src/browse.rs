@@ -114,6 +114,18 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
     let spec = a.model.as_deref();
     if a.confidential {
         crate::provider::confidential_allows(spec, a.base_url.as_deref())?;
+        // a server on this computer that passes requests on (a gateway, a relay) would carry the task out: refuse the ones that say so
+        let provider = spec.map_or("local", |s| s.split_once(':').map_or(s, |(p, _)| p));
+        if matches!(provider, "ollama" | "compat" | "openai-compatible") {
+            let base = a.base_url.as_deref().unwrap_or("http://localhost:11434/v1");
+            ibos_llm::OpenAiCompat::new(base, None, std::time::Duration::from_secs(10))?
+                .refuse_if_relay()
+                .await
+                .map_err(|e| anyhow::anyhow!("--confidential: {e}"))?;
+            eprintln!(
+                "confidential task: the program on {base} must keep the task on this computer; the program cannot check that (see the user guide, section 4)"
+            );
+        }
     }
     let mut resolved = if spec == Some("local") || (a.confidential && spec.is_none()) {
         let server = crate::model::start_local().await?;

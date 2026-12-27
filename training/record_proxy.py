@@ -65,6 +65,16 @@ class RecordingProxy:
             def log_message(self, *a):  # quiet
                 pass
 
+            def do_GET(self):
+                # `intelli-rust run --confidential` asks GET /models and refuses a server that carries this header: a relay
+                body = b'{"object":"list","data":[]}'
+                self.send_response(200)
+                self.send_header("X-Intelli-Relay", "record_proxy")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 headers = {"Content-Type": "application/json"}
@@ -81,6 +91,7 @@ class RecordingProxy:
                 if code == 200:
                     proxy._record(json.loads(body), json.loads(data))
                 self.send_response(code)
+                self.send_header("X-Intelli-Relay", "record_proxy")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
