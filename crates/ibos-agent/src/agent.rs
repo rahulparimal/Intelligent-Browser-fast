@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ibos_cdp::{CdpError, Page, RawObservation};
+use ibos_cdp::{CdpError, NodeIdentity, Page, RawObservation};
 use ibos_ctx::history::StepRecord;
 use ibos_ctx::usage::{Usage, UsageLedger};
 use ibos_ctx::{ContextConfig, ContextEngine, FittedTokenizer, StepInputs, Tokenizer};
@@ -166,6 +166,8 @@ pub struct Agent {
     wait_us: std::sync::atomic::AtomicU64,
     /// The redaction patterns for the vault as it was and the labels used so far, prepared once and rebuilt when either changes.
     redactor: std::sync::Mutex<Option<CachedRedactor>>,
+    /// The same for every saved value, used or not: for what the user typed (the task's address) and for the audit log.
+    redactor_all: std::sync::Mutex<Option<CachedRedactor>>,
 }
 
 struct CachedRedactor {
@@ -194,25 +196,134 @@ fn hide_value(text: &str) -> String {
     }
 }
 
-/// The one `http(s)` address in a task, if there is exactly one: trailing punctuation is not part of it, two different addresses
-/// (or none) mean the model decides. Bare names are never guessed into addresses.
-pub(crate) fn single_address(task: &str) -> Option<String> {
-    let mut found: Vec<String> = Vec::new();
-    for word in task.split_whitespace() {
-        let word = word.trim_start_matches(['(', '[', '<', '"', '\'']);
-        if !(word.starts_with("http://") || word.starts_with("https://")) {
-            continue;
+/// Words that say the address that follows is something *not* to open, or only to be looked at.
+const AVOID: [&str; 14] = [
+    "never",
+    "don't",
+    "dont",
+    "do not",
+    "not ",
+    "avoid",
+    "without",
+    "instead",
+    "ignore",
+    "except",
+    "rather than",
+    "stay away",
+    "no need",
+    "unless",
+];
+
+/// An address that ends where the next one starts or where the sentence goes on: at white space, a quote, an angle bracket, or a
+/// comma that is followed by another address.
+fn address_at(task: &str, start: usize) -> &str {
+    let rest = &task[start..];
+    let mut end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\u{201d}' | '\u{2019}'))
+        .unwrap_or(rest.len());
+    // another address inside it (`a,http://b`, `a;http://b`): the first ends before it
+    let lower = rest[..end].to_ascii_lowercase();
+    for scheme in ["http://", "https://"] {
+        if let Some(i) = lower[1..].find(scheme) {
+            end = end.min(i + 1);
         }
-        let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'']);
-        let Ok(u) = url::Url::parse(word) else { continue };
+    }
+    rest[..end].trim_end_matches(['\'', ',', ';'])
+}
+
+/// Trailing punctuation is not part of an address; a closing bracket is only when it has no opening partner in the address
+/// (`/wiki/Rust_(language)` keeps its bracket, `(see http://x/y)` does not).
+fn trim_address(mut a: &str) -> &str {
+    loop {
+        let before = a;
+        a = a.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            if a.ends_with(close) && a.matches(close).count() > a.matches(open).count() {
+                a = &a[..a.len() - 1];
+            }
+        }
+        a = a.trim_end_matches('>');
+        if a == before {
+            return a;
+        }
+    }
+}
+
+/// The one `http(s)` address in a task that the user asks to be opened, if there is exactly one. Trailing punctuation is not part of
+/// it. Two different addresses, none, an address the task says not to open (`never open ...`), one that is only quoted
+/// (`the mail says "click http://..."`), or one with a user name in it are left to the model. Bare names are never guessed into
+/// addresses.
+pub(crate) fn single_address(task: &str) -> Option<String> {
+    let lower = task.to_ascii_lowercase();
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = ["http://", "https://"].iter().filter_map(|sch| lower[from..].find(sch).map(|j| j + from)).min()
+    {
+        let candidate = trim_address(address_at(task, i));
+        from = i + candidate.len().max(1);
+        let Ok(u) = url::Url::parse(candidate) else { continue };
         if u.host_str().is_none() {
             continue;
         }
-        if !found.iter().any(|f| f == word) {
-            found.push(word.to_owned());
+        if !found.iter().any(|f| f.1 == candidate) {
+            found.push((i, candidate.to_owned()));
         }
     }
-    (found.len() == 1).then(|| found.remove(0))
+    let [(at, address)] = found.as_slice() else { return None };
+    if url::Url::parse(address).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+        return None;
+    }
+    if AVOID.iter().any(|w| lower.contains(w)) {
+        return None;
+    }
+    // inside a quotation that has words of its own before the address: somebody else's words, not the user's request
+    let lead = &task[..*at];
+    for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}')] {
+        let opened = lead.matches(open).count();
+        let closed = if open == close { 0 } else { lead.matches(close).count() };
+        let unmatched = if open == close { opened % 2 == 1 } else { opened > closed };
+        if unmatched
+            && let Some(q) = lead.rfind(open)
+            && !lead[q + open.len_utf8()..].trim().is_empty()
+        {
+            return None;
+        }
+    }
+    Some(address.clone())
+}
+
+/// Remove saved values that the page shows over several elements (`S3cr3t&Canary` in one line, `4471` in the next): the text of the
+/// elements is searched as one text, and every part of a match is taken out of the element it sits in. Matches inside one element
+/// have been dealt with already.
+fn redact_across(r: &ibos_vault::Redactor, snap: &mut ibos_ctx::Snapshot) {
+    let handles: Vec<u32> = snap.elems.keys().collect();
+    let mut joined = String::new();
+    let mut at: Vec<(u32, usize, usize)> = Vec::with_capacity(handles.len());
+    for h in &handles {
+        if let Some(e) = snap.elems.get(h) {
+            at.push((*h, joined.len(), joined.len() + e.text.len()));
+            joined.push_str(&e.text);
+            joined.push('\n');
+        }
+    }
+    let spans = r.spans(&joined);
+    for (range, marker) in spans.into_iter().rev() {
+        let mut first = true;
+        for (h, start, end) in &at {
+            let (lo, hi) = (range.start.max(*start), range.end.min(*end));
+            if lo >= hi {
+                continue;
+            }
+            if let Some(e) = snap.elems.get_mut(h)
+                && e.text.is_char_boundary(lo - start)
+                && e.text.is_char_boundary(hi - start)
+            {
+                // the first element that holds a part of the match shows the marker, the others lose their part
+                e.text.replace_range(lo - start..hi - start, if first { marker.as_str() } else { "" });
+                first = false;
+            }
+        }
+    }
 }
 
 fn is_fatal(e: &CdpError) -> bool {
@@ -241,6 +352,7 @@ impl Agent {
             vault: None,
             wait_us: std::sync::atomic::AtomicU64::new(0),
             redactor: std::sync::Mutex::new(None),
+            redactor_all: std::sync::Mutex::new(None),
         }
     }
 
@@ -286,8 +398,8 @@ impl Agent {
         &self,
         pending: &mut std::collections::VecDeque<Action>,
         pending_url: &str,
-        expected: &HashMap<u32, (String, String)>,
-    ) -> Result<Action, String> {
+        expected: &HashMap<u32, NodeIdentity>,
+    ) -> Result<(Action, Option<String>), String> {
         let left = pending.len();
         let now = self.page.url().await.unwrap_or_default();
         if now != pending_url {
@@ -297,23 +409,31 @@ impl Agent {
             ));
         }
         let Some(action) = pending.pop_front() else { return Err("no queued action".into()) };
+        let mut name = None;
         if let Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } = &action {
-            let now = self.page.describe_node(i64::from(*h)).await.ok().flatten();
-            if expected.get(h) != now.as_ref() {
+            // the same element: same role and name, same place on the page (ancestors, and the text of its row), still enabled
+            let now = self.page.identity_of(i64::from(*h)).await.ok().flatten();
+            if now.is_none() || expected.get(h) != now.as_ref() {
                 let skipped = left;
                 pending.clear();
                 return Err(format!(
-                    "the target of `{}` is not what it was when you chose it (changed or gone); it and the {} actions after it were not run. Look at the page again",
+                    "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone); it and the {} actions after it were not run. Look at the page again",
                     action.describe(),
                     skipped - 1
                 ));
             }
+            name = now.map(|n| format!("{} {}", n.role, n.name));
         }
-        Ok(action)
+        Ok((action, name))
     }
 
     /// Run `task` to completion, a stop condition, or the step limit.
     pub async fn run(&mut self, task: &str) -> RunReport {
+        // the address is read from what the user typed; every other use of the task (prompts, logs) holds it redacted, because the
+        // task may quote a saved value (an address with a token in it) that this run has not used yet
+        let typed = task;
+        let redacted_task = self.redact_all(task);
+        let task = redacted_task.as_str();
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(FittedTokenizer));
         let mut ctx = ContextEngine::new(
             ContextConfig {
@@ -334,7 +454,7 @@ impl Agent {
         // actions from a multi-action reply that still wait their turn, the page they were meant for, and what each target was
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
-        let mut expected: HashMap<u32, (String, String)> = HashMap::new();
+        let mut expected: HashMap<u32, NodeIdentity> = HashMap::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -354,14 +474,15 @@ impl Agent {
         // A task that names exactly one address, on a blank tab: open it without asking the model, through the same checks as a
         // `go` the model had chosen. Recorded as step 1.
         let mut first_step = 1;
-        if let Some(address) = single_address(task)
+        if let Some(address) = single_address(typed)
             && matches!(self.page.url().await.as_deref(), Ok("" | "about:blank"))
         {
             let action = Action::Go { url: address };
-            let description = action.describe();
+            // what the user typed may hold a saved value that this run has not used yet
+            let description = self.redact_all(&action.describe());
             let outcome = match self.guard.check_action(&action, None) {
                 Verdict::Deny(reason) => {
-                    self.guard.audit(1, &json!({"action": description, "decision": "denied", "reason": reason}));
+                    self.audit(1, &json!({"action": description, "decision": "denied", "reason": reason}));
                     reason
                 }
                 Verdict::Allow { approved } => {
@@ -370,7 +491,7 @@ impl Agent {
                         _ => Ok(String::new()),
                     };
                     let outcome = outcome.map_or_else(|e| format!("error: {e}"), |o| self.redact(&o, &used_labels));
-                    self.guard.audit(
+                    self.audit(
                         1,
                         &json!({"action": description, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome}),
                     );
@@ -380,7 +501,7 @@ impl Agent {
             let log = StepLog {
                 n: 1,
                 action: description.clone(),
-                outcome: outcome.chars().take(300).collect(),
+                outcome: self.redact_all(&outcome).chars().take(300).collect::<String>(),
                 prompt_tokens: 0,
                 prefix_tokens: 0,
                 tail_tokens: 0,
@@ -393,10 +514,11 @@ impl Agent {
             first_step = 2;
         }
 
-        for n in first_step..=self.cfg.max_steps {
+        // opening the address of the task is not one of the model's steps
+        for n in first_step..first_step + self.cfg.max_steps {
             let mut phases = Phases::default();
             self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
-            let mut queued: Option<Action> = None;
+            let mut queued: Option<(Action, Option<String>)> = None;
             if !pending.is_empty() {
                 match self.next_queued(&mut pending, &pending_url, &expected).await {
                     Ok(a) => queued = Some(a),
@@ -420,8 +542,10 @@ impl Agent {
                 }
             }
             let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
-            if let Some(a) = queued {
+            let mut queued_name: Option<String> = None;
+            if let Some((a, name)) = queued {
                 // no observation, no distilling, no prompt: nothing is asked of the model
+                queued_name = name;
                 (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
                     (a, Usage::default(), 0, 0, 0, false);
             } else {
@@ -442,7 +566,8 @@ impl Agent {
                 };
                 phases.observe_us = micros(t0);
                 let t0 = std::time::Instant::now();
-                let mut dist = match Self::distil(&fresh, &arena, &self.cfg.distill) {
+                let opts = self.distill_options(&self.cfg.distill, &used_labels);
+                let mut dist = match Self::distil(&fresh, &arena, &opts) {
                     Ok(dist) => dist,
                     Err(e) => {
                         return report(steps, ctx.usage().clone(), &self.guard, StopReason::BrowserError(e), "", false);
@@ -463,6 +588,7 @@ impl Agent {
                             e.text = v.apply(&e.text);
                         }
                     }
+                    redact_across(&v, &mut dist.snapshot);
                 }
                 phases.redact_us = micros(t0);
                 if fresh.url != last_url {
@@ -542,10 +668,12 @@ impl Agent {
                                 _ => None,
                             })
                             .collect();
-                        expected = ibos_dom::node_identities(fresh.ax.get(), &wanted)
-                            .into_iter()
-                            .filter_map(|(b, v)| u32::try_from(b).ok().map(|b| (b, v)))
-                            .collect();
+                        expected.clear();
+                        for b in wanted {
+                            if let (Ok(h), Ok(Some(id))) = (u32::try_from(b), self.page.identity_of(b).await) {
+                                expected.insert(h, id);
+                            }
+                        }
                         pending = list.into();
                         pending_url.clone_from(&fresh.url);
                         (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) = (
@@ -600,38 +728,51 @@ impl Agent {
                 usage,
                 phases,
             };
-            log.action = action.describe();
+            log.action = self.redact_all(&action.describe());
 
             if let Action::Done { t, ok } = &action {
-                self.guard.audit(n, &json!({"action": log.action}));
+                self.audit(n, &json!({"action": log.action}));
                 self.push_step(&mut steps, log);
                 return report(steps, ctx.usage().clone(), &self.guard, StopReason::Done, t, *ok);
             }
 
             // Name the target from what was shown; if it was not shown (revealed through `more`, say), look it up in the
             // full page. A handle that exists nowhere stays `None`, and the guard refuses it.
-            let element: Option<String> = match &action {
+            let mut element: Option<String> = match &action {
                 Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => {
-                    shown.get(h).cloned().or_else(|| Self::lookup_full(obs_ref, *h, &arena))
+                    shown.get(h).cloned().or_else(|| self.lookup_full(obs_ref, *h, &arena, &used_labels))
                 }
                 _ => None,
             };
+            // A queued action is judged on what the target is *now* as well as on what the model was shown, by the same rules and the
+            // same approval as an action the model chose in this step.
+            if let (Some(e), Some(now)) = (element.as_mut(), queued_name.as_deref()) {
+                let now = self.redact(now, &used_labels);
+                if !e.contains(now.as_str()) {
+                    e.push(' ');
+                    e.push_str(&now);
+                }
+            }
             let verdict = self.guard.check_action(&action, element.as_deref());
+            let mut dialog_shown = false;
             let outcome = match verdict {
                 Verdict::Deny(reason) => {
-                    self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
+                    // the reason can quote the name of the element; whatever its source, no saved value leaves with it
+                    let reason = self.redact(&reason, &used_labels);
+                    self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                     reason
                 }
                 Verdict::Allow { approved } => 'allow: {
                     let mut prepared = match self.prepare(&action, &obs_ref.url).await {
                         Ok(p) => p,
                         Err(reason) => {
-                            self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
+                            let reason = self.redact(&reason, &used_labels);
+                            self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                             break 'allow reason;
                         }
                     };
                     let t_act = std::time::Instant::now();
-                    let outcome = self.execute(&prepared.action, obs_ref, &mut note, &arena).await;
+                    let outcome = self.execute(&prepared.action, obs_ref, &mut note, &arena, &used_labels).await;
                     if matches!(action, Action::More { .. }) {
                         note_url.clone_from(&obs_ref.url);
                     }
@@ -647,13 +788,14 @@ impl Agent {
                         let before = used_labels.len();
                         used_labels.extend(prepared.labels.iter().cloned());
                         if used_labels.len() > before {
-                            // a value that is now redacted may sit in an earlier block of the log: start the log again
-                            ctx.restart_log();
+                            // a value that is now redacted may sit in an earlier line of the history or block of the log:
+                            // rewrite the lines and start the log again
+                            ctx.redact_history(&|t| self.redact(t, &used_labels));
                         }
                     }
-                    // Whatever the step produced (the page title after a `go`, the list `more` returned, an error that quotes the
-                    // option asked for) passes through redaction before the audit log, the history or the next prompt can see it.
-                    let outcome = outcome.map(|o| self.redact(&o, &used_labels));
+                    // Whatever the step produced (the page title after a `go`, the list `more` returned, the text of a dialog, an error that
+                    // quotes the option asked for) is put together first and passes through redaction as a whole, before the audit log,
+                    // the history or the next prompt can see it.
                     if let Some(n) = note.as_mut() {
                         *n = self.redact(n, &used_labels);
                     }
@@ -667,21 +809,31 @@ impl Agent {
                             dialogs.join(" | ")
                         )
                     };
-                    self.guard.audit(n, &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": self.redact(&outcome.as_ref().map_or_else(|e| format!("error: {e}"), Clone::clone), &used_labels)}));
-                    match outcome.map(|o| format!("{o}{dialog_note}")) {
-                        Ok(o) => o,
+                    if !dialog_note.is_empty() {
+                        dialog_shown = true;
+                    }
+                    let text = match &outcome {
+                        Ok(o) => format!("{o}{dialog_note}"),
+                        Err(e) => format!("error: {e}{dialog_note}"),
+                    };
+                    let text = self.redact(&text, &used_labels);
+                    self.audit(
+                        n,
+                        &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": text}),
+                    );
+                    match outcome {
                         Err(e) if is_fatal(&e) => {
                             self.push_step(&mut steps, log);
                             return report(
                                 steps,
                                 ctx.usage().clone(),
                                 &self.guard,
-                                StopReason::BrowserError(e.to_string()),
+                                StopReason::BrowserError(self.redact(&e.to_string(), &used_labels)),
                                 "",
                                 false,
                             );
                         }
-                        Err(e) => self.redact(&format!("error: {e}"), &used_labels),
+                        Ok(_) | Err(_) => text,
                     }
                 }
             };
@@ -694,7 +846,8 @@ impl Agent {
             let ends_batch = (matches!(action, Action::Click { .. }) && !soft_click)
                 || matches!(action, Action::Go { .. } | Action::Back | Action::Done { .. })
                 || outcome.starts_with("Blocked")
-                || outcome.starts_with("error");
+                || outcome.starts_with("error")
+                || dialog_shown;
             if ends_batch && !pending.is_empty() {
                 let _ = write!(
                     outcome,
@@ -703,7 +856,8 @@ impl Agent {
                 );
                 pending.clear();
             }
-            log.outcome = outcome.chars().take(300).collect();
+            // the step log, the history and the progress output keep no saved value at all, used or not
+            log.outcome = self.redact_all(&outcome).chars().take(300).collect::<String>();
             ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
             self.push_step(&mut steps, log);
         }
@@ -761,6 +915,42 @@ impl Agent {
         }
     }
 
+    /// `text` with every saved value replaced, whether or not it was typed during this run. For text the user wrote (an address in
+    /// the task) and for the audit log, which may hold a value that the run has not used yet.
+    fn redact_all(&self, text: &str) -> String {
+        let Some(vault) = self.vault.as_ref() else { return text.to_owned() };
+        let v = vault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.redactor_all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let all: std::collections::HashSet<String> = v.labels().into_iter().map(|l| l.label).collect();
+        let fresh = cache.as_ref().is_some_and(|c| c.edits == v.edits() && c.used == all);
+        if !fresh {
+            let redactor = std::sync::Arc::new(v.redactor(&all));
+            *cache = Some(CachedRedactor { edits: v.edits(), used: all, redactor });
+        }
+        cache.as_ref().map_or_else(|| text.to_owned(), |c| c.redactor.apply(text))
+    }
+
+    /// An audit line, with saved values removed from every string in it.
+    fn audit(&self, step: u32, entry: &serde_json::Value) {
+        fn walk(v: &serde_json::Value, f: &dyn Fn(&str) -> String) -> serde_json::Value {
+            match v {
+                serde_json::Value::String(s) => serde_json::Value::String(f(s)),
+                serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(|x| walk(x, f)).collect()),
+                serde_json::Value::Object(o) => {
+                    serde_json::Value::Object(o.iter().map(|(k, x)| (k.clone(), walk(x, f))).collect())
+                }
+                other => other.clone(),
+            }
+        }
+        self.guard.audit(step, &walk(entry, &|s| self.redact_all(s)));
+    }
+
+    /// The options for distilling a page: `base` plus a hook that redacts every piece of text before the distiller clips it.
+    fn distill_options(&self, base: &DistillOptions, used: &std::collections::HashSet<String>) -> DistillOptions {
+        let redact = self.redactor_for(used).map(|r| ibos_dom::TextHook(Arc::new(move |s: &str| r.apply(s))));
+        DistillOptions { redact, ..base.clone() }
+    }
+
     /// The prepared redaction patterns. Rebuilt when the vault changed or a new label was used, otherwise reused, so a page of
     /// 130 elements does not rebuild every pattern 130 times.
     fn redactor_for(&self, used: &std::collections::HashSet<String>) -> Option<std::sync::Arc<ibos_vault::Redactor>> {
@@ -779,15 +969,32 @@ impl Agent {
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.
-    fn lookup_full(obs: &RawObservation, h: u32, arena: &StepArena) -> Option<String> {
-        let opts = DistillOptions {
-            keep_repeat: usize::MAX,
-            include_offscreen: true,
-            max_elements: usize::MAX,
-            ..DistillOptions::default()
-        };
-        let full = Self::distil(obs, arena, &opts).ok()?;
-        full.snapshot.elems.iter().find(|(eh, _)| *eh == h).map(|(_, e)| format!("{} {}", e.role, e.text))
+    fn lookup_full(
+        &self,
+        obs: &RawObservation,
+        h: u32,
+        arena: &StepArena,
+        used: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        let opts = self.distill_options(
+            &DistillOptions {
+                keep_repeat: usize::MAX,
+                include_offscreen: true,
+                max_elements: usize::MAX,
+                ..DistillOptions::default()
+            },
+            used,
+        );
+        let mut full = Self::distil(obs, arena, &opts).ok()?;
+        if let Some(r) = self.redactor_for(used) {
+            redact_across(&r, &mut full.snapshot);
+        }
+        // the name the guard judges and may quote in a question or a refusal never holds a saved value
+        full.snapshot
+            .elems
+            .iter()
+            .find(|(eh, _)| *eh == h)
+            .map(|(_, e)| self.redact(&format!("{} {}", e.role, e.text), used))
     }
 
     fn distil(obs: &RawObservation, arena: &StepArena, opts: &DistillOptions) -> Result<Distilled, String> {
@@ -820,6 +1027,8 @@ impl Agent {
     /// Open `url`; if a redirect leaves the allowed sites, reset the tab to a blank page.
     async fn go(&self, url: &str) -> Result<String, CdpError> {
         self.page.navigate(url).await?;
+        // a page that loads its content by fetch once the document is complete
+        self.settle().await;
         // a redirect can leave the allowed domains: check where we actually are
         let now = self.page.url().await.unwrap_or_default();
         if let Err(reason) = self.guard.check_navigation(&now) {
@@ -835,7 +1044,10 @@ impl Agent {
         obs: &RawObservation,
         note: &mut Option<String>,
         arena: &StepArena,
+        used: &std::collections::HashSet<String>,
     ) -> Result<String, CdpError> {
+        // requests that are already open (a long poll, say) are not waited for after this action
+        self.page.begin_action();
         match action {
             Action::Go { url } => self.go(url).await,
             Action::Click { h } => {
@@ -845,10 +1057,12 @@ impl Agent {
             }
             Action::Type { h, t, clear } => {
                 self.page.type_text(i64::from(*h), t, *clear).await?;
+                self.settle().await; // a suggestion list that arrives by fetch
                 Ok("typed".into()) // not the length: with private data it would tell the model how long the secret is
             }
             Action::Select { h, t } => {
                 let chosen = self.page.select_option(i64::from(*h), t).await?;
+                self.settle().await;
                 Ok(format!("selected {chosen}"))
             }
             Action::Scroll { d } => {
@@ -873,6 +1087,7 @@ impl Agent {
                         context: ctx.unwrap_or(3).min(10),
                     },
                     arena,
+                    used,
                 );
                 *note = Some(format!("hidden items for [{h}]:\n{listed}"));
                 Ok(format!("listed {count} hidden items; they are shown below the page"))
@@ -883,15 +1098,27 @@ impl Agent {
 
     /// The items hidden behind marker `marker`, in document order: optionally only those containing `query`, after skipping
     /// `skip`, at most `limit`. Returns the text and how many items it lists.
-    fn expand(&self, raw: &RawObservation, req: &Expansion<'_>, arena: &StepArena) -> (String, usize) {
+    fn expand(
+        &self,
+        raw: &RawObservation,
+        req: &Expansion<'_>,
+        arena: &StepArena,
+        used: &std::collections::HashSet<String>,
+    ) -> (String, usize) {
         let Expansion { marker, query, skip, limit, context } = *req;
-        let opts = DistillOptions {
-            keep_repeat: usize::MAX,
-            include_offscreen: true,
-            max_elements: usize::MAX,
-            ..self.cfg.distill.clone()
-        };
-        let Ok(full) = Self::distil(raw, arena, &opts) else { return (String::new(), 0) };
+        let opts = self.distill_options(
+            &DistillOptions {
+                keep_repeat: usize::MAX,
+                include_offscreen: true,
+                max_elements: usize::MAX,
+                ..self.cfg.distill.clone()
+            },
+            used,
+        );
+        let Ok(mut full) = Self::distil(raw, arena, &opts) else { return (String::new(), 0) };
+        if let Some(r) = self.redactor_for(used) {
+            redact_across(&r, &mut full.snapshot);
+        }
         let query = query.map(str::to_lowercase);
         let after: Vec<(u32, &ibos_ctx::Elem)> = full.snapshot.elems.iter().skip_while(|(h, _)| *h != marker).collect();
         let matching: Vec<(u32, &ibos_ctx::Elem)> = match &query {

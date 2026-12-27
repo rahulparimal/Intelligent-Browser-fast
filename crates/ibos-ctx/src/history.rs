@@ -77,6 +77,20 @@ impl History {
         self.recent.back().map_or(0, |s| s.n)
     }
 
+    /// Rewrite every stored piece of text (steps and ledger) with `f`: a value that became private after a line was written must not
+    /// be shown in it from now on.
+    pub fn map_text(&mut self, f: &dyn Fn(&str) -> String) {
+        for s in &mut self.recent {
+            s.action = f(&s.action);
+            s.outcome = f(&s.outcome);
+        }
+        self.ledger.plan.iter_mut().for_each(|p| *p = f(p));
+        self.ledger.open_questions.iter_mut().for_each(|q| *q = f(q));
+        for v in self.ledger.facts.values_mut() {
+            *v = f(v);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.recent.len()
     }

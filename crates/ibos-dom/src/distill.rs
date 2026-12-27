@@ -17,6 +17,26 @@ pub enum DistillError {
     Layout(serde_json::Error),
 }
 
+/// Rewrites a piece of page text. Given to the distiller so that text is redacted *before* it is clipped to its maximum length:
+/// a value cut in the middle is no longer a value that can be recognised.
+#[derive(Clone)]
+pub struct TextHook(pub std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl std::fmt::Debug for TextHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextHook")
+    }
+}
+
+impl TextHook {
+    fn apply<'a>(h: Option<&Self>, s: &'a str) -> std::borrow::Cow<'a, str> {
+        match h {
+            Some(h) => std::borrow::Cow::Owned((h.0)(s)),
+            None => std::borrow::Cow::Borrowed(s),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DistillOptions {
     pub max_elements: usize,
@@ -27,6 +47,8 @@ pub struct DistillOptions {
     pub max_title_chars: usize,
     /// List elements outside the viewport too (instead of counting them).
     pub include_offscreen: bool,
+    /// Applied to the address, the title and every piece of text before it is clipped.
+    pub redact: Option<TextHook>,
 }
 
 impl Default for DistillOptions {
@@ -38,6 +60,7 @@ impl Default for DistillOptions {
             max_text_chars: 240,
             max_title_chars: 120,
             include_offscreen: false,
+            redact: None,
         }
     }
 }
@@ -98,6 +121,11 @@ fn display_url(url: &str) -> String {
         })
         .collect();
     if kept.is_empty() { clip(base, 140) } else { clip(&format!("{base}?{}", kept.join("&")), 140) }
+}
+
+/// [`clip`] after the redaction hook of `opts`.
+fn rclip(s: &str, max: usize, opts: &DistillOptions) -> String {
+    clip(&TextHook::apply(opts.redact.as_ref(), s), max)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -164,12 +192,12 @@ fn state_flags(n: &AxNode<'_>) -> String {
 fn describe(n: &AxNode<'_>, class: Class, opts: &DistillOptions) -> Option<(String, String)> {
     match class {
         Class::Interactive(role) => {
-            let mut label = clip(n.name(), opts.max_name_chars);
+            let mut label = rclip(n.name(), opts.max_name_chars, opts);
             if label.is_empty()
                 && role == "a"
                 && let Some(u) = n.prop("url")
             {
-                label = clip(path_of(unquote(u)), 60);
+                label = rclip(path_of(unquote(u)), 60, opts);
             }
             let mut text = label;
             let value = n.value().trim();
@@ -181,7 +209,7 @@ fn describe(n: &AxNode<'_>, class: Class, opts: &DistillOptions) -> Option<(Stri
                     // what the user typed here (a password, a card number) must never reach the model
                     text.push_str("= [hidden]");
                 } else {
-                    let _ = write!(text, "= \"{}\"", clip(value, 60));
+                    let _ = write!(text, "= \"{}\"", rclip(value, 60, opts));
                 }
             }
             text.push_str(&state_flags(n));
@@ -189,9 +217,9 @@ fn describe(n: &AxNode<'_>, class: Class, opts: &DistillOptions) -> Option<(Stri
         }
         Class::Heading => {
             let level = n.prop("level").and_then(|l| l.parse::<u8>().ok()).unwrap_or(2).clamp(1, 6);
-            Some((format!("h{level}"), clip(n.name(), opts.max_name_chars)))
+            Some((format!("h{level}"), rclip(n.name(), opts.max_name_chars, opts)))
         }
-        Class::Image => Some(("img".to_owned(), clip(n.name(), opts.max_name_chars))),
+        Class::Image => Some(("img".to_owned(), rclip(n.name(), opts.max_name_chars, opts))),
         _ => None,
     }
 }
@@ -277,7 +305,7 @@ pub fn distill(
     let mut visited = vec![false; nodes.len()];
     let flush = |run: &mut Option<(i64, String, Option<Rect>, u32)>, cands: &mut Vec<Cand>| {
         if let Some((backend, text, rect, block)) = run.take() {
-            let text = clip(&text, opts.max_text_chars);
+            let text = rclip(&text, opts.max_text_chars, opts);
             if !text.is_empty() {
                 cands.push(Cand { backend, role: "text".into(), text, rect, block });
             }
@@ -406,8 +434,8 @@ pub fn distill(
         kept.truncate(opts.max_elements);
     }
     let mut snapshot = Snapshot {
-        url: display_url(url),
-        title: clip(title, opts.max_title_chars),
+        url: display_url(&TextHook::apply(opts.redact.as_ref(), url)),
+        title: rclip(title, opts.max_title_chars, opts),
         more_below: 0,
         ..Snapshot::default()
     };

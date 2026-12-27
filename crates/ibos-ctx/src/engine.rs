@@ -311,6 +311,13 @@ impl ContextEngine {
         true
     }
 
+    /// Rewrite the history lines already kept (and start a new log): a value that became private after they were written is removed
+    /// from them. The next prompt is built from the rewritten lines.
+    pub fn redact_history(&mut self, f: &dyn Fn(&str) -> String) {
+        self.history.map_text(f);
+        self.restart_log = true;
+    }
+
     pub fn record_step(&mut self, step: StepRecord) {
         self.history.push(step);
     }

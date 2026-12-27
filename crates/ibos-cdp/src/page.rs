@@ -19,6 +19,16 @@ pub struct Viewport {
     pub height: f64,
 }
 
+/// What an element is, as far as can be told from outside: see [`Page::identity_of`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeIdentity {
+    pub role: String,
+    pub name: String,
+    pub disabled: bool,
+    /// Where it sits: its ancestors with their positions, and the text of the row or block around it.
+    pub context: String,
+}
+
 /// Raw material for the distiller: the accessibility tree and layout rectangles, as the browser sent them (not parsed here, so
 /// the parser can borrow from them without copying).
 #[derive(Debug)]
@@ -40,8 +50,11 @@ pub struct Page {
     nav_timeout: Duration,
     /// What JavaScript dialogs (alert, confirm, prompt) said since the last [`take_dialogs`](Page::take_dialogs).
     dialogs: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Ids of the document, script, XHR and fetch requests that have started and not finished.
-    open_requests: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The document, script, XHR and fetch requests that have started and not finished: request id -> frame id.
+    open_requests: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Requests that were already open when the current action began (a long poll, a hanging fetch): the page is not waiting
+    /// for them on account of the action, so [`wait_quiet`](Page::wait_quiet) does not either.
+    baseline: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl std::fmt::Debug for Page {
@@ -66,6 +79,7 @@ impl Page {
             nav_timeout: Duration::from_secs(20),
             dialogs: Arc::default(),
             open_requests: Arc::default(),
+            baseline: Arc::default(),
         }
     }
 
@@ -112,17 +126,19 @@ impl Page {
         });
     }
 
-    /// Keep the set of requests that are still open. Only status is kept: ids, never addresses or contents.
+    /// Keep the set of requests that are still open. Only status is kept: ids, never addresses or contents. A document that
+    /// navigates takes its requests with it: the browser may never report them finished.
     fn watch_requests(&self) {
         let mut events = self.conn.subscribe();
         let (session, open) = (self.session.clone(), Arc::clone(&self.open_requests));
         tokio::spawn(async move {
+            let lock = || open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 let ev = match events.recv().await {
                     Ok(ev) => ev,
                     // events were missed: forget what is open rather than wait for requests that may have ended
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                        lock().clear();
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -136,13 +152,23 @@ impl Page {
                         if let (Some(id), Some("Document" | "Script" | "XHR" | "Fetch")) =
                             (p["requestId"].as_str(), p["type"].as_str())
                         {
-                            open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_owned());
+                            lock().insert(id.to_owned(), p["frameId"].as_str().unwrap_or_default().to_owned());
                         }
                     }
                     "Network.loadingFinished" | "Network.loadingFailed" => {
                         let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
                         if let Some(id) = p["requestId"].as_str() {
-                            open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+                            lock().remove(id);
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
+                        let frame = &p["frame"];
+                        if frame["parentId"].is_null() {
+                            // the main document was replaced: whatever its old scripts had in flight no longer matters
+                            lock().clear();
+                        } else if let Some(f) = frame["id"].as_str() {
+                            lock().retain(|_, fid| fid != f);
                         }
                     }
                     _ => {}
@@ -156,29 +182,45 @@ impl Page {
         self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
+    /// Call before an action: requests that are open now are not waited for after it (a page that long-polls would otherwise
+    /// cost the whole cap after every action). Requests the action itself starts are.
+    pub fn begin_action(&self) {
+        let now: std::collections::HashSet<String> =
+            self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect();
+        *self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    /// Open requests that count for the wait: not those that were already open when the action began.
+    fn awaited_requests(&self) -> usize {
+        let open = self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.keys().filter(|id| !base.contains(*id)).count()
+    }
+
     /// Wait until the page is quiet: loaded, no change to the DOM for `quiet`, and no document, script or fetch request open.
     /// Gives up after `cap` (a page that never stops changing). A navigation during the wait starts it over on the new page, because
     /// the new document is not loaded yet. Returns the time waited and whether the page was quiet (`false`: the cap was reached).
     /// It only reads status; the page's requests stay filtered as before.
     pub async fn wait_quiet(&self, quiet: Duration, cap: Duration) -> (Duration, bool) {
         let start = std::time::Instant::now();
+        let left = || cap.saturating_sub(start.elapsed());
+        // every call to the page has the time that is left, and no more: a page stuck in a loop must not hold the wait past its cap
+        let ask = |js: &'static str| async move { tokio::time::timeout(left(), self.evaluate(js)).await };
         // the action just ended: count it as the latest change
-        let _ = self.evaluate("window.__ibosQuiet && (window.__ibosQuiet.last = performance.now())").await;
+        let _ = ask("window.__ibosQuiet && (window.__ibosQuiet.last = performance.now())").await;
         let quiet_ms = quiet.as_secs_f64() * 1000.0;
         loop {
-            let status = self
-                .evaluate("(() => { const q = window.__ibosQuiet; return [document.readyState, q ? performance.now() - q.last : 1e9]; })()")
-                .await;
-            let ok = status.as_ref().is_ok_and(|v| {
-                v[0] == "complete" && v[1].as_f64().is_some_and(|since| since >= quiet_ms) && self.open_requests() == 0
-            });
+            let status = ask("(() => { const q = window.__ibosQuiet; return [document.readyState, q ? performance.now() - q.last : 1e9]; })()").await;
+            let ok = matches!(&status, Ok(Ok(v)) if v[0] == "complete"
+                && v[1].as_f64().is_some_and(|since| since >= quiet_ms)
+                && self.awaited_requests() == 0);
             if ok {
                 return (start.elapsed(), true);
             }
             if start.elapsed() >= cap {
                 return (start.elapsed(), false);
             }
-            tokio::time::sleep(Duration::from_millis(8).min(cap.saturating_sub(start.elapsed()))).await;
+            tokio::time::sleep(Duration::from_millis(8).min(left())).await;
         }
     }
 
@@ -258,6 +300,7 @@ impl Page {
 
     /// Navigate and wait until the document is complete (or the navigation timeout passes).
     pub async fn navigate(&self, url: &str) -> Result<(), CdpError> {
+        self.baseline.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let r = self.call("Page.navigate", json!({"url": url})).await?;
         if let Some(err) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(CdpError::Navigation(format!("{url}: {err}")));
@@ -342,7 +385,53 @@ impl Page {
         }))
     }
 
-    async fn center_of(&self, backend_id: i64) -> Result<(f64, f64), CdpError> {
+    /// What an element is, for telling later whether it is still the one that was chosen: its role and name as the accessibility
+    /// tree reports them, whether it is disabled, and where it sits (its ancestors and the text of the row, list item or block it is in).
+    /// `None` if it is gone or hidden from the tree.
+    pub async fn identity_of(&self, backend_id: i64) -> Result<Option<NodeIdentity>, CdpError> {
+        const WHERE: &str = r"function() {
+            const el = this.nodeType === 3 ? this.parentElement : this;
+            const row = el.closest('tr,li,[role=row],[role=listitem],[role=option],article,fieldset,details,[role=group]');
+            const c = row || el.parentElement;
+            const path = [];
+            for (let n = el, i = 0; n && n.parentElement && i < 5; n = n.parentElement, i++) {
+                path.push(n.tagName.toLowerCase() + ':' + Array.prototype.indexOf.call(n.parentElement.children, n));
+            }
+            const volatile = !c || c === document.body || c === document.documentElement;
+            const text = volatile ? '' : (c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+            return path.join('<') + '|' + text;
+        }";
+        let Some((role, name, disabled)) = self.partial_ax(backend_id).await? else { return Ok(None) };
+        let context = self.call_on(backend_id, WHERE, json!([])).await.unwrap_or_default();
+        Ok(Some(NodeIdentity { role, name, disabled, context }))
+    }
+
+    /// `(role, name, disabled)` of one element as the accessibility tree reports it now.
+    async fn partial_ax(&self, backend_id: i64) -> Result<Option<(String, String, bool)>, CdpError> {
+        let r = match self
+            .call("Accessibility.getPartialAXTree", json!({"backendNodeId": backend_id, "fetchRelatives": false}))
+            .await
+        {
+            Ok(r) => r,
+            Err(CdpError::Protocol { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let node = r["nodes"].as_array().and_then(|a| a.first());
+        Ok(node.filter(|n| n["ignored"] != true).map(|n| {
+            let text = |k: &str| match &n[k]["value"] {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            let disabled = n["properties"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["name"] == "disabled" && p["value"]["value"] == true));
+            (text("role"), text("name"), disabled)
+        }))
+    }
+
+    /// Points inside the element where a click can be tried: its centre first, then the middle of each quarter.
+    async fn click_points(&self, backend_id: i64) -> Result<Vec<(f64, f64)>, CdpError> {
         let _ = self.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend_id})).await;
         let m = self.call("DOM.getBoxModel", json!({"backendNodeId": backend_id})).await?;
         let q: Vec<f64> = m["model"]["content"]
@@ -354,16 +443,60 @@ impl Page {
         if q.len() < 8 {
             return Err(fmt_err("DOM.getBoxModel", "malformed quad"));
         }
-        Ok(((q[0] + q[2] + q[4] + q[6]) / 4.0, (q[1] + q[3] + q[5] + q[7]) / 4.0))
+        let (xs, ys) = ([q[0], q[2], q[4], q[6]], [q[1], q[3], q[5], q[7]]);
+        let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
+        let (y0, y1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
+        let centre = ((q[0] + q[2] + q[4] + q[6]) / 4.0, (q[1] + q[3] + q[5] + q[7]) / 4.0);
+        let (w, h) = (x1 - x0, y1 - y0);
+        Ok(vec![
+            centre,
+            (x0 + w * 0.25, y0 + h * 0.25),
+            (x0 + w * 0.75, y0 + h * 0.25),
+            (x0 + w * 0.25, y0 + h * 0.75),
+            (x0 + w * 0.75, y0 + h * 0.75),
+        ])
     }
 
-    /// Click the centre of the element, like a user.
+    /// Click the element, like a user: at its centre, or, if something else is on top of the centre, at another point of it. If every
+    /// point belongs to another element (an overlay, a dialog, a banner), nothing is clicked and the error says what covers it: a
+    /// click that lands on another element does something the caller did not choose.
     pub async fn click(&self, backend_id: i64) -> Result<(), CdpError> {
-        let (x, y) = self.center_of(backend_id).await?;
-        for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-            self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { "left" }, "buttons": buttons, "clickCount": 1})).await?;
+        const HIT: &str = r#"function(x, y) {
+            const el = this.nodeType === 3 ? this.parentElement : this; // a run of text is judged by its element
+            let hit = document.elementFromPoint(x, y);
+            while (hit && hit.shadowRoot) {
+                const inner = hit.shadowRoot.elementFromPoint(x, y);
+                if (!inner || inner === hit) break;
+                hit = inner;
+            }
+            if (!hit) return 'nothing is at that point of the page';
+            if (hit === el || el.contains(hit)) return 'ok';
+            if (hit.control === el || (el.labels && Array.from(el.labels).includes(hit))) return 'ok';
+            // the element sits inside what was hit, through any number of shadow roots: fine for a link, a button or a label around it
+            for (let n = el; n; n = n.parentNode || (n.getRootNode && n.getRootNode().host)) {
+                if (n === hit) {
+                    if (hit.matches('label,a,button,summary,[role=button],[role=link],[role=checkbox],[role=menuitem],[role=tab]') || hit.shadowRoot) return 'ok';
+                    break;
+                }
+            }
+            const name = (hit.getAttribute('aria-label') || hit.innerText || hit.value || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+            return hit.tagName.toLowerCase() + (name ? ' "' + name + '"' : '');
+        }"#;
+        let mut covered = String::new();
+        for (x, y) in self.click_points(backend_id).await? {
+            let verdict = self.call_on(backend_id, HIT, json!([{"value": x}, {"value": y}])).await?;
+            if verdict != "ok" {
+                covered = verdict;
+                continue;
+            }
+            for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+                self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { "left" }, "buttons": buttons, "clickCount": 1})).await?;
+            }
+            return Ok(());
         }
-        Ok(())
+        Err(CdpError::Refused(format!(
+            "another element covers it ({covered}); nothing was clicked. Look at the page again"
+        )))
     }
 
     /// Put `text` into a text field, checkbox-free: the field must be an input or text area that is not disabled, or a

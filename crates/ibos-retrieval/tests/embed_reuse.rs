@@ -75,7 +75,10 @@ fn editing_one_paragraph_embeds_only_that_passage() {
     store.index_path(&docs, IndexOptions::default(), None).unwrap();
     let before = e.seen.lock().unwrap().len();
     let second = r.sync_vectors(None).unwrap();
-    assert_eq!((second.embedded, second.reused, second.kept), (1, 7, 8), "{second:?}");
+    // Only the edited passage is embedded. The other seven of the edited document are either copied by hash (when they got new row
+    // ids) or kept in place (when the indexer, which works in parallel, gave the document the highest ids and SQLite handed the same
+    // ids out again): both leave the embedder idle, so the split between the two is not part of the promise.
+    assert_eq!((second.embedded, second.reused + second.kept), (1, 15), "{second:?}");
     assert_eq!(e.seen.lock().unwrap().len() - before, 1);
     assert_eq!(r.vector_count().unwrap(), 16, "the old row ids are gone");
     let third = r.sync_vectors(None).unwrap();

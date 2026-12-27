@@ -13,6 +13,8 @@
 //! What it cannot do: protect against malware that can read this process's memory or watch the keyboard, or against a page's own
 //! scripts reading a field after it is filled (as with any password manager). The passphrase is the only key: there is no recovery.
 
+mod loose;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -391,7 +393,8 @@ impl Vault {
             out = redact_digit_runs(&out, &e.value, &marker);
             out = redact_cut_off(&out, &e.value, &marker);
         }
-        out
+        let keys: Vec<loose::Key> = chosen_keys(self, also);
+        loose::replace(&out, &keys)
     }
 
     /// Changes in memory since the vault was opened. A [`Redactor`] made at another count is out of date.
@@ -427,7 +430,7 @@ impl Vault {
                 Step { forms: variants(&e.value), digits: mostly_digits.then_some(digits), cuts, marker }
             })
             .collect();
-        Redactor { steps }
+        Redactor { steps, loose: chosen_keys(self, also) }
     }
 
     /// Import `{"label": "value"}` or `{"label": {"value":..,"sites":[..],"sensitive":..}}` (JSON), `LABEL=value` lines (.env), or
@@ -491,6 +494,8 @@ impl Drop for Step {
 /// it zeroes them when dropped; keep it no longer than the run.
 pub struct Redactor {
     steps: Vec<Step>,
+    /// The values in other cases, spacings and encodings (see [`loose`]).
+    loose: Vec<loose::Key>,
 }
 
 impl std::fmt::Debug for Redactor {
@@ -526,7 +531,16 @@ impl Redactor {
                 }
             }
         }
-        out.into_owned()
+        if self.loose.is_empty() {
+            return out.into_owned();
+        }
+        loose::replace(&out, &self.loose)
+    }
+
+    /// The byte ranges of `text` that hold a saved value in another case, spacing or encoding, each with the marker that stands for
+    /// it. For text that was cut into pieces (the lines of a page): join the pieces, find the spans, and remove them from each piece.
+    pub fn spans(&self, text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+        loose::spans(text, &self.loose).into_iter().map(|(r, k)| (r, self.loose[k].marker.clone())).collect()
     }
 }
 
@@ -716,9 +730,27 @@ fn variants(value: &str) -> Vec<String> {
         .replace('"', "&quot;")
         .replace('\'', "&#39;");
     let mut v = vec![value.to_owned(), enc(false), enc(true), html];
+    v.extend(loose::base64_forms(value));
     v.sort_by_key(|x| std::cmp::Reverse(x.len()));
     v.dedup();
     v
+}
+
+fn chosen_keys(v: &Vault, also: &std::collections::HashSet<String>) -> Vec<loose::Key> {
+    let mut chosen: Vec<(&String, &Entry)> =
+        v.entries.iter().filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.contains(*l))).collect();
+    chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
+    chosen.into_iter().flat_map(|(l, e)| loose_keys(l, e)).collect()
+}
+
+/// The keys to look for in another case, spacing or encoding: the value itself and, for a date, its other written forms. A
+/// saved password is matched from 5 characters on, other values (names, addresses) from 7, so that a short ordinary word is not hidden.
+fn loose_keys(label: &str, e: &Entry) -> Vec<loose::Key> {
+    let marker = format!("[private:{label}]");
+    let min = if e.sensitive { 5 } else { 7 };
+    let mut keys: Vec<loose::Key> = loose::Key::new(&e.value, &marker, min).into_iter().collect();
+    keys.extend(loose::date_forms(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 6)));
+    keys
 }
 
 /// A label that suggests a secret (so the entry defaults to `sensitive`).
