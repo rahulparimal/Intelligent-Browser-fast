@@ -30,7 +30,9 @@ pub(crate) fn confidential_allows(spec: Option<&str>, base_url: Option<&str>) ->
     let provider = spec.map_or("local", |s| s.split_once(':').map_or(s, |(p, _)| p));
     // Ollama runs a model whose name ends in `-cloud` (or `:cloud`) on its own servers, whatever the address in front of it says
     let model = spec.and_then(|s| s.split_once(':')).map_or("", |(_, m)| m).to_ascii_lowercase();
-    if matches!(provider, "ollama" | "compat" | "openai-compatible") && (model.ends_with("-cloud") || model.ends_with(":cloud")) {
+    if matches!(provider, "ollama" | "compat" | "openai-compatible")
+        && (model.ends_with("-cloud") || model.ends_with(":cloud"))
+    {
         bail!(
             "--confidential: the model {model:?} runs on Ollama's servers, not on this computer. Use a model that is stored here; the task is not sent."
         );

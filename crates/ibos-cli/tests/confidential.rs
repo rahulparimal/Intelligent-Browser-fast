@@ -34,7 +34,10 @@ fn server(get_headers: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Ve
 }
 
 /// Same, and a `POST` is answered with `307` to `redirect` when given.
-fn server_with(get_headers: &'static str, redirect: Option<String>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+fn server_with(
+    get_headers: &'static str,
+    redirect: Option<String>,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -46,10 +49,17 @@ fn server_with(get_headers: &'static str, redirect: Option<String>) -> (u16, std
             let n = c.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             s2.lock().unwrap().push(req.clone());
-            let body = if req.starts_with("GET") { "{\"data\":[]}" } else { "{\"choices\":[{\"message\":{\"content\":\"{\\\"a\\\":\\\"done\\\",\\\"t\\\":\\\"x\\\",\\\"ok\\\":true}\"}}]}" };
+            let body = if req.starts_with("GET") {
+                "{\"data\":[]}"
+            } else {
+                "{\"choices\":[{\"message\":{\"content\":\"{\\\"a\\\":\\\"done\\\",\\\"t\\\":\\\"x\\\",\\\"ok\\\":true}\"}}]}"
+            };
             let extra = if req.starts_with("GET") { get_headers } else { "" };
             if let (Some(to), true) = (&redirect, req.starts_with("POST")) {
-                let _ = write!(c, "HTTP/1.1 307 Temporary Redirect\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 307 Temporary Redirect\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
                 continue;
             }
             let _ = write!(
@@ -92,13 +102,27 @@ fn c139_ollama_cloud_models_are_refused_before_anything_is_asked() {
 
 fn browser_available() -> bool {
     let ok = ibos_cdp::find_browser().is_some();
-    assert!(ok || std::env::var("IBOS_REQUIRE_BROWSER").is_err(), "a browser is required (IBOS_REQUIRE_BROWSER is set)");
+    assert!(
+        ok || std::env::var("IBOS_REQUIRE_BROWSER").is_err(),
+        "a browser is required (IBOS_REQUIRE_BROWSER is set)"
+    );
     ok
 }
 
 fn run_against(home: &std::path::Path, base: &str, proxy: Option<&str>) -> assert_cmd::assert::Assert {
     let mut c = cmd(home);
-    c.args(["run", "canary-task-7731", "--confidential", "--model", "compat:m", "--headless", "--confirm", "off", "--base-url", base]);
+    c.args([
+        "run",
+        "canary-task-7731",
+        "--confidential",
+        "--model",
+        "compat:m",
+        "--headless",
+        "--confirm",
+        "off",
+        "--base-url",
+        base,
+    ]);
     if let Some(p) = proxy {
         for k in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
             c.env(k, p);

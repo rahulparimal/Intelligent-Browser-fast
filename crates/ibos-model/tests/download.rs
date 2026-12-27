@@ -247,7 +247,13 @@ async fn an_unsafe_id_or_file_name_is_refused_before_anything_happens() {
     let root = tempfile::tempdir().unwrap();
     let models = root.path().join("models");
     let inst = Installer::new(&models).unwrap();
-    for (id, file) in [("../evil", "m.gguf"), ("a/b", "m.gguf"), (".hidden", "m.gguf"), ("ok-id", "../escape.gguf"), ("ok-id", "a\\b.gguf")] {
+    for (id, file) in [
+        ("../evil", "m.gguf"),
+        ("a/b", "m.gguf"),
+        (".hidden", "m.gguf"),
+        ("ok-id", "../escape.gguf"),
+        ("ok-id", "a\\b.gguf"),
+    ] {
         let mut e = entry(&url, &data);
         id.clone_into(&mut e.id);
         file.clone_into(&mut e.file_name);
@@ -272,7 +278,8 @@ async fn a_redirect_to_plain_http_is_not_followed() {
             let (mut sock, _) = l.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let _ = sock.read(&mut buf).await.unwrap();
-            let head = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let head =
+                format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             sock.write_all(head.as_bytes()).await.unwrap();
             let _ = sock.shutdown().await;
         }

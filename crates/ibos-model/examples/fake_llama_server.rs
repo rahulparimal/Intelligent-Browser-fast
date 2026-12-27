@@ -37,7 +37,10 @@ async fn main() {
             let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
             let authorised = impostor
                 || key.is_none()
-                || req.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer ") && Some(l[22..].trim()) == key.as_deref());
+                || req.lines().any(|l| {
+                    l.to_ascii_lowercase().starts_with("authorization: bearer ")
+                        && Some(l[22..].trim()) == key.as_deref()
+                });
             let (code, body) = match path.as_str() {
                 p if p != "/health" && p != "/_bound" && !authorised => (401, r#"{"error":"no key"}"#.to_owned()),
                 "/health" => (200, r#"{"status":"ok"}"#.to_owned()),

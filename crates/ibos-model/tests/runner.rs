@@ -34,7 +34,10 @@ fn arguments_bind_loopback_and_carry_no_url_or_download_flag() {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    assert_eq!(a, ["-m", "/m.gguf", "--host", "127.0.0.1", "--port", "4321", "-c", "4096", "--api-key-file", "/k", "--no-slots"]);
+    assert_eq!(
+        a,
+        ["-m", "/m.gguf", "--host", "127.0.0.1", "--port", "4321", "-c", "4096", "--api-key-file", "/k", "--no-slots"]
+    );
     assert_eq!(BIND_HOST, "127.0.0.1");
     assert!(a.iter().all(|x| !x.contains("://") && x != "-hf" && x != "0.0.0.0"));
 }
@@ -132,11 +135,27 @@ async fn the_server_needs_its_key_and_the_key_is_not_on_the_command_line() {
     let c = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{}/chat/completions", s.base_url());
     assert_eq!(c.post(&url).body("{}").send().await.unwrap().status().as_u16(), 401, "usable without the key");
-    assert!(s.llm().unwrap().chat(&ChatRequest { model: "local".into(), prompt: Prompt::default(), max_tokens: 4, temperature: 0.0 }).await.is_ok());
-    let info: serde_json::Value = c.get(format!("http://127.0.0.1:{}/_bound", s.port())).send().await.unwrap().json().await.unwrap();
+    assert!(
+        s.llm()
+            .unwrap()
+            .chat(&ChatRequest { model: "local".into(), prompt: Prompt::default(), max_tokens: 4, temperature: 0.0 })
+            .await
+            .is_ok()
+    );
+    let info: serde_json::Value =
+        c.get(format!("http://127.0.0.1:{}/_bound", s.port())).send().await.unwrap().json().await.unwrap();
     let args = info["args"].to_string();
     assert!(args.contains("--api-key-file") && args.contains("--no-slots"), "{args}");
-    let key_file = info["args"].as_array().unwrap().iter().skip_while(|a| *a != "--api-key-file").nth(1).unwrap().as_str().unwrap().to_owned();
+    let key_file = info["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip_while(|a| *a != "--api-key-file")
+        .nth(1)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(!std::path::Path::new(&key_file).exists(), "the key file was left behind");
     s.stop().await;
 }

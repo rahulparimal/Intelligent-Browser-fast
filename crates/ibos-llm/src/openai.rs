@@ -46,7 +46,7 @@ impl OpenAiCompat {
     }
 
     /// For a task that must not leave this computer: ask the endpoint (`GET /models`, no key, no task text) and refuse it if the
-    /// answer carries the marks of a gateway that passes requests on (a `Via` header, LiteLLM, Helicone, Portkey, this repository's
+    /// answer carries the marks of a gateway that passes requests on (a `Via` header, `LiteLLM`, Helicone, Portkey, this repository's
     /// `record_proxy.py`). Only a mark that is there can be seen: a relay that adds none is not found, and an endpoint that does not
     /// answer is not refused.
     ///

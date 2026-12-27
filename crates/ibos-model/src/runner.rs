@@ -73,7 +73,11 @@ pub fn find_server_binary() -> Option<PathBuf> {
 /// Environment variables the server must not inherit: its own option overrides, Hugging Face credentials and proxies.
 fn should_scrub(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    k == "LLAMA_API_KEY" || k.starts_with("LLAMA_ARG_") || k.starts_with("HF_") || k.starts_with("HUGGING_FACE") || k.ends_with("_PROXY")
+    k == "LLAMA_API_KEY"
+        || k.starts_with("LLAMA_ARG_")
+        || k.starts_with("HF_")
+        || k.starts_with("HUGGING_FACE")
+        || k.ends_with("_PROXY")
 }
 
 fn free_port() -> std::io::Result<u16> {
@@ -155,7 +159,8 @@ impl LocalServer {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(Wait::Exited(format!("the server exited early ({status})")));
             }
-            if http.get(&url).send().await.is_ok_and(|r| r.status().is_success()) && self.answerer_is_ours(&http).await {
+            if http.get(&url).send().await.is_ok_and(|r| r.status().is_success()) && self.answerer_is_ours(&http).await
+            {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -172,7 +177,9 @@ impl LocalServer {
         let url = format!("{}/v1/chat/completions", self.root_url());
         let status = |r: reqwest::Result<reqwest::Response>| r.map(|r| r.status().as_u16());
         let without = status(http.post(&url).header("content-type", "application/json").body("{}").send().await);
-        let with = status(http.post(&url).bearer_auth(&self.key).header("content-type", "application/json").body("{}").send().await);
+        let with = status(
+            http.post(&url).bearer_auth(&self.key).header("content-type", "application/json").body("{}").send().await,
+        );
         matches!(without, Ok(401 | 403)) && matches!(with, Ok(s) if s != 401 && s != 403 && s != 404 && s != 501)
     }
 
@@ -194,7 +201,8 @@ impl LocalServer {
     /// # Errors
     /// If the client cannot be built.
     pub fn llm(&self) -> Result<OpenAiCompat, ModelError> {
-        OpenAiCompat::new(&self.base_url(), Some(self.key.clone()), Duration::from_mins(5)).map_err(|e| ModelError::Other(e.to_string()))
+        OpenAiCompat::new(&self.base_url(), Some(self.key.clone()), Duration::from_mins(5))
+            .map_err(|e| ModelError::Other(e.to_string()))
     }
 
     /// Whether the process is still running.
@@ -219,7 +227,15 @@ mod tests {
 
     #[test]
     fn scrubs_overrides_credentials_and_proxies_only() {
-        for k in ["LLAMA_API_KEY", "LLAMA_ARG_HOST", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "https_proxy", "HTTP_PROXY", "ALL_PROXY"] {
+        for k in [
+            "LLAMA_API_KEY",
+            "LLAMA_ARG_HOST",
+            "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "https_proxy",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+        ] {
             assert!(should_scrub(k), "{k}");
         }
         for k in ["PATH", "HOME", "SystemRoot", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NO_PROXY_X"] {
