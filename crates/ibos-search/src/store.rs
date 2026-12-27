@@ -312,6 +312,8 @@ impl LiteStore {
             // the rewrite sits in the log until checkpointed, and a large log slows every read
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             db.execute_batch("PRAGMA shrink_memory")?;
+            // keep the word list for typo tolerance in the file, so the first typo query of a new process is fast
+            self.vocab.persist(&db);
         }
         let (indexed, empty, failed) = written?;
         stats.indexed += indexed;

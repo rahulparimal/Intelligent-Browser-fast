@@ -486,25 +486,39 @@ impl Retriever {
         Ok(Vec::new())
     }
 
-    fn passage(&self, id: i64) -> Result<Option<Passage>, RetrievalError> {
+    /// The passages with these ids, in one query (ids that no longer exist are absent from the result).
+    fn passages(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, Passage>, RetrievalError> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
         let db = lock(&self.db);
-        let mut st = db.prepare_cached(
-            "SELECT c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid=?1",
-        )?;
-        let mut rows = st.query_map([id], |r| {
-            Ok(Passage {
-                chunk_id: id,
-                doc_id: r.get(0)?,
-                title: r.get(1)?,
-                path: r.get(2)?,
-                page: r.get(3)?,
-                text: r.get(4)?,
-                score: 0.0,
-                lexical_rank: None,
-                dense_rank: None,
-            })
-        })?;
-        Ok(rows.next().transpose()?)
+        // SQLite allows at least 999 variables; candidates are capped far below that
+        for part in ids.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let mut st = db.prepare_cached(&format!(
+                "SELECT c.rowid, c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid IN ({marks})"
+            ))?;
+            let rows = st.query_map(params_from_iter(part.iter()), |r| {
+                let id: i64 = r.get(0)?;
+                Ok((
+                    id,
+                    Passage {
+                        chunk_id: id,
+                        doc_id: r.get(1)?,
+                        title: r.get(2)?,
+                        path: r.get(3)?,
+                        page: r.get(4)?,
+                        text: r.get(5)?,
+                        score: 0.0,
+                        lexical_rank: None,
+                        dense_rank: None,
+                    },
+                ))
+            })?;
+            for r in rows {
+                let (id, p) = r?;
+                out.insert(id, p);
+            }
+        }
+        Ok(out)
     }
 
     // ---- search ---------------------------------------------------------------------------------------------------
@@ -538,8 +552,11 @@ impl Retriever {
         };
         let top = ranked.first().map_or(1.0, |r| r.1).max(f32::EPSILON);
         let mut passages = Vec::new();
-        for (id, s) in ranked.into_iter().take(q.candidates) {
-            if let Some(mut p) = self.passage(id)? {
+        let wanted: Vec<(i64, f32)> = ranked.into_iter().take(q.candidates).collect();
+        let ids: Vec<i64> = wanted.iter().map(|w| w.0).collect();
+        let mut found = self.passages(&ids)?;
+        for (id, s) in wanted {
+            if let Some(mut p) = found.remove(&id) {
                 p.score = s / top;
                 p.lexical_rank = lexical.iter().position(|x| *x == id).map(|i| i + 1);
                 p.dense_rank = dense.as_ref().and_then(|d| d.iter().position(|x| *x == id)).map(|i| i + 1);
