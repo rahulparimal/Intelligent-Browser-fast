@@ -160,10 +160,12 @@ impl RemoteEmbedder {
         // reqwest's blocking client must not run on an async runtime thread, so use a short-lived plain thread.
         let reply: Result<serde_json::Value, String> = std::thread::scope(|s| {
             s.spawn(|| {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_mins(1))
-                    .build()
-                    .map_err(|e| e.to_string())?;
+                let client = harden_blocking(
+                    reqwest::blocking::Client::builder().timeout(std::time::Duration::from_mins(1)),
+                    &url,
+                )
+                .build()
+                .map_err(|e| e.to_string())?;
                 let mut req = client.post(&url).json(&body);
                 if let Some(k) = &self.key {
                     req = req.bearer_auth(k);
@@ -218,6 +220,17 @@ impl Embedder for RemoteEmbedder {
             out.extend(vs);
         }
         Ok(out)
+    }
+}
+
+/// Same connection rules as `ibos_llm::net::harden`, for the blocking client: no redirects, and no system proxy for a loopback
+/// endpoint (a proxy would carry the text to whatever it is).
+fn harden_blocking(builder: reqwest::blocking::ClientBuilder, base_url: &str) -> reqwest::blocking::ClientBuilder {
+    let builder = builder.redirect(reqwest::redirect::Policy::none());
+    if ibos_llm::net::is_loopback_url(base_url) {
+        builder.no_proxy().resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+    } else {
+        builder
     }
 }
 

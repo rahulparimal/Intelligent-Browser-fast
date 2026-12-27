@@ -7,6 +7,7 @@
 //! backoff and `Retry-After` is honoured. API keys never appear in errors or logs.
 
 mod anthropic;
+pub mod net;
 mod openai;
 mod retry;
 mod scripted;

@@ -28,8 +28,9 @@ impl OpenAiCompat {
     /// # Errors
     /// If the HTTP client cannot be constructed.
     pub fn new(base_url: &str, api_key: Option<String>, timeout: Duration) -> Result<Self, LlmError> {
-        let http =
-            reqwest::Client::builder().timeout(timeout).build().map_err(|e| LlmError::Transport(e.to_string()))?;
+        let http = crate::net::harden(reqwest::Client::builder().timeout(timeout), base_url)
+            .build()
+            .map_err(|e| LlmError::Transport(e.to_string()))?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),

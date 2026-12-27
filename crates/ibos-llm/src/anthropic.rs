@@ -38,8 +38,9 @@ impl Anthropic {
     /// # Errors
     /// If the HTTP client cannot be constructed.
     pub fn with_base_url(base_url: &str, api_key: &str, timeout: Duration) -> Result<Self, LlmError> {
-        let http =
-            reqwest::Client::builder().timeout(timeout).build().map_err(|e| LlmError::Transport(e.to_string()))?;
+        let http = crate::net::harden(reqwest::Client::builder().timeout(timeout), base_url)
+            .build()
+            .map_err(|e| LlmError::Transport(e.to_string()))?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
