@@ -280,3 +280,34 @@ async fn c137_a_resort_while_the_user_is_asked_stops_the_approved_click() {
         }
     }
 }
+
+/// C151: why `c129_a_resort_between_reading_the_page_and_recording_the_rows_is_noticed` failed now and then. Its page re-sorts inside
+/// the script that takes the first identity, and the count of changes was read in that same script, before the observer had been told:
+/// the new row went out under the old count and passed for the row that was shown. It took the clicked row to be the one recorded first,
+/// which the order of up to 24 calls at once decides. Here the page re-sorts exactly when the clicked row is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn c151_a_resort_in_the_middle_of_recording_the_clicked_row_is_noticed() {
+    let Some((_b, p)) = browser().await else { return };
+    let rows: String = ["Ada", "Bob", "Cleo", "Dora", "Eve"]
+        .iter()
+        .map(|c| format!("<li><span class=r>Customer {c}</span> <button onclick=\"window.hit=(window.hit||'')+this.closest('li').textContent.trim()+';'\">Archive</button></li>"))
+        .collect();
+    let hook = format!(
+        "<script>const f=Element.prototype.matches;let on=true;Element.prototype.matches=function(s){{const li=this.closest('li');if(on&&s.includes('role=status')&&li&&li.textContent.includes('Bob')){{on=false;{REVERSE}}}return f.call(this,s)}}</script>"
+    );
+    let (base, _) = serve(vec![("/p", page("T", &format!("{}<ul>{rows}</ul>{hook}", filler(4))))]).await;
+    for m in MODES {
+        p.navigate("about:blank").await.unwrap();
+        let u = format!("{base}/p");
+        // the reply takes a while: the rows are recorded beside it
+        let llm = Arc::new(Thinking::new(p.clone(), 1, "1", move |r: &ChatRequest, n| match n {
+            0 => go(&u),
+            1 => click(control_after(r, "Customer Bob").unwrap()),
+            _ => done(),
+        }));
+        let g = Guard::new(GuardConfig::default(), Box::new(|_| true));
+        let r = Agent::new(p.clone(), llm, cfg(m), g).run("t").await;
+        assert!(steps(&r)[1].contains("was not run"), "{}: {:?}", m.0, steps(&r));
+        assert_eq!(hits(&p).await, "", "{}: {:?}", m.0, steps(&r));
+    }
+}

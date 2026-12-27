@@ -309,8 +309,10 @@ impl std::fmt::Debug for Page {
     }
 }
 
-/// Runs in every document: remembers when anything in it last changed.
-const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now(), n: 0 }; window.__ibosQuiet = q; new MutationObserver(() => { q.last = performance.now(); q.n++; }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
+/// Runs in every document: remembers when anything in it last changed. `count()` is how often, with the changes that the observer has
+/// not been told of yet (it is told at the end of the script that makes them): without those, a script that changes the page and reads
+/// it afterwards would see the new page under the old count (C151).
+const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now(), n: 0 }; window.__ibosQuiet = q; const add = () => { q.last = performance.now(); q.n++; }; const o = new MutationObserver(add); q.count = () => { if (o.takeRecords().length) add(); return q.n; }; o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
 
 /// The most characters of a dialog's message that are kept.
 const MAX_DIALOG: usize = 8000;
@@ -689,7 +691,7 @@ impl Page {
 
     /// How often the document has changed since it was opened, -1 if that is not known.
     async fn changes(&self) -> i64 {
-        let n = self.evaluate("window.__ibosQuiet ? window.__ibosQuiet.n : -1").await;
+        let n = self.evaluate("window.__ibosQuiet ? window.__ibosQuiet.count() : -1").await;
         n.ok().and_then(|v| v.as_i64()).unwrap_or(-1)
     }
 
@@ -863,7 +865,7 @@ impl Page {
             else if (near) row = exact(near).concat(nearBeside);
             else row = bestAt ? exact(bestAt, true) : exact(el, true).concat(beside(el, false, true));
             // changes inside a shadow tree, or of a document in a frame, are not in the count of the page
-            const q = window.__ibosQuiet, c = q && window === window.top && el.getRootNode() === document ? q.n : -1;
+            const q = window.__ibosQuiet, c = q && window === window.top && el.getRootNode() === document ? q.count() : -1;
             return JSON.stringify({ t: best ? [...best.t] : [], v: best ? [...best.v] : [], n: best ? [...best.n] : [], c, r: row, l: !!(group || near) });
         }";
         let Some((role, name, disabled)) = self.partial_ax(backend_id).await? else { return Ok(None) };
