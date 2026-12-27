@@ -319,3 +319,27 @@ async fn c122_text_of_a_dialog_or_a_failed_select_writes_no_line_of_the_log() {
         }
     }
 }
+
+#[path = "../examples/perf/names.rs"]
+mod names;
+
+/// C123: the benchmark's `--check-actions` compares what a reply acts on (role and name of the line), so that clicking another
+/// product passes no longer. The old comparison turned `click 12` and `click 13` into the same `click #`.
+#[test]
+fn c123_the_action_check_tells_two_products_apart() {
+    let compact = "page: u | T\n12 btn Add Red shoes\n13 btn Add Blue hat\n14 chk Tick [checked]\n";
+    let default = "page: u | T\n[12]<btn> Add Red shoes\n[13]<btn> Add Blue hat\n";
+    for tail in [compact, default] {
+        let a = names::target_lines(tail, r#"{"a":"click","h":12}"#);
+        let b = names::target_lines(tail, r#"{"a":"click","h":13}"#);
+        assert_eq!(a, ["click btn Add Red shoes"]);
+        assert_ne!(a, b, "another product is other work");
+    }
+    // several actions in one reply, one that names no handle, and a handle the prompt does not show
+    let both =
+        names::target_lines(compact, r#"[{"a":"click","h":14},{"a":"scroll","d":"down"},{"a":"type","h":99,"t":"x"}]"#);
+    assert_eq!(both, ["click chk Tick [checked]", "type ?"]);
+    // a later line with the same handle (a change written into the log) is the one the model chose from
+    let log = "12 btn Add Red shoes\n@=\n12 btn Add Green shoes\n";
+    assert_eq!(names::target_lines(log, r#"{"a":"click","h":12}"#), ["click btn Add Green shoes"]);
+}

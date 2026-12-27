@@ -12,6 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines, clippy::print_stdout, clippy::print_stderr)]
 #![allow(unreachable_pub, missing_docs)]
 
+mod names;
 mod script;
 
 use std::collections::BTreeMap;
@@ -103,6 +104,8 @@ struct TaskResult {
     logs: Vec<Vec<(Vec<String>, usize)>>,
     /// the actions of every run with the handle numbers masked, to compare designs on equal work
     actions: Vec<Vec<String>>,
+    /// what every run acted on, by verb, role and name (`click btn Buy`), in order
+    targets: Vec<Vec<String>>,
     /// the handles clicked by every run, unmasked
     clicks: Vec<Vec<u32>>,
     /// total input tokens of each run
@@ -249,6 +252,13 @@ async fn main() {
                     std::process::exit(3);
                 }
             }
+            // the same verbs are not the same work: the same things must have been clicked, typed into and selected
+            for (a, b) in r.targets.iter().zip(&other.targets) {
+                if a != b {
+                    eprintln!("TARGETS DIFFER in {}:\n  log:       {a:?}\n  stateless: {b:?}", task.name);
+                    std::process::exit(3);
+                }
+            }
             // `inbox` ticks eight different boxes
             if task.name == "inbox" && args.mode == Mode::Single {
                 for c in &r.clicks {
@@ -367,7 +377,13 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
         let script = task.script.clone();
         let (u2, mode, syntax, skip) = (url.clone(), args.mode, args.syntax, usize::from(args.direct));
         let state = Arc::new(std::sync::Mutex::new(script::State));
-        let llm = Arc::new(FnLlm::new(move |req, n| script(req, n + skip, &u2, mode, syntax, &state)));
+        let named = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let named2 = Arc::clone(&named);
+        let llm = Arc::new(FnLlm::new(move |req, n| {
+            let reply = script(req, n + skip, &u2, mode, syntax, &state);
+            named2.lock().unwrap().extend(names::target_lines(&req.prompt.tail, &reply));
+            reply
+        }));
         let cfg = AgentConfig {
             model: "bench".into(),
             compact_view: args.compact,
@@ -392,6 +408,7 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
         }
         res.steps.push(report.steps.len());
         res.actions.push(report.steps.iter().map(|s| mask_handle(&s.action)).collect());
+        res.targets.push(std::mem::take(&mut *named.lock().unwrap()));
         res.clicks.push(
             report.steps.iter().filter_map(|s| s.action.strip_prefix("click ").and_then(|h| h.parse().ok())).collect(),
         );
