@@ -1,0 +1,48 @@
+{
+  "tasks": {
+    "article": {
+      "calls": 5,
+      "input_tokens": 3698
+    },
+    "dash": {
+      "calls": 5,
+      "input_tokens": 5158
+    },
+    "form_batch": {
+      "calls": 3,
+      "input_tokens": 1348
+    },
+    "form_single": {
+      "calls": 5,
+      "input_tokens": 2377
+    },
+    "inbox": {
+      "calls": 11,
+      "input_tokens": 25680
+    },
+    "login": {
+      "calls": 3,
+      "input_tokens": 1173
+    },
+    "news": {
+      "calls": 8,
+      "input_tokens": 7069
+    },
+    "products": {
+      "calls": 3,
+      "input_tokens": 1772
+    },
+    "rustdoc": {
+      "calls": 6,
+      "input_tokens": 4734
+    },
+    "shop": {
+      "calls": 10,
+      "input_tokens": 18161
+    }
+  },
+  "total": {
+    "calls": 59,
+    "input_tokens": 71170
+  }
+}

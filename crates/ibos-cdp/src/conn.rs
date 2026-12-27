@@ -59,6 +59,18 @@ pub struct Conn {
     closed: Arc<AtomicBool>,
     timeout: Duration,
     tasks: Vec<JoinHandle<()>>,
+    /// Per-method call counts, time and reply bytes; recorded only after [`Conn::set_profiling`]. Method names and sizes only,
+    /// never parameters or results.
+    profile: AtomicBool,
+    stats: Mutex<std::collections::BTreeMap<String, CallStat>>,
+}
+
+/// What the connection spent on one DevTools method (see [`Conn::set_profiling`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallStat {
+    pub calls: u64,
+    pub micros: u64,
+    pub bytes: u64,
 }
 
 impl std::fmt::Debug for Conn {
@@ -203,7 +215,17 @@ impl Conn {
                 let _ = waiter.send(Err(CdpError::Closed)); // the connection is gone: nobody waits forever
             }
         }));
-        Self { tx, pending, next_id: AtomicU64::new(1), events, closed, timeout, tasks }
+        Self {
+            tx,
+            pending,
+            next_id: AtomicU64::new(1),
+            events,
+            closed,
+            timeout,
+            tasks,
+            profile: AtomicBool::new(false),
+            stats: Mutex::default(),
+        }
     }
 
     /// Subscribe to events. A slow subscriber loses old events rather than growing memory.
@@ -222,6 +244,35 @@ impl Conn {
     }
 
     pub async fn call_raw_with(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Box<RawValue>, CdpError> {
+        let started = self.profile.load(Ordering::Relaxed).then(std::time::Instant::now);
+        let r = self.call_raw_inner(method, params, session, timeout).await;
+        if let Some(t0) = started {
+            let mut stats = lock(&self.stats);
+            let e = stats.entry(method.to_owned()).or_default();
+            e.calls += 1;
+            e.micros += u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            e.bytes += r.as_ref().map_or(0, |v| v.get().len() as u64);
+        }
+        r
+    }
+
+    /// Start or stop recording per-method statistics (off by default).
+    pub fn set_profiling(&self, on: bool) {
+        self.profile.store(on, Ordering::Relaxed);
+    }
+
+    /// The statistics recorded so far, which are cleared.
+    pub fn take_stats(&self) -> std::collections::BTreeMap<String, CallStat> {
+        std::mem::take(&mut *lock(&self.stats))
+    }
+
+    async fn call_raw_inner(
         &self,
         method: &str,
         params: Value,

@@ -11,6 +11,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The benchmark harness (`examples/perf`): exact token counts. Off by default; adds nothing to the shipped binary.
+bench = ["ibos-ctx/openai-tokenizer"]
+
+[[example]]
+name = "perf"
+path = "examples/perf/main.rs"
+required-features = ["bench"]
+
 [dependencies]
 ibos-cdp.workspace = true
 ibos-ctx.workspace = true

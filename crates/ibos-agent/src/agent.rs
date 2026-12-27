@@ -88,6 +88,22 @@ pub enum StopReason {
     BrowserError(String),
 }
 
+/// Time spent in each part of a step, in microseconds. Durations only: nothing about the page or the model's text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phases {
+    pub observe_us: u64,
+    pub distil_us: u64,
+    pub redact_us: u64,
+    pub prompt_us: u64,
+    pub act_us: u64,
+    /// The part of `act_us` spent waiting for the page to settle.
+    pub wait_us: u64,
+}
+
+fn micros(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 #[derive(Debug, Clone)]
 pub struct StepLog {
     pub n: u32,
@@ -99,6 +115,7 @@ pub struct StepLog {
     pub tail_tokens: usize,
     pub observation_was_delta: bool,
     pub usage: Usage,
+    pub phases: Phases,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +135,8 @@ pub struct Agent {
     cfg: AgentConfig,
     /// Private data the model may *name* (`{{private:label}}`) but never sees.
     vault: Option<Arc<std::sync::Mutex<ibos_vault::Vault>>>,
+    /// Microseconds spent waiting for the page to settle since the step began.
+    wait_us: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Agent {
@@ -158,7 +177,7 @@ fn report(
 impl Agent {
     /// `guard` decides which actions need approval; with no one to ask use [`Guard::deny_risky`].
     pub fn new(page: Page, llm: Arc<dyn Llm>, cfg: AgentConfig, guard: Guard) -> Self {
-        Self { page, llm, guard, cfg, vault: None }
+        Self { page, llm, guard, cfg, vault: None, wait_us: std::sync::atomic::AtomicU64::new(0) }
     }
 
     /// Let the model type saved private values by name. It is told which labels exist (never the values); each value is typed
@@ -190,8 +209,10 @@ impl Agent {
     }
 
     async fn settle(&self) {
+        let t0 = std::time::Instant::now();
         let _ = self.page.wait_ready(Duration::from_secs(3)).await;
         tokio::time::sleep(self.cfg.settle).await;
+        self.wait_us.fetch_add(micros(t0), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Run `task` to completion, a stop condition, or the step limit.
@@ -227,6 +248,9 @@ impl Agent {
 
         for n in 1..=self.cfg.max_steps {
             arena.reset();
+            let mut phases = Phases::default();
+            self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
+            let t = std::time::Instant::now();
             let obs = match self.page.observe_raw().await {
                 Ok(o) => o,
                 Err(e) => {
@@ -240,12 +264,16 @@ impl Agent {
                     );
                 }
             };
+            phases.observe_us = micros(t);
+            let t = std::time::Instant::now();
             let mut d = match Self::distil(&obs, &arena, &self.cfg.distill) {
                 Ok(d) => d,
                 Err(e) => {
                     return report(steps, ctx.usage().clone(), &self.guard, StopReason::BrowserError(e), "", false);
                 }
             };
+            phases.distil_us = micros(t);
+            let t = std::time::Instant::now();
             if let Some(v) = &self.vault {
                 let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 d.snapshot.title = v.redact_scoped(&d.snapshot.title, &used_labels);
@@ -261,6 +289,7 @@ impl Agent {
                     }
                 }
             }
+            phases.redact_us = micros(t);
             if obs.url != last_url {
                 shown.clear();
                 last_url.clone_from(&obs.url);
@@ -282,7 +311,9 @@ impl Agent {
                 (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
                 (a, b) => a.or(b),
             };
+            let t = std::time::Instant::now();
             let built = ctx.next(StepInputs { task, snapshot: d.snapshot, note: note_now });
+            phases.prompt_us = micros(t);
             if built.plan.stop {
                 return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
             }
@@ -334,6 +365,7 @@ impl Agent {
                             tail_tokens: built.tail_tokens,
                             observation_was_delta: built.observation_was_delta,
                             usage: resp.usage,
+                            phases,
                         };
                         ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
                         self.push_step(&mut steps, log);
@@ -360,6 +392,7 @@ impl Agent {
                 tail_tokens: built.tail_tokens,
                 observation_was_delta: built.observation_was_delta,
                 usage,
+                phases,
             };
             log.action = action.describe();
 
@@ -391,7 +424,10 @@ impl Agent {
                             break 'allow reason;
                         }
                     };
+                    let t_act = std::time::Instant::now();
                     let outcome = self.execute(&prepared.action, &obs, &mut note, &arena).await;
+                    log.phases.act_us = micros(t_act);
+                    log.phases.wait_us = self.wait_us.load(std::sync::atomic::Ordering::Relaxed);
                     if let Action::Type { t, .. } | Action::Select { t, .. } = &mut prepared.action {
                         zeroize::Zeroize::zeroize(t); // the real value is wiped as soon as it has been typed
                     }

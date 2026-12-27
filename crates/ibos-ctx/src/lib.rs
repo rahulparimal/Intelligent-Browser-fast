@@ -23,4 +23,6 @@ pub use engine::{Built, ContextConfig, ContextEngine, StepInputs};
 pub use governor::{Governor, Level};
 pub use observe::{Elem, Observation, Page, Snapshot};
 pub use prompt::Prompt;
+#[cfg(feature = "openai-tokenizer")]
+pub use tokens::OpenAiTokenizer;
 pub use tokens::{ApproxTokenizer, Tokenizer};

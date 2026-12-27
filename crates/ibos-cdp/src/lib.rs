@@ -13,6 +13,6 @@ mod page;
 
 pub use browser::{Browser, LaunchOptions, Transport};
 pub use chrome::{find_browser, parse_devtools_url};
-pub use conn::{Conn, Event};
+pub use conn::{CallStat, Conn, Event};
 pub use error::CdpError;
 pub use page::{Page, RawObservation, RequestFilter, Viewport};

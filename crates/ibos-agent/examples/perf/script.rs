@@ -1,0 +1,224 @@
+//! The ten scripted tasks. A scripted "model" reads handles from the prompt it was given, in either page syntax.
+
+use std::sync::{Arc, Mutex};
+
+use ibos_llm::ChatRequest;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One action per reply (59 calls on the old design).
+    Single,
+    /// Batches where the page allows it.
+    Batch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Syntax {
+    Json,
+    Line,
+}
+
+pub enum A {
+    Go(String),
+    Click(u32),
+    Type(u32, String),
+    Scroll,
+    ScrollUp,
+    More(u32, String, usize),
+    Done(String),
+}
+
+impl A {
+    fn json(&self) -> Value {
+        match self {
+            Self::Go(u) => json!({"a": "go", "url": u}),
+            Self::Click(h) => json!({"a": "click", "h": h}),
+            Self::Type(h, t) => json!({"a": "type", "h": h, "t": t}),
+            Self::Scroll => json!({"a": "scroll", "d": "down"}),
+            Self::ScrollUp => json!({"a": "scroll", "d": "up"}),
+            Self::More(h, q, n) => json!({"a": "more", "h": h, "q": q, "n": n}),
+            Self::Done(t) => json!({"a": "done", "t": t, "ok": true}),
+        }
+    }
+
+    fn line(&self) -> String {
+        match self {
+            Self::Go(u) => format!("go {u}"),
+            Self::Click(h) => format!("click {h}"),
+            Self::Type(h, t) => format!("type {h} {t}"),
+            Self::Scroll => "scroll down".into(),
+            Self::ScrollUp => "scroll up".into(),
+            Self::More(h, q, n) => format!("more {h} q={q} n={n}"),
+            Self::Done(t) => format!("done ok {t}"),
+        }
+    }
+}
+
+fn reply(actions: &[A], syntax: Syntax) -> String {
+    match (syntax, actions) {
+        (Syntax::Json, [a]) => a.json().to_string(),
+        (Syntax::Json, many) => Value::Array(many.iter().map(A::json).collect()).to_string(),
+        (Syntax::Line, many) => many.iter().map(A::line).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// `(handle, role, text)` of every element line of the prompt's tail, in the old (`[12]<btn> text`) or the compact
+/// (`12 btn text`) syntax.
+pub fn view(req: &ChatRequest) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    for l in req.prompt.tail.lines() {
+        if let Some(rest) = l.strip_prefix('[')
+            && let Some((h, rest)) = rest.split_once("]<")
+            && let (Ok(h), Some((r, t))) = (h.parse(), rest.split_once("> "))
+        {
+            out.push((h, r.to_owned(), t.to_owned()));
+        } else if let Some((h, rest)) = l.split_once(' ')
+            && let Ok(h) = h.parse::<u32>()
+            && let Some((r, t)) = rest.split_once(' ')
+        {
+            out.push((h, r.to_owned(), t.to_owned()));
+        }
+    }
+    out
+}
+
+fn find(req: &ChatRequest, role: &str, needle: &str) -> Option<u32> {
+    view(req).into_iter().find(|(_, r, t)| r == role && t.contains(needle)).map(|(h, _, _)| h)
+}
+
+#[derive(Default)]
+pub struct State;
+
+type PlainScript = fn(&ChatRequest, usize, &str, Mode, Syntax, &Arc<Mutex<State>>) -> String;
+
+pub type ScriptFn = Arc<dyn Fn(&ChatRequest, usize, &str, Mode, Syntax, &Arc<Mutex<State>>) -> String + Send + Sync>;
+
+pub struct Task {
+    pub name: &'static str,
+    pub path: &'static str,
+    pub script: ScriptFn,
+}
+
+fn fail(syntax: Syntax) -> String {
+    reply(&[A::Done("the scripted model could not find its target".into())], syntax)
+        .replace("\"ok\":true", "\"ok\":false")
+}
+
+macro_rules! need {
+    ($e:expr, $s:expr) => {
+        match $e {
+            Some(v) => v,
+            None => return fail($s),
+        }
+    };
+}
+
+fn done(syntax: Syntax) -> String {
+    reply(&[A::Done("done".into())], syntax)
+}
+
+/// The first element with `role` whose text contains `needle`, or a scroll when it is not on the page (so the number of steps
+/// does not depend on what the viewport happens to show).
+fn click_or_scroll(req: &ChatRequest, role: &str, needle: &str) -> A {
+    find(req, role, needle).map_or(A::Scroll, A::Click)
+}
+
+fn nth_or_scroll(req: &ChatRequest, role: &str, needle: &str, nth: usize) -> A {
+    view(req)
+        .into_iter()
+        .filter(|(_, r, t)| r == role && t.contains(needle))
+        .nth(nth)
+        .map_or(A::Scroll, |v| A::Click(v.0))
+}
+
+pub fn tasks() -> Vec<Task> {
+    let t = |name, path, f: PlainScript| Task { name, path, script: Arc::new(f) };
+    let scrolls = |n: usize, k: usize, url: &str, s: Syntax| match n {
+        0 => reply(&[A::Go(url.into())], s),
+        n if n <= k => reply(&[A::Scroll], s),
+        _ => done(s),
+    };
+    let _ = scrolls;
+    vec![
+        t("login", "/login.html", |req, n, url, _m, s, _| match n {
+            0 => reply(&[A::Go(url.into())], s),
+            1 => reply(&[A::Type(need!(find(req, "input", "Email"), s), "me@x.com".into())], s),
+            _ => done(s),
+        }),
+        t("form_single", "/form.html", |req, n, url, m, s, _| match n {
+            0 => reply(&[A::Go(url.into())], s),
+            1 if m == Mode::Batch => reply(&form_fields(req), s),
+            1..=3 if m == Mode::Single => reply(&form_fields(req)[n - 1..n], s),
+            _ => done(s),
+        }),
+        t("form_batch", "/form.html", |req, n, url, _m, s, _| match n {
+            0 => reply(&[A::Go(url.into())], s),
+            1 => reply(&form_fields(req), s),
+            _ => done(s),
+        }),
+        t("products", "/products.html", |req, n, url, _m, s, _| match n {
+            0 => reply(&[A::Go(url.into())], s),
+            1 => reply(&[A::More(need!(find(req, "+", "more"), s), "model 50".into(), 25)], s),
+            _ => done(s),
+        }),
+        t("shop", "/shop.html", |req, n, url, _m, s, _| match n {
+            0 => reply(&[A::Go(url.into())], s),
+            1 => reply(&[A::Type(need!(find(req, "input", "Search"), s), "steel kettle".into())], s),
+            2 => reply(&[click_or_scroll(req, "btn", "Search")], s),
+            3..=5 => reply(&[A::Scroll], s),
+            6 | 7 => reply(&[nth_or_scroll(req, "btn", "Add to cart", n - 6)], s),
+            8 => reply(&[A::ScrollUp], s),
+            _ => done(s),
+        }),
+        t("inbox", "/inbox.html", |req, n, url, m, s, _| {
+            let ids = || -> Vec<u32> {
+                let mut ids: Vec<u32> = Vec::new();
+                for (h, r, t) in view(req) {
+                    if r == "chk" && t.contains("Invoice") && !ids.contains(&h) {
+                        ids.push(h);
+                    }
+                }
+                ids.truncate(8);
+                ids
+            };
+            match n {
+                0 => reply(&[A::Go(url.into())], s),
+                1 if m == Mode::Batch => reply(&ids().into_iter().map(A::Click).collect::<Vec<_>>(), s),
+                1..=8 if m == Mode::Single => {
+                    // a checked box stays listed, so the next one still unchecked is the one to click
+                    let all: Vec<u32> = view(req)
+                        .into_iter()
+                        .filter(|v| v.1 == "chk" && v.2.contains("Invoice") && !v.2.contains("[checked]"))
+                        .map(|v| v.0)
+                        .collect();
+                    reply(&[A::Click(need!(all.first().copied(), s))], s)
+                }
+                2 if m == Mode::Batch => reply(&[A::Click(need!(find(req, "btn", "Archive"), s))], s),
+                9 if m == Mode::Single => reply(&[A::Click(need!(find(req, "btn", "Archive"), s))], s),
+                _ => done(s),
+            }
+        }),
+        t("news", "/news.html", |_r, n, url, _m, s, _| scroll_task(n, 6, url, s)),
+        t("dash", "/dash.html", |_r, n, url, _m, s, _| scroll_task(n, 3, url, s)),
+        t("article", "/article.html", |_r, n, url, _m, s, _| scroll_task(n, 3, url, s)),
+        t("rustdoc", "/rustdoc.html", |_r, n, url, _m, s, _| scroll_task(n, 4, url, s)),
+    ]
+}
+
+fn scroll_task(n: usize, k: usize, url: &str, s: Syntax) -> String {
+    match n {
+        0 => reply(&[A::Go(url.into())], s),
+        n if n <= k => reply(&[A::Scroll], s),
+        _ => done(s),
+    }
+}
+
+fn form_fields(req: &ChatRequest) -> Vec<A> {
+    let get = |role: &str, needle: &str| find(req, role, needle).unwrap_or(0);
+    vec![
+        A::Type(get("input", "Full name"), "Ada Lovel".into()),
+        A::Type(get("input", "Email"), "ada@x.org".into()),
+        A::Type(get("input", "Cover letter"), "Hello you".into()),
+    ]
+}
