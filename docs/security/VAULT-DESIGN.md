@@ -86,7 +86,7 @@ All text bound for the model, the audit log, the step log, the progress output o
   as `\uXXXX`, in full-width letters, as base64 (alone, with a `user:` in front, standard or URL-safe), as hexadecimal;
 - a card number with spaces, dashes or dots; a date in the usual orders, with a two-digit year, with English, German, French,
   Spanish, Italian or Dutch month names; a two-word name the other way round (`Canaryson, Ada`);
-- in pieces: over neighbouring elements, over several dialogs of one run, and (for a sensitive value of 10 or more characters)
+- in pieces: over neighbouring elements, over several dialogs of one run (see C149 below), and (for a sensitive value of 10 or more characters)
   as either half, which finds a value that a page splits over a title and a heading, two fields, or two paragraphs with a button
   between them. A number of fewer than 8 digits is found only as typed, so a saved PIN does not empty the page numbers `1 2 3 4 5 6`.
 
@@ -95,6 +95,11 @@ All text bound for the model, the audit log, the step log, the progress output o
   lines, a counter, words before the piece). If they do, and a log that starts again from the page as it is now would not hold the
   value (or only in more pieces), the log starts again. A piece counts if it is 3 characters or longer and made of whole words, or a
   whole line of any length, or 6 characters or longer anywhere; the pieces of a number must have 3 digits on average.
+
+The history keeps what every dialog of a run said, so every prompt holds it. A dialog that would complete a saved value from pieces in
+earlier ones, also with words around them (`alert('Part 1: S3cr3t')`), is not told: a note stands in its place, in the logs too. If a
+value becomes private only after its pieces were told (it is saved, or its label is used), what the dialogs said is taken out of the
+history (C149). Pieces of which some are in dialogs and the others on the page itself are not looked for together.
 
 What this does **not** cover: pieces of 1 or 2 characters with words on the same line (`Part 1: S3`); pieces of 3 to 5 characters inside
 a word; pieces in another encoding or reversed, unless they follow each other directly; the pieces of a number of fewer than 8 digits;

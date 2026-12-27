@@ -74,6 +74,8 @@ pub(crate) struct Redaction {
     /// The same for every saved value, used or not.
     all: Mutex<Option<Cached>>,
     recent: Mutex<VecDeque<String>>,
+    /// Every message of a dialog that the model was told of in this run: the history holds them all, so every prompt does (C149).
+    told: Mutex<Vec<String>>,
     /// Unit tests: the places that still clean; `None` is all of them.
     #[cfg(test)]
     pub(crate) only: Option<Vec<Layer>>,
@@ -148,7 +150,8 @@ impl Redaction {
 
     /// Several messages of one source, cleaned as one text together with the messages that came before them in this run: a value
     /// that is cut in two (`alert(first half); alert(second half)`) is found, and the part in each message is replaced. The
-    /// result is cut to `max` characters each, afterwards. `logs` selects [`for_log`](Self::for_log)'s rules.
+    /// result is cut to `max` characters each, afterwards. A message that would complete a value whose other pieces stand in earlier
+    /// ones, with words around them (`Part 1: S3cr3t`), is withheld (C149): the history keeps them all. `logs` selects [`for_log`](Self::for_log)'s rules.
     pub(crate) fn pieces(
         &self,
         layer: Layer,
@@ -164,8 +167,16 @@ impl Redaction {
         let mut all: Vec<String> = recent.iter().cloned().collect();
         all.extend(new.iter().cloned());
         redact_pieces(&r, &mut all);
-        let out = all.split_off(before).into_iter().map(|s| cut(r.apply(&s), max)).collect();
+        let mut out: Vec<String> = all.split_off(before).into_iter().map(|s| r.apply(&s)).collect();
         if !logs {
+            let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+            for s in &mut out {
+                if r.easier_to_put_together(told.iter().map(String::as_str).chain([s.as_str()]), []) {
+                    WITHHELD.clone_into(s);
+                } else if !told.contains(s) {
+                    told.push(s.clone());
+                }
+            }
             for s in new {
                 recent.push_back(s.clone());
             }
@@ -173,8 +184,32 @@ impl Redaction {
                 recent.pop_front();
             }
         }
-        out
+        out.into_iter().map(|s| cut(s, max)).collect()
     }
+
+    /// Can a value that is private *now* (it was saved, or its label used, since) be put together from the dialogs the model was told
+    /// of? Then they are forgotten here, and the caller takes them out of the history with [`without_dialogs`].
+    pub(crate) fn dialogs_spell_a_value(&self, used: &HashSet<String>) -> bool {
+        let Some(r) = self.scoped(Layer::Dialogs, used) else { return false };
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = r.easier_to_put_together(told.iter().map(String::as_str), []);
+        if found {
+            told.clear();
+        }
+        found
+    }
+}
+
+/// What stands for the message of a dialog that would complete a saved value.
+const WITHHELD: &str = "[not shown: together with the dialogs before it, it spells a private value]";
+
+/// How the note about dialogs starts in the outcome of a step.
+pub(crate) const DIALOG_NOTE: &str = "(a dialog appeared: ";
+
+/// A line of the history without what its dialogs said.
+pub(crate) fn without_dialogs(line: &str) -> String {
+    line.find(DIALOG_NOTE)
+        .map_or_else(|| line.to_owned(), |i| format!("{}(a dialog appeared; what it said is not shown)", &line[..i]))
 }
 
 /// `text` cut to `max` characters, with `...` where it was cut.

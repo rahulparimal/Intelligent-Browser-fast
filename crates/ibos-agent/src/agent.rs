@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::action::{Action, Dir, parse_actions};
 use crate::guard::{Guard, GuardConfig, Verdict};
 use crate::prompt::{SYSTEM_PROMPT, SYSTEM_PROMPT_SHORT};
-use crate::redact::{Layer, Redaction, redact_pieces};
+use crate::redact::{DIALOG_NOTE, Layer, Redaction, redact_pieces, without_dialogs};
 
 /// What a `more` action asks for.
 #[derive(Debug, Clone, Copy)]
@@ -701,6 +701,17 @@ impl Agent {
         }
     }
 
+    /// Clean the lines of the history again, after a value became private, and start the log again. If the dialogs in it, taken together,
+    /// spell the value, what they said is taken out (C149); returns whether that is so.
+    fn clean_history(&self, ctx: &mut ContextEngine, used: &std::collections::HashSet<String>) -> bool {
+        let spelt = self.red.dialogs_spell_a_value(used);
+        ctx.redact_history(&|t| {
+            let t = self.redact(Layer::History, t, used);
+            if spelt { without_dialogs(&t) } else { t }
+        });
+        spelt
+    }
+
     /// ` (a dialog appeared: alert: ...; alerts are accepted, other dialogs declined)` for the dialogs that opened since the last
     /// call, or nothing. The messages are whole until they have been cleaned (together: a value can be cut over two alerts), and
     /// are cut only afterwards.
@@ -714,7 +725,7 @@ impl Agent {
         // no line break survives: the text of a dialog is one line of the note, never lines of the prompt
         let listed: Vec<String> =
             events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {}", one_line(&m))).collect();
-        format!(" (a dialog appeared: {}; alerts are accepted, other dialogs declined)", listed.join(" | "))
+        format!(" {DIALOG_NOTE}{}; alerts are accepted, other dialogs declined)", listed.join(" | "))
     }
 
     /// Run the task the user `typed` to completion, a stop condition, or the step limit.
@@ -851,8 +862,11 @@ impl Agent {
                 seen_edits = edits;
                 // C131: the task is in every request
                 task = self.red.for_prompt(Layer::Task, typed, &std::collections::HashSet::new(), None);
-                ctx.redact_history(&|t| self.redact(Layer::History, t, &used_labels));
+                let spelt = self.clean_history(&mut ctx, &used_labels);
                 if let Some(n) = note.as_mut() {
+                    if spelt {
+                        *n = without_dialogs(n);
+                    }
                     *n = self.redact(Layer::Note, n, &used_labels);
                 }
                 for v in shown.values_mut() {
@@ -1309,7 +1323,7 @@ impl Agent {
                         if used_labels.len() > before {
                             // a value that is now redacted may sit in an earlier line of the history or block of the log:
                             // rewrite the lines and start the log again
-                            ctx.redact_history(&|t| self.redact(Layer::History, t, &used_labels));
+                            self.clean_history(&mut ctx, &used_labels);
                         }
                     }
                     // Whatever the step produced (the page title after a `go`, the list `more` returned, the text of a dialog, an error that

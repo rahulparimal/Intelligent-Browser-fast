@@ -390,3 +390,57 @@ async fn c138_a_store_that_cannot_be_read_any_more_ends_the_run() {
         assert_eq!(llm.requests().len(), 2, "{}", m.0);
     }
 }
+
+/// C149: a page tells the saved password in pieces, one per dialog, with words before each: no request, and no audit log, holds every
+/// piece. Dialogs that spell nothing are told as before. The same when the value is saved only after the dialogs were shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn c149_pieces_of_a_value_in_dialogs_with_words_before_them_are_not_all_told() {
+    let Some((_b, p)) = browser().await else { return };
+    let body = format!(
+        "{}<button onclick=\"window.i=(window.i||0)+1;alert('Part '+i+': '+P[i-1])\">Go on</button><script>P=['S3cr3t','&Canar','y 4471','thank you']</script>",
+        filler(12)
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    let pieces = ["S3cr3t", "&Canar", "y 4471"];
+    for m in MODES {
+        for late in [false, true] {
+            p.navigate("about:blank").await.unwrap();
+            let d = tempfile::tempdir().unwrap();
+            let v = if late {
+                let light = ibos_vault::KdfParams::light();
+                Arc::new(Mutex::new(ibos_vault::Vault::create(&d.path().join("p.vault"), "x", light).unwrap()))
+            } else {
+                vault(d.path())
+            };
+            let (u, audit, v2) = (format!("{base}/p"), d.path().join("a.jsonl"), v.clone());
+            let llm = Arc::new(ibos_llm::FnLlm::new(move |r: &ChatRequest, n| match n {
+                0 => go(&u),
+                1..=4 => click(h(r, "btn", "Go on")),
+                5 if late => {
+                    v2.lock().unwrap().set("password", PW, &["127.0.0.1"], true).unwrap();
+                    json_scroll()
+                }
+                _ => done(),
+            }));
+            let g =
+                Guard::new(GuardConfig { audit_path: Some(audit.clone()), ..Default::default() }, Box::new(|_| true));
+            let r = Agent::new(p.clone(), llm.clone(), cfg(m), g).with_vault(v).run("t").await;
+            let q: Vec<String> = llm.requests().iter().map(|r| r.prompt.flatten()).collect();
+            let all = |s: &String| pieces.iter().all(|x| s.contains(x));
+            assert_eq!(q.len(), if late { 7 } else { 6 }, "{}: {:?}", m.0, steps(&r));
+            if late {
+                assert!(all(&q[5]), "{}: the script shows them", m.0);
+                assert!(!all(&q[6]), "{}: the value is private now:\n{}", m.0, q[6]);
+            } else {
+                let bad: Vec<usize> = (0..q.len()).filter(|&i| all(&q[i])).collect();
+                assert!(bad.is_empty(), "{}: every piece in {bad:?}:\n{}", m.0, q[bad[0]]);
+                assert!(!all(&std::fs::read_to_string(&audit).unwrap()), "{}: every piece in the audit log", m.0);
+                assert!(q[5].contains("Part 4: thank you"), "{}: other dialogs are told:\n{}", m.0, q[5]);
+            }
+        }
+    }
+}
+
+fn json_scroll() -> String {
+    r#"{"a":"scroll","d":"down"}"#.into()
+}
