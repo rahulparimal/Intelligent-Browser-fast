@@ -237,10 +237,37 @@ pub fn doc_rows(s: &Snapshot) -> Vec<ViewRow> {
     rows_of(&s.elems, true)
 }
 
-/// The first and the last handle of `rows` that are on screen: the part of the cumulative page the model is looking at.
-pub fn on_screen(s: &Snapshot, rows: &[ViewRow]) -> Option<(u32, u32)> {
-    let on = |r: &&ViewRow| r.key.is_some_and(|k| s.elems.get(&k).is_some_and(|e| !e.off));
-    Some((rows.iter().find(on)?.key?, rows.iter().rev().find(on)?.key?))
+/// The parts of `rows` that are on screen, as `(first handle, last handle)` of each run of lines that are on screen without a line
+/// that is not between them. A sticky header and a fixed footer are on screen on every scroll: they make a run of their own, and
+/// the lines between them that scrolled away are not in any run.
+pub fn on_screen(s: &Snapshot, rows: &[ViewRow]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut run: Option<(u32, u32)> = None;
+    for k in rows.iter().filter_map(|r| r.key) {
+        if s.elems.get(&k).is_some_and(|e| !e.off) {
+            run = Some(run.map_or((k, k), |(a, _)| (a, k)));
+        } else if let Some(done) = run.take() {
+            out.push(done);
+        }
+    }
+    out.extend(run);
+    out
+}
+
+/// The most runs of `on screen:` that a block writes out; the others are counted.
+const MAX_RUNS: usize = 12;
+
+/// `9, 76..112, 132`: what the `on screen:` line says (`no handles` if none).
+pub fn write_ranges(ranges: &[(u32, u32)]) -> String {
+    if ranges.is_empty() {
+        return "no handles".to_owned();
+    }
+    let mut parts: Vec<String> =
+        ranges.iter().take(MAX_RUNS).map(|&(a, b)| if a == b { a.to_string() } else { format!("{a}..{b}") }).collect();
+    if ranges.len() > MAX_RUNS {
+        parts.push(format!("+{} more runs", ranges.len() - MAX_RUNS));
+    }
+    parts.join(", ")
 }
 
 /// Do two snapshots show the same page on screen? What is only remembered (`Elem::off`) does not count.

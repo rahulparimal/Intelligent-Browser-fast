@@ -247,3 +247,36 @@ async fn c121_a_value_shown_in_pieces_is_not_in_one_log_prompt() {
         }
     }
 }
+
+/// C120: with a sticky header and a fixed footer the `on screen:` line must not say that everything between them is in view.
+#[tokio::test(flavor = "multi_thread")]
+async fn c120_on_screen_does_not_cover_the_lines_between_a_sticky_header_and_a_footer() {
+    let Some((_b, p)) = browser().await else { return };
+    let mid: String = (0..30)
+        .map(|i| {
+            let t = if i % 2 == 0 { "p" } else { "section" };
+            format!("<{t} style=\"height:80px;margin:0\"><button>Item number {i}</button> some words about it</{t}>")
+        })
+        .collect();
+    let body = format!(
+        "<header style=\"position:sticky;top:0;background:#fff\"><a href=/x>Home page</a></header>{mid}<footer style=\"position:fixed;bottom:0\"><a href=/y>Help centre</a></footer>"
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    let m = MODES[2];
+    p.navigate("about:blank").await.unwrap();
+    let u = format!("{base}/p");
+    let (_, q, _) = plain(p.clone(), m, "t", true, move |_, n| match n {
+        0 => go(&u),
+        1..=2 => scroll("down"),
+        _ => done(),
+    })
+    .await;
+    let last = q.last().unwrap();
+    assert!(last.prompt.blocks.len() >= 3, "the log was appended to: {:?}", last.prompt.blocks);
+    let line = last.prompt.tail.lines().rev().find(|l| l.starts_with("on screen: ")).unwrap();
+    let runs = line.trim_start_matches("on screen: ").split(" (+").next().unwrap();
+    assert!(
+        runs.contains(", "),
+        "header and footer are runs of their own, the lines between them are not in view: {line}"
+    );
+}

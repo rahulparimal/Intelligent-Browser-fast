@@ -7,7 +7,8 @@ use crate::governor::{Governor, Level, Plan};
 use crate::history::{History, StepRecord};
 use crate::log::{CacheTerms, append_is_cheaper, diff};
 use crate::observe::{
-    Observation, Snapshot, ViewRow, doc_rows, observe, on_screen, render_compact, render_full, same_screen, screen_rows,
+    Observation, Snapshot, ViewRow, doc_rows, observe, on_screen, render_compact, render_full, same_screen,
+    screen_rows, write_ranges,
 };
 use crate::prompt::{CachePlan, Parts, Prompt, assemble};
 use crate::tokens::{Tokenizer, truncate_to_tokens};
@@ -152,9 +153,10 @@ fn piece(r: &ViewRow) -> String {
 }
 
 /// Where the viewport is on the cumulative page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Screen {
-    range: Option<(u32, u32)>,
+    /// Every run of lines that is in view (a header, a footer and what lies between them are not one run).
+    ranges: Vec<(u32, u32)>,
     below: u32,
 }
 
@@ -300,7 +302,7 @@ impl ContextEngine {
     fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt, cut: bool) -> bool {
         let snap = &input.snapshot;
         let rows = doc_rows(snap);
-        let screen = Screen { range: on_screen(snap, &rows), below: snap.more_below };
+        let screen = Screen { ranges: on_screen(snap, &rows), below: snap.more_below };
         let restart_block = |this: &mut Self| {
             this.restart_log = false;
             // a new log starts from what is on screen
@@ -320,7 +322,7 @@ impl ContextEngine {
                 last_n: this.history.last_n(),
                 appended: 0,
                 cut,
-                screen,
+                screen: screen.clone(),
                 explained: 0,
                 shown,
             });
@@ -389,12 +391,7 @@ impl ContextEngine {
             block.push_str(&delta.render());
             if moved {
                 use std::fmt::Write as _;
-                match screen.range {
-                    Some((a, b)) => {
-                        let _ = write!(block, "on screen: {a}..{b}");
-                    }
-                    None => block.push_str("on screen: no handles"),
-                }
+                let _ = write!(block, "on screen: {}", write_ranges(&screen.ranges));
                 let _ = write!(block, " (+{} more below)", screen.below);
             }
         }
@@ -756,6 +753,33 @@ mod tests {
         assert_eq!(c.prompt.blocks[..2], b.prompt.blocks[..], "earlier blocks never change");
         // the stateless tail of the same page has no remembered line
         assert_eq!(a.prompt.blocks[0].matches("link number").count(), 30);
+    }
+
+    /// C120: a header and a footer stay in view; what lies between them and scrolled away is not in view.
+    #[test]
+    fn on_screen_names_every_run_so_that_lines_between_a_sticky_header_and_a_footer_are_not_in_view() {
+        let page = |known: &std::collections::HashSet<u32>, lo: u32, hi: u32| {
+            let mut s = Snapshot { url: "u".into(), title: "T".into(), more_below: 5, ..Snapshot::default() };
+            for i in 1..=60 {
+                let on = i == 1 || i == 60 || (lo..=hi).contains(&i);
+                if on || known.contains(&i) {
+                    let mut e = Elem::new("a", format!("link number {i} to some destination page"));
+                    e.off = !on;
+                    s.elems.insert(i, e);
+                }
+            }
+            s
+        };
+        let mut e = log_engine(CLAUDE);
+        let all: std::collections::HashSet<u32> = (1..=60).collect();
+        step(&mut e, 1, page(&all, 1, 60));
+        let snap = page(&all, 25, 40);
+        let b = step(&mut e, 2, snap);
+        let blk = &b.prompt.blocks[1];
+        assert!(blk.contains("on screen: 1, 25..40, 60 (+5 more below)"), "{blk}");
+        let snap = page(&all, 2, 15);
+        let c = step(&mut e, 3, snap);
+        assert!(c.prompt.blocks[2].contains("on screen: 1..15, 60 (+5 more below)"), "{}", c.prompt.blocks[2]);
     }
 
     #[test]

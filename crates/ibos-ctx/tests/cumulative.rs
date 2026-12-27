@@ -50,7 +50,7 @@ fn snapshot(doc: &[Line], known: &HashSet<u32>, lo: usize, rows_on_screen: usize
 #[derive(Default)]
 struct Reader {
     rows: Vec<String>,
-    screen: Option<(u32, u32)>,
+    screen: Option<Vec<(u32, u32)>>,
 }
 
 fn key(l: &str) -> Option<u32> {
@@ -86,11 +86,17 @@ impl Reader {
                 inside = true;
             } else if !inside {
             } else if let Some(r) = l.strip_prefix("on screen: ") {
-                self.screen = r
-                    .split(' ')
-                    .next()
-                    .and_then(|r| r.split_once(".."))
-                    .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
+                self.screen = Some(
+                    r.split(" (+")
+                        .next()
+                        .unwrap_or("")
+                        .split(", ")
+                        .filter_map(|run| match run.split_once("..") {
+                            Some((a, b)) => Some((a.parse().unwrap(), b.parse().unwrap())),
+                            None => run.parse().ok().map(|a: u32| (a, a)),
+                        })
+                        .collect(),
+                );
                 at = At::Skip;
             } else if l.starts_with("(+") && l.contains("more below)") {
                 at = At::Skip; // no handles in view: only how much lies below
@@ -205,11 +211,10 @@ proptest! {
             } else {
                 reader.later_block(blocks.last().unwrap());
                 prop_assert_eq!(&reader.rows, &want, "step {}: block\n{}", step, blocks.last().unwrap());
-                if let Some(range) = on_screen(&snap, &doc_rows(&snap)) {
-                    // the range is printed only when it changed: if printed it is right
-                    if let Some(told) = reader.screen.take() {
-                        prop_assert_eq!(told, range, "step {}", step);
-                    }
+                let ranges = on_screen(&snap, &doc_rows(&snap));
+                // the runs are printed only when they changed: if printed they are right
+                if let Some(told) = reader.screen.take() {
+                    prop_assert_eq!(told, ranges, "step {}", step);
                 }
             }
         }
