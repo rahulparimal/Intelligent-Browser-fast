@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use ibos_cdp::{CdpError, NodeIdentity, Page, RawObservation, Sameness};
 use ibos_ctx::history::StepRecord;
+
+use ibos_ctx::history::one_line;
 use ibos_ctx::usage::{Usage, UsageLedger};
 use ibos_ctx::{ContextConfig, ContextEngine, FittedTokenizer, StepInputs, Tokenizer};
 use ibos_dom::{DistillOptions, Distilled, distill};
@@ -537,7 +539,9 @@ impl Agent {
         }
         let messages: Vec<String> = events.iter().map(|(_, m)| m.clone()).collect();
         let clean = self.red.pieces(Layer::Dialogs, &messages, used, false, Some(200));
-        let listed: Vec<String> = events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {m}")).collect();
+        // no line break survives: the text of a dialog is one line of the note, never lines of the prompt
+        let listed: Vec<String> =
+            events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {}", one_line(&m))).collect();
         format!(" (a dialog appeared: {}; alerts are accepted, other dialogs declined)", listed.join(" | "))
     }
 
