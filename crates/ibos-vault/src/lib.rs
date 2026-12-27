@@ -1156,6 +1156,10 @@ mod tests {
         let r = v.redactor(&used);
         let found = |text: &str| !r.spans(text).is_empty();
         assert!(found("x dXNlcjpTM2NyM3QmQ2FuYXJ5IDQ0NzE y"), "base64 inside a longer base64 text (user:value)");
+        assert!(
+            found("x 53 33 63 72 33 74 26 43 61 6E 61 72 79 20 34 34 37 31 y"),
+            "hexadecimal with spaces, in capitals"
+        );
         assert!(found("x S3cr3t&Ca y"), "the first half of a sensitive value");
         assert!(found("x nary 4471 y"), "the second half of a sensitive value");
         assert!(

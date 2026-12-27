@@ -15,6 +15,47 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ibos_vault::{Redactor, Vault};
 
+/// The places where text is cleaned. Several of them see the same text on its way out, on purpose: if one is broken, the next one
+/// still finds the value. Every call names its place, so that a unit test can leave one on and all others off and see that it does
+/// its work alone (`only`, which exists in unit tests of this crate and nowhere else: no build that is shipped can switch one off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    /// The task, for the prompt.
+    Task,
+    /// Page text inside the distiller, before it is cut to its maximum length.
+    Distiller,
+    /// Title, address and every element of the page view.
+    Page,
+    /// A value over several elements of the page view.
+    PageAcross,
+    /// The name of an element that was not in the view, looked up in the whole page (for the guard's question).
+    Lookup,
+    LookupAcross,
+    /// What `more` lists, element by element; and the whole note for the next prompt.
+    MoreAcross,
+    Note,
+    /// The name a target has now, when that changed (for the guard's question).
+    TargetName,
+    /// The messages of dialogs, taken together.
+    Dialogs,
+    /// Why an action was not run: its target changed; the guard or the user said no; a private value could not be typed.
+    Refused,
+    Denied,
+    NotPrepared,
+    /// What a step did.
+    StepText,
+    /// The error that ended the run.
+    StopText,
+    /// The action itself, in the logs and the history.
+    ActionText,
+    /// The outcome in the step log and the history.
+    StepLog,
+    /// Every string of an audit line.
+    Audit,
+    /// Lines of the history that were written before a value was used.
+    History,
+}
+
 struct Cached {
     edits: u64,
     used: HashSet<String>,
@@ -33,15 +74,32 @@ pub(crate) struct Redaction {
     /// The same for every saved value, used or not.
     all: Mutex<Option<Cached>>,
     recent: Mutex<VecDeque<String>>,
+    /// Unit tests: the places that still clean; `None` is all of them.
+    #[cfg(test)]
+    pub(crate) only: Option<Vec<Layer>>,
 }
 
 impl Redaction {
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    const fn on(&self, _: Layer) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn on(&self, layer: Layer) -> bool {
+        self.only.as_ref().is_none_or(|o| o.contains(&layer))
+    }
+
     pub(crate) fn set_vault(&mut self, vault: Arc<Mutex<Vault>>) {
         self.vault = Some(vault);
     }
 
     /// The prepared patterns for the values typed during this run (`used`) and every sensitive value. `None` without a vault.
-    pub(crate) fn scoped(&self, used: &HashSet<String>) -> Option<Arc<Redactor>> {
+    pub(crate) fn scoped(&self, layer: Layer, used: &HashSet<String>) -> Option<Arc<Redactor>> {
+        if !self.on(layer) {
+            return None;
+        }
         let v = self.vault.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cache = self.scoped.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(c) = cache.as_ref()
@@ -56,7 +114,10 @@ impl Redaction {
     }
 
     /// The prepared patterns for every saved value. `None` without a vault.
-    fn everything(&self) -> Option<Arc<Redactor>> {
+    fn everything(&self, layer: Layer) -> Option<Arc<Redactor>> {
+        if !self.on(layer) {
+            return None;
+        }
         let vault = self.vault.as_ref()?;
         let v = vault.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cache = self.all.lock().unwrap_or_else(PoisonError::into_inner);
@@ -74,22 +135,29 @@ impl Redaction {
 
     /// For the model: the values typed during this run and every sensitive value are replaced; the text is cut to `max`
     /// characters (if given) only afterwards.
-    pub(crate) fn for_prompt(&self, text: &str, used: &HashSet<String>, max: Option<usize>) -> String {
-        let clean = self.scoped(used).map_or_else(|| text.to_owned(), |r| r.apply(text));
+    pub(crate) fn for_prompt(&self, layer: Layer, text: &str, used: &HashSet<String>, max: Option<usize>) -> String {
+        let clean = self.scoped(layer, used).map_or_else(|| text.to_owned(), |r| r.apply(text));
         cut(clean, max)
     }
 
     /// For logs and for what people read: every saved value is replaced, used or not; cut to `max` characters afterwards.
-    pub(crate) fn for_log(&self, text: &str, max: Option<usize>) -> String {
-        let clean = self.everything().map_or_else(|| text.to_owned(), |r| r.apply(text));
+    pub(crate) fn for_log(&self, layer: Layer, text: &str, max: Option<usize>) -> String {
+        let clean = self.everything(layer).map_or_else(|| text.to_owned(), |r| r.apply(text));
         cut(clean, max)
     }
 
     /// Several messages of one source, cleaned as one text together with the messages that came before them in this run: a value
     /// that is cut in two (`alert(first half); alert(second half)`) is found, and the part in each message is replaced. The
     /// result is cut to `max` characters each, afterwards. `logs` selects [`for_log`](Self::for_log)'s rules.
-    pub(crate) fn pieces(&self, new: &[String], used: &HashSet<String>, logs: bool, max: Option<usize>) -> Vec<String> {
-        let r = if logs { self.everything() } else { self.scoped(used) };
+    pub(crate) fn pieces(
+        &self,
+        layer: Layer,
+        new: &[String],
+        used: &HashSet<String>,
+        logs: bool,
+        max: Option<usize>,
+    ) -> Vec<String> {
+        let r = if logs { self.everything(layer) } else { self.scoped(layer, used) };
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(r) = r else { return new.iter().map(|s| cut(s.clone(), max)).collect() };
         let before = recent.len();
@@ -199,9 +267,9 @@ mod tests {
         let red = r(&[("site_pw", "S3cr3t&Canary 4471", true)]);
         let none = HashSet::new();
         let text = format!("{} S3cr3t&Canary 4471 end", "x".repeat(190));
-        let out = red.for_prompt(&text, &none, Some(200));
+        let out = red.for_prompt(Layer::Page, &text, &none, Some(200));
         assert!(!out.contains("S3cr3t") && !out.contains("S3c"), "{out}");
-        let out = red.for_log(&text, Some(200));
+        let out = red.for_log(Layer::StepLog, &text, Some(200));
         assert!(!out.contains("S3cr3t") && out.ends_with("..."), "{out}");
     }
 
@@ -209,13 +277,13 @@ mod tests {
     fn a_value_shown_over_two_messages_is_found_in_both() {
         let red = r(&[("site_pw", "S3cr3t&Canary 4471", true)]);
         let none = HashSet::new();
-        let out = red.pieces(&["S3cr3t&Ca".into(), "nary 4471".into()], &none, false, Some(200));
+        let out = red.pieces(Layer::Dialogs, &["S3cr3t&Ca".into(), "nary 4471".into()], &none, false, Some(200));
         assert!(!out.concat().contains("S3cr3t") && !out.concat().contains("4471"), "{out:?}");
         // and over two calls
         let red = r(&[("site_pw", "S3cr3t&Canary 4471", true), ("full_name", "Ada Canaryson", false)]);
-        let a = red.pieces(&["hello".into()], &none, false, None);
-        let b = red.pieces(&["Ada Cana".into()], &none, false, None);
-        let c = red.pieces(&["ryson ok".into()], &none, false, None);
+        let a = red.pieces(Layer::Dialogs, &["hello".into()], &none, false, None);
+        let b = red.pieces(Layer::Dialogs, &["Ada Cana".into()], &none, false, None);
+        let c = red.pieces(Layer::Dialogs, &["ryson ok".into()], &none, false, None);
         assert_eq!(
             (a[0].as_str(), b[0].as_str()),
             ("hello", "Ada Cana"),
@@ -229,7 +297,15 @@ mod tests {
         let red = r(&[("pin_code", "123456", true)]);
         let none = HashSet::new();
         let mut v: Vec<String> = "1234567".chars().map(|c| c.to_string()).collect();
-        redact_pieces(&red.scoped(&none).unwrap(), &mut v);
+        redact_pieces(&red.scoped(Layer::PageAcross, &none).unwrap(), &mut v);
         assert_eq!(v.concat(), "1234567");
+        // a number of 8 digits is looked for in other spacings too: only the rule about short parts keeps the page numbers
+        let red = r(&[("account_no", "12345678", true)]);
+        let mut v: Vec<String> = "123456789".chars().map(|c| c.to_string()).collect();
+        redact_pieces(&red.scoped(Layer::PageAcross, &none).unwrap(), &mut v);
+        assert_eq!(v.concat(), "123456789");
+        let mut v = vec!["1234".to_owned(), "5678".to_owned()];
+        redact_pieces(&red.scoped(Layer::PageAcross, &none).unwrap(), &mut v);
+        assert_eq!(v.concat(), "[private:account_no]", "parts of 3 characters or more are the number");
     }
 }

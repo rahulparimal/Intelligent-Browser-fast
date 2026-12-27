@@ -7,7 +7,9 @@ runs `git checkout -q crates` after every mutant.
         python3 docs/reviews/probes/mutate.py [name-prefix ...]
 
 Each mutant takes one fix out and runs the tests of the crates concerned. `caught` means a test failed; `SURVIVED` means the fix
-could be taken out with every test passing. NOAPPLY means the text to mutate was not found (the script is out of date).
+could be taken out with every test passing. Expected: 48 caught, and `changed target: reason not cleaned` survives (that text never
+holds page text, see C104 in critic-findings.csv). Look at the names of the failed tests too: `caught` by a test that has nothing to
+do with the mutant is a flaky test, not a check. NOAPPLY means the text to mutate was not found (the script is out of date).
 """
 
 import re
@@ -30,40 +32,43 @@ M = [
     ("C88 dialog text kept to 200 characters in the page", [(P, "const MAX_DIALOG: usize = 8000;", "const MAX_DIALOG: usize = 200;")], agv + ["ibos-cdp"]),
     (
         "C88 dialogs not cleaned together",
-        [(A, "let clean = self.red.pieces(&messages, used, false, Some(200));", "let clean: Vec<String> = messages.iter().map(|m| self.red.for_prompt(m, used, Some(200))).collect();")],
+        [(A, "let clean = self.red.pieces(Layer::Dialogs, &messages, used, false, Some(200));", "let clean: Vec<String> = messages.iter().map(|m| self.red.for_prompt(Layer::Dialogs, m, used, Some(200))).collect();")],
         ag,
     ),
     (
         "C88 dialog cut before it is cleaned",
-        [(A, "let clean = self.red.pieces(&messages, used, false, Some(200));", "let clean: Vec<String> = messages.iter().map(|m| self.red.for_prompt(&m.chars().take(200).collect::<String>(), used, None)).collect();")],
+        [(A, "let clean = self.red.pieces(Layer::Dialogs, &messages, used, false, Some(200));", "let clean: Vec<String> = messages.iter().map(|m| self.red.for_prompt(Layer::Dialogs, &m.chars().take(200).collect::<String>(), used, None)).collect();")],
         ag,
     ),
-    ("C45 step text not cleaned", [(A, "let text = self.redact(&text, &used_labels);", "let text = text;")], ag),
-    ("C45 final log text not cleaned", [(A, "log.outcome = self.red.for_log(&outcome, Some(300));", "log.outcome = outcome.chars().take(300).collect();")], ag),
-    ("C45 step and final", [(A, "let text = self.redact(&text, &used_labels);", "let text = text;"), (A, "log.outcome = self.red.for_log(&outcome, Some(300));", "log.outcome = outcome.chars().take(300).collect();")], ag),
-    ("C47 audit walk off", [(A, "self.guard.audit(step, &walk(entry, &|s| self.redact_all(s)));", "self.guard.audit(step, &walk(entry, &|s| s.to_owned()));")], ag),
+    ("C45 step text not cleaned", [(A, "let text = self.redact(Layer::StepText, &text, &used_labels);", "let text = text;")], ag),
+    ("C45 final log text not cleaned", [(A, "log.outcome = self.red.for_log(Layer::StepLog, &outcome, Some(300));", "log.outcome = outcome.chars().take(300).collect();")], ag),
+    ("C45 step and final", [(A, "let text = self.redact(Layer::StepText, &text, &used_labels);", "let text = text;"), (A, "log.outcome = self.red.for_log(Layer::StepLog, &outcome, Some(300));", "log.outcome = outcome.chars().take(300).collect();")], ag),
+    ("C47 audit walk off", [(A, "self.guard.audit(step, &walk(entry, &|s| self.redact_all(Layer::Audit, s)));", "self.guard.audit(step, &walk(entry, &|s| s.to_owned()));")], ag),
     (
         "C47 refusal reason not cleaned",
-        [(A, "                    let reason = self.redact(&reason, &used_labels);\n                    self.audit(n", "                    self.audit(n")],
+        [(A, "                    let reason = self.redact(Layer::Denied, &reason, &used_labels);\n                    self.audit(n", "                    self.audit(n")],
         ag,
     ),
     (
         "C47 prepare error not cleaned",
-        [(A, "                            let reason = self.redact(&reason, &used_labels);\n                            self.audit(n", "                            self.audit(n")],
+        [(A, "                            let reason = self.redact(Layer::NotPrepared, &reason, &used_labels);\n                            self.audit(n", "                            self.audit(n")],
         ag,
     ),
-    ("C47 fatal error text not cleaned", [(A, "StopReason::BrowserError(self.redact(&e.to_string(), &used_labels))", "StopReason::BrowserError(e.to_string())")], ag),
-    ("C47 lookup_full name not cleaned", [(A, ".map(|(_, e)| self.redact(&format!(\"{} {}\", e.role, e.text), used))", ".map(|(_, e)| format!(\"{} {}\", e.role, e.text))")], ag),
-    ("C47 queued name not cleaned", [(A, "let now = self.redact(&now, &used_labels);", "let now = now;")], ag),
+    ("C47 fatal error text not cleaned", [(A, "self.redact(Layer::StopText, &e.to_string(), used)", "{ let _ = used; e.to_string() }")], ag),
+    ("C47 lookup_full name not cleaned", [(A, ".map(|(_, e)| self.redact(Layer::Lookup, &format!(\"{} {}\", e.role, e.text), used))", ".map(|(_, e)| format!(\"{} {}\", e.role, e.text))")], ag),
+    ("C47 queued name not cleaned", [(A, "let now = self.redact(Layer::TargetName, &now, &used_labels);", "let now = now;")], ag),
     ("C48 distiller hook off", [(A, "DistillOptions { redact, ..base.clone() }", "{ let _ = redact; base.clone() }")], ag),
-    ("C50 across elements off in the step", [(A, "                    redact_across(&v, &mut dist.snapshot);\n", "")], ag),
-    ("C50 across elements off in more", [(A, "        if let Some(r) = self.redactor_for(used) {\n            redact_across(&r, &mut full.snapshot);\n        }\n        let query", "        let query")], ag),
-    ("C50 across elements off in lookup", [(A, "        if let Some(r) = self.redactor_for(used) {\n            redact_across(&r, &mut full.snapshot);\n        }\n        // the name", "        // the name")], ag),
+    ("C50 across elements off in the step", [(A, "                    redact_across(&v, &mut dist.snapshot);\n", "                    let _ = v;\n")], ag),
+    ("C50 across elements off in more", [(A, "        if let Some(r) = self.redactor_for(Layer::MoreAcross, used) {\n            redact_across(&r, &mut full.snapshot);\n        }\n        let query", "        let query")], ag),
+    ("C50 across elements off in lookup", [(A, "        if let Some(r) = self.redactor_for(Layer::LookupAcross, used) {\n            redact_across(&r, &mut full.snapshot);\n        }\n        // the name", "        // the name")], ag),
     ("C52 history rewrite off", [(E, "self.history.map_text(f);", "let _ = f;")], ag + ["ibos-ctx"]),
-    ("C53 task not cleaned for the log", [(A, "let description = self.redact_all(&action.describe());", "let description = action.describe();")], ag),
-    ("C100 task not cleaned for the prompt", [(A, "let redacted_task = self.red.for_prompt(task, &std::collections::HashSet::new(), None);", "let redacted_task = task.to_owned();")], ag),
-    ("action text not cleaned", [(A, "log.action = self.redact_all(&action.describe());", "log.action = action.describe();")], ag),
-    ("note of more not cleaned", [(A, "*n = self.redact(n, &used_labels);", "let _ = &n;")], ag),
+    ("C53 task not cleaned for the log", [(A, "let description = self.redact_all(Layer::ActionText, &action.describe());", "let description = action.describe();")], ag),
+    ("C100 task not cleaned for the prompt", [(A, "let redacted_task = self.red.for_prompt(Layer::Task, task, &std::collections::HashSet::new(), None);", "let redacted_task = task.to_owned();")], ag),
+    ("action text not cleaned", [(A, "log.action = self.redact_all(Layer::ActionText, &action.describe());", "log.action = action.describe();")], ag),
+    ("note of more not cleaned", [(A, "*n = self.redact(Layer::Note, n, &used_labels);", "let _ = &n;")], ag),
+    ("page text not cleaned", [(A, "                            e.text = v.apply(&e.text);\n", "")], ag),
+    ("page title not cleaned", [(A, "dist.snapshot.title = v.apply(&dist.snapshot.title);", "")], ag),
+    ("changed target: reason not cleaned", [(A, "let why = self.redact(Layer::Refused, &refused.unwrap_or_default(), &used_labels);", "let why = refused.unwrap_or_default();")], ag),
     ("C51 base64 exact forms off", [(V, "    v.extend(loose::base64_forms(value));\n", "")], agv),
     ("C94 hex exact forms off", [(V, "        v.extend(loose::hex_forms(value));\n", "")], agv),
     ("C94 base64 inside a longer text off", [(V, "keys.extend(loose::base64_inside(&e.value).iter().filter_map(|d| loose::Key::new(d, &marker, 8)));", "")], agv),

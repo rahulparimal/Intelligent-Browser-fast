@@ -599,3 +599,49 @@ async fn c97_a_debounced_suggestion_after_typing_is_seen() {
         assert!(last.contains("Suggestion: Paris"), "{}: the suggestion is not in the next prompt:\n{last}", m.0);
     }
 }
+
+/// C108: a dialog that opens after a step has ended (here: from the callback that reports the step, so that it is always between
+/// two queued actions) stops the actions that still wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn c108_a_dialog_between_two_queued_actions_stops_the_second() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<label><input type=checkbox> Select all</label><button onclick=\"r.textContent='archived'\">Archive</button><p id=r></p>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let (u, late) = (format!("{b}/p"), p.clone());
+        let config = ibos_agent::AgentConfig {
+            on_step: Some(Arc::new(move |s| {
+                if s.n == 2 {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async {
+                            late.evaluate("setTimeout(()=>alert('Deleting is permanent!'),0)").await.unwrap();
+                            for _ in 0..500 {
+                                if late.has_dialogs() {
+                                    return;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            panic!("no dialog appeared");
+                        });
+                    });
+                }
+            })),
+            ..cfg(m)
+        };
+        let llm = Arc::new(FnLlm::new(move |q: &ChatRequest, n| match n {
+            0 => go(&u),
+            1 => format!("[{},{}]", click(h(q, "chk", "Select all")), click(h(q, "btn", "Archive"))),
+            _ => done(),
+        }));
+        let r =
+            Agent::new(p.clone(), llm, config, Guard::new(GuardConfig::default(), Box::new(|_| true))).run("t").await;
+        let text = p.evaluate("document.getElementById('r').textContent").await.unwrap();
+        assert_eq!(text, "", "{}: the queued click ran: {:?}", m.0, steps(&r));
+        assert!(
+            steps(&r).iter().any(|s| s.contains("Deleting is permanent!") && s.contains("were not run")),
+            "{}: {:?}",
+            m.0,
+            steps(&r)
+        );
+    }
+}

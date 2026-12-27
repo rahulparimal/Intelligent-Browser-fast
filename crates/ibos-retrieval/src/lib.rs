@@ -800,3 +800,78 @@ impl Retriever {
         Ok((out, ev))
     }
 }
+
+/// The two layers that keep a restricted passage from a caller, each by itself (critic C54, C104). `search` runs both, so a test of
+/// `search` cannot tell which one did the work.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod layer_tests {
+    use super::*;
+    use ibos_search::{IndexOptions, LiteStore};
+
+    #[derive(Debug)]
+    struct Same;
+
+    impl Embedder for Same {
+        fn id(&self) -> String {
+            "same".into()
+        }
+        fn dim(&self) -> usize {
+            2
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn embed(&self, t: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(t.iter().map(|_| vec![1.0, 0.5]).collect())
+        }
+    }
+
+    /// One indexed document with vectors, the retriever, the row id of its passage and its path.
+    fn one(dir: &Path) -> (LiteStore, Retriever, i64, String) {
+        std::fs::write(dir.join("a.txt"), "salary table of the whole team, draft").unwrap();
+        let s = LiteStore::open(Some(&dir.join("i.db")), None).unwrap();
+        s.index_path(&dir.join("a.txt"), IndexOptions::default(), None).unwrap();
+        let r = Retriever::open(&s, Some(Arc::new(Same)), MemoryBudget::new(1 << 24, 1 << 26)).unwrap();
+        r.sync_vectors(None).unwrap();
+        let (id, path) = lock(&r.db)
+            .query_row("SELECT c.rowid, d.path FROM chunks c JOIN docs d ON d.id=c.doc_id", [], |x| {
+                Ok((x.get(0)?, x.get(1)?))
+            })
+            .unwrap();
+        (s, r, id, path)
+    }
+
+    #[test]
+    fn reading_a_passage_checks_the_access_list_whoever_found_its_id() {
+        let t = tempfile::tempdir().unwrap();
+        let (_s, r, id, path) = one(t.path());
+        assert!(r.passages(&[id], &[]).unwrap().contains_key(&id));
+        r.set_acl(&path, &["hr"]).unwrap();
+        assert!(r.passages(&[id], &[]).unwrap().is_empty(), "an anonymous caller read a restricted passage");
+        assert!(r.passages(&[id], &["sales".into()]).unwrap().is_empty());
+        assert!(r.passages(&[id], &["hr".into()]).unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn a_vector_counts_only_for_the_passage_it_was_made_from() {
+        let t = tempfile::tempdir().unwrap();
+        let (_s, r, id, _) = one(t.path());
+        assert_eq!(r.current_vectors(&[id]).unwrap(), [id]);
+        // another text under the same row id, and then the same text in another document
+        lock(&r.db)
+            .execute("UPDATE chunks SET text='salary of the chief executive officer' WHERE rowid=?1", [id])
+            .unwrap();
+        assert!(r.current_vectors(&[id]).unwrap().is_empty(), "the text is another one");
+        // and `search` asks: the caller may read the passage, so nothing else would hold the stale vector back
+        let mut q = Query::new("zebra");
+        q.mode = Mode::Dense;
+        assert!(r.search(&q).unwrap().passages.is_empty(), "a stale vector found a passage it was not made from");
+        lock(&r.db)
+            .execute("UPDATE chunks SET text='salary table of the whole team, draft' WHERE rowid=?1", [id])
+            .unwrap();
+        assert_eq!(r.current_vectors(&[id]).unwrap(), [id]);
+        lock(&r.db).execute("UPDATE vec_chunks SET doc_id=doc_id+1 WHERE chunk_id=?1", [id]).unwrap();
+        assert!(r.current_vectors(&[id]).unwrap().is_empty(), "the document is another one");
+    }
+}

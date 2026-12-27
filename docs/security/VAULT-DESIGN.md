@@ -95,17 +95,17 @@ its last 4 digits alone; a date in three separate drop-downs; a value that a pag
 characters are not neighbours; a value in a language of month names that is not listed; any other encoding that a page's script
 invents. Over-removal is accepted: a half of a sensitive value that is also an ordinary word is removed from the page text.
 
-**Mutation check of these layers (C104).** `docs/reviews/probes/mutate.py` takes one fix out at a time (46 mutants of the code of rounds
-2 and 3) and runs the tests. 29 were caught at once. The mutants that survived are layers that another layer covers: the text of a
-step is cleaned at three places that each find the value (the step text, the final log text, the history of the run), the reason of
-a refusal passes through the audit walk and the final log text as well as its own call, and the note of `more` is cleaned both as
-a whole and element by element. Taking out one of two such layers leaves the guarantee in place, so no test can tell them apart;
-this is on purpose (defence in depth), and a test per layer would have to switch the other layer off. What each layer must find is
-fixed by `each_layer_of_redaction_has_a_test_of_its_own` (vault) and by `c88`, `c93`, `c94`, `c50_more_...` in
-`crates/ibos-agent/tests/round3.rs`, which fail when the layer that does the work is taken out: the dialog limit and its order,
-base64 and hex forms, halves, dates, names, full-width and escaped forms, the queued-name check, the audit walk and the task text.
-Two survivors are real gaps, listed in the findings file: the access check of `passages()` and `current_vectors()` in
-`ibos-retrieval` (C54) have a test that fails without the fix only for the pair together.
+**Mutation check of these layers (C104).** `docs/reviews/probes/mutate.py` takes one fix out at a time (49 mutants) and runs the
+tests: 48 are caught. Several places clean the same text on its way out, on purpose (defence in depth): the text of a step, for
+example, is cleaned by itself, in the audit line and in the step log. Taking one out leaves the guarantee in place, so a test of a
+whole run cannot see it. Therefore every call that cleans text names its place (`Layer` in `crates/ibos-agent/src/redact.rs`), and a
+test in `crates/ibos-agent/src/agent/layers.rs` leaves one place on and all others off: the value must leak with all of them off, and
+must not with the one on. The switch is a `cfg(test)` field of the crate's own unit tests. It is not a feature or an environment
+variable, so no build that is shipped can switch a place off. A new place needs a new `Layer` and a line in that file. The access check
+of `passages()` and `current_vectors()` in `ibos-retrieval` (C54) are tested one by one in the same way, without a switch.
+
+The mutant that survives is the cleaning of the reason why a changed target was refused. That text holds only fixed words, the handle
+and element roles from the browser's own list, never page text, so there is nothing to find today; the call stays in case that changes.
 
 ## 7. Local only
 

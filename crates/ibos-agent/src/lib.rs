@@ -4,6 +4,10 @@
 //! action, check it against the guardrails, perform it. Large tool results never bloat the prompt: expansions arrive as a
 //! one-off note, history is compacted, and the whole task runs under a token budget.
 
+// the fixtures under tests/ name this crate by its name; the unit tests that need a browser use them too
+#[cfg(test)]
+extern crate self as ibos_agent;
+
 mod action;
 mod agent;
 mod guard;

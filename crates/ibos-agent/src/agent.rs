@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::action::{Action, Dir, parse_actions};
 use crate::guard::{Guard, GuardConfig, Verdict};
 use crate::prompt::{SYSTEM_PROMPT, SYSTEM_PROMPT_SHORT};
-use crate::redact::{Redaction, redact_pieces};
+use crate::redact::{Layer, Redaction, redact_pieces};
 
 /// What a `more` action asks for.
 #[derive(Debug, Clone, Copy)]
@@ -516,7 +516,7 @@ impl Agent {
             return String::new();
         }
         let messages: Vec<String> = events.iter().map(|(_, m)| m.clone()).collect();
-        let clean = self.red.pieces(&messages, used, false, Some(200));
+        let clean = self.red.pieces(Layer::Dialogs, &messages, used, false, Some(200));
         let listed: Vec<String> = events.iter().zip(clean).take(3).map(|((k, _), m)| format!("{k}: {m}")).collect();
         format!(" (a dialog appeared: {}; alerts are accepted, other dialogs declined)", listed.join(" | "))
     }
@@ -527,7 +527,7 @@ impl Agent {
         // that this run has not used yet) but not with every saved value: the user's own words, a name they typed as the task asks,
         // are what the model needs. Logs get the task with every saved value removed.
         let typed = task;
-        let redacted_task = self.red.for_prompt(task, &std::collections::HashSet::new(), None);
+        let redacted_task = self.red.for_prompt(Layer::Task, task, &std::collections::HashSet::new(), None);
         let task = redacted_task.as_str();
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(FittedTokenizer));
         let mut ctx = ContextEngine::new(
@@ -575,7 +575,7 @@ impl Agent {
         {
             let action = Action::Go { url: address };
             // what the user typed may hold a saved value that this run has not used yet
-            let description = self.redact_all(&action.describe());
+            let description = self.redact_all(Layer::ActionText, &action.describe());
             let outcome = match self.guard.check_action(&action, None) {
                 Verdict::Deny(reason) => {
                     self.audit(1, &json!({"action": description, "decision": "denied", "reason": reason}));
@@ -588,15 +588,17 @@ impl Agent {
                     };
                     // a dialog that the page opens while it loads (`alert('Session expired')`) is part of what the model is told
                     let dialogs = self.dialog_note(&std::collections::HashSet::new());
-                    let first_note = self.redact_all(dialogs.trim());
+                    let first_note = self.redact_all(Layer::Note, dialogs.trim());
                     if !first_note.is_empty() {
                         // the first prompt carries it, once, like the note of `more`
                         note_url = self.page.url().await.unwrap_or_default();
                         note = Some(first_note);
                     }
                     let note = dialogs;
-                    let outcome = outcome
-                        .map_or_else(|e| format!("error: {e}"), |o| self.redact(&format!("{o}{note}"), &used_labels));
+                    let outcome = outcome.map_or_else(
+                        |e| format!("error: {e}"),
+                        |o| self.redact(Layer::StepText, &format!("{o}{note}"), &used_labels),
+                    );
                     self.audit(
                         1,
                         &json!({"action": description, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome}),
@@ -607,7 +609,7 @@ impl Agent {
             let log = StepLog {
                 n: 1,
                 action: description.clone(),
-                outcome: self.red.for_log(&outcome, Some(300)),
+                outcome: self.red.for_log(Layer::StepLog, &outcome, Some(300)),
                 prompt_tokens: 0,
                 prefix_tokens: 0,
                 tail_tokens: 0,
@@ -632,7 +634,7 @@ impl Agent {
                         let log = StepLog {
                             n,
                             action: "(queued actions)".into(),
-                            outcome: self.red.for_log(&why, Some(300)),
+                            outcome: self.red.for_log(Layer::StepLog, &why, Some(300)),
                             prompt_tokens: 0,
                             prefix_tokens: 0,
                             tail_tokens: 0,
@@ -661,7 +663,7 @@ impl Agent {
                             steps,
                             ctx.usage().clone(),
                             &self.guard,
-                            StopReason::BrowserError(e.to_string()),
+                            StopReason::BrowserError(self.stop_text(&e, &used_labels)),
                             "",
                             false,
                         );
@@ -678,19 +680,23 @@ impl Agent {
                 };
                 phases.distil_us = micros(t0);
                 let t0 = std::time::Instant::now();
-                if let Some(v) = self.redactor_for(&used_labels) {
+                for h in &private_handles {
+                    if let Some(e) = dist.snapshot.elems.get_mut(h) {
+                        e.text = hide_value(&e.text);
+                    }
+                }
+                if let Some(v) = self.redactor_for(Layer::Page, &used_labels) {
                     dist.snapshot.title = v.apply(&dist.snapshot.title);
                     // a form submitted with GET puts what was typed into the address
                     dist.snapshot.url = v.apply(&dist.snapshot.url);
                     let keys: Vec<u32> = dist.snapshot.elems.keys().collect();
                     for k in keys {
                         if let Some(e) = dist.snapshot.elems.get_mut(&k) {
-                            if private_handles.contains(&k) {
-                                e.text = hide_value(&e.text);
-                            }
                             e.text = v.apply(&e.text);
                         }
                     }
+                }
+                if let Some(v) = self.redactor_for(Layer::PageAcross, &used_labels) {
                     redact_across(&v, &mut dist.snapshot);
                 }
                 phases.redact_us = micros(t0);
@@ -769,7 +775,7 @@ impl Agent {
                             steps,
                             ctx.usage().clone(),
                             &self.guard,
-                            StopReason::ModelError(e.to_string()),
+                            StopReason::ModelError(self.stop_text(&e, &used_labels)),
                             "",
                             false,
                         );
@@ -784,7 +790,7 @@ impl Agent {
                             steps,
                             ctx.usage().clone(),
                             &self.guard,
-                            StopReason::ModelError(e.to_string()),
+                            StopReason::ModelError(self.stop_text(&e, &used_labels)),
                             "",
                             false,
                         );
@@ -848,7 +854,7 @@ impl Agent {
                 usage,
                 phases,
             };
-            log.action = self.redact_all(&action.describe());
+            log.action = self.redact_all(Layer::ActionText, &action.describe());
 
             if let Action::Done { t, ok } = &action {
                 self.audit(n, &json!({"action": log.action}));
@@ -870,7 +876,7 @@ impl Agent {
             let mut refused: Option<String> = None;
             match self.check_target(&action, &baseline).await {
                 Ok(Some(now)) => {
-                    let now = self.redact(&now, &used_labels);
+                    let now = self.redact(Layer::TargetName, &now, &used_labels);
                     if let Some(e) = element.as_mut()
                         && !e.contains(now.as_str())
                     {
@@ -886,13 +892,13 @@ impl Agent {
             let mut dialog_shown = false;
             let outcome = match verdict {
                 None => {
-                    let why = self.redact(&refused.unwrap_or_default(), &used_labels);
+                    let why = self.redact(Layer::Refused, &refused.unwrap_or_default(), &used_labels);
                     self.audit(n, &json!({"action": log.action, "decision": "refused", "reason": why}));
                     why
                 }
                 Some(Verdict::Deny(reason)) => {
                     // the reason can quote the name of the element; whatever its source, no saved value leaves with it
-                    let reason = self.redact(&reason, &used_labels);
+                    let reason = self.redact(Layer::Denied, &reason, &used_labels);
                     self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                     reason
                 }
@@ -900,7 +906,7 @@ impl Agent {
                     let mut prepared = match self.prepare(&action, &obs_ref.url).await {
                         Ok(p) => p,
                         Err(reason) => {
-                            let reason = self.redact(&reason, &used_labels);
+                            let reason = self.redact(Layer::NotPrepared, &reason, &used_labels);
                             self.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
                             break 'allow reason;
                         }
@@ -924,14 +930,14 @@ impl Agent {
                         if used_labels.len() > before {
                             // a value that is now redacted may sit in an earlier line of the history or block of the log:
                             // rewrite the lines and start the log again
-                            ctx.redact_history(&|t| self.redact(t, &used_labels));
+                            ctx.redact_history(&|t| self.redact(Layer::History, t, &used_labels));
                         }
                     }
                     // Whatever the step produced (the page title after a `go`, the list `more` returned, the text of a dialog, an error that
                     // quotes the option asked for) is put together first and passes through redaction as a whole, before the audit log,
                     // the history or the next prompt can see it.
                     if let Some(n) = note.as_mut() {
-                        *n = self.redact(n, &used_labels);
+                        *n = self.redact(Layer::Note, n, &used_labels);
                     }
                     let dialog_note = self.dialog_note(&used_labels);
                     dialog_shown = !dialog_note.is_empty();
@@ -939,7 +945,7 @@ impl Agent {
                         Ok(o) => format!("{o}{dialog_note}"),
                         Err(e) => format!("error: {e}{dialog_note}"),
                     };
-                    let text = self.redact(&text, &used_labels);
+                    let text = self.redact(Layer::StepText, &text, &used_labels);
                     self.audit(
                         n,
                         &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": text}),
@@ -951,7 +957,7 @@ impl Agent {
                                 steps,
                                 ctx.usage().clone(),
                                 &self.guard,
-                                StopReason::BrowserError(self.redact(&e.to_string(), &used_labels)),
+                                StopReason::BrowserError(self.stop_text(&e, &used_labels)),
                                 "",
                                 false,
                             );
@@ -981,7 +987,7 @@ impl Agent {
                 pending.clear();
             }
             // the step log, the history and the progress output keep no saved value at all, used or not
-            log.outcome = self.red.for_log(&outcome, Some(300));
+            log.outcome = self.red.for_log(Layer::StepLog, &outcome, Some(300));
             ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
             self.push_step(&mut steps, log);
         }
@@ -1032,14 +1038,19 @@ impl Agent {
     }
 
     /// `text` with the private values typed during this run, and every sensitive saved value, replaced by `[private:label]`.
-    fn redact(&self, text: &str, used: &std::collections::HashSet<String>) -> String {
-        self.red.for_prompt(text, used, None)
+    fn redact(&self, layer: Layer, text: &str, used: &std::collections::HashSet<String>) -> String {
+        self.red.for_prompt(layer, text, used, None)
+    }
+
+    /// The text of the error that ends a run: an address the browser was asked for, or what a model provider quotes back.
+    fn stop_text(&self, e: &dyn std::error::Error, used: &std::collections::HashSet<String>) -> String {
+        self.redact(Layer::StopText, &e.to_string(), used)
     }
 
     /// `text` with every saved value replaced, whether or not it was typed during this run. For text the user wrote (an address in
     /// the task) and for the audit log, which may hold a value that the run has not used yet.
-    fn redact_all(&self, text: &str) -> String {
-        self.red.for_log(text, None)
+    fn redact_all(&self, layer: Layer, text: &str) -> String {
+        self.red.for_log(layer, text, None)
     }
 
     /// An audit line, with saved values removed from every string in it.
@@ -1054,18 +1065,23 @@ impl Agent {
                 other => other.clone(),
             }
         }
-        self.guard.audit(step, &walk(entry, &|s| self.redact_all(s)));
+        self.guard.audit(step, &walk(entry, &|s| self.redact_all(Layer::Audit, s)));
     }
 
     /// The options for distilling a page: `base` plus a hook that redacts every piece of text before the distiller clips it.
     fn distill_options(&self, base: &DistillOptions, used: &std::collections::HashSet<String>) -> DistillOptions {
-        let redact = self.redactor_for(used).map(|r| ibos_dom::TextHook(Arc::new(move |s: &str| r.apply(s))));
+        let redact =
+            self.redactor_for(Layer::Distiller, used).map(|r| ibos_dom::TextHook(Arc::new(move |s: &str| r.apply(s))));
         DistillOptions { redact, ..base.clone() }
     }
 
     /// The prepared redaction patterns (see [`Redaction::scoped`]).
-    fn redactor_for(&self, used: &std::collections::HashSet<String>) -> Option<std::sync::Arc<ibos_vault::Redactor>> {
-        self.red.scoped(used)
+    fn redactor_for(
+        &self,
+        layer: Layer,
+        used: &std::collections::HashSet<String>,
+    ) -> Option<std::sync::Arc<ibos_vault::Redactor>> {
+        self.red.scoped(layer, used)
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.
@@ -1086,7 +1102,7 @@ impl Agent {
             used,
         );
         let mut full = Self::distil(obs, arena, &opts).ok()?;
-        if let Some(r) = self.redactor_for(used) {
+        if let Some(r) = self.redactor_for(Layer::LookupAcross, used) {
             redact_across(&r, &mut full.snapshot);
         }
         // the name the guard judges and may quote in a question or a refusal never holds a saved value
@@ -1094,7 +1110,7 @@ impl Agent {
             .elems
             .iter()
             .find(|(eh, _)| *eh == h)
-            .map(|(_, e)| self.redact(&format!("{} {}", e.role, e.text), used))
+            .map(|(_, e)| self.redact(Layer::Lookup, &format!("{} {}", e.role, e.text), used))
     }
 
     fn distil(obs: &RawObservation, arena: &StepArena, opts: &DistillOptions) -> Result<Distilled, String> {
@@ -1218,7 +1234,7 @@ impl Agent {
             used,
         );
         let Ok(mut full) = Self::distil(raw, arena, &opts) else { return (String::new(), 0) };
-        if let Some(r) = self.redactor_for(used) {
+        if let Some(r) = self.redactor_for(Layer::MoreAcross, used) {
             redact_across(&r, &mut full.snapshot);
         }
         let query = query.map(str::to_lowercase);
@@ -1251,6 +1267,9 @@ impl Agent {
         (out.trim_end().to_owned(), shown.len())
     }
 }
+
+#[cfg(test)]
+mod layers;
 
 #[cfg(test)]
 mod tests {
