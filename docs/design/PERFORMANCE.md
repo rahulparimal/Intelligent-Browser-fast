@@ -405,3 +405,175 @@ rate is no more than 2 points lower and total tokens *per successful task* are l
 - Savings marked S come from rewriting recorded prompts. They assume the model takes the same actions.
 - Claude cache limits and prices come from a reference dated December 2026 and may change. The other providers' rates are assumptions.
 - Only Linux was measured. Windows uses a different DevTools transport and allocator.
+
+## Step 7 revisited
+
+> **Status: design, with a working prototype outside this repository.** Baseline is commit `a2e6742`. Figures marked **P** come from the
+> real harness (Chrome, 59-call single-step script, `o200k_base`) running the prototype. No real model was called.
+
+**Conclusion.** The 23,000 target is reachable: the prototype measures **21,681** (P, five runs) against 25,502 for the committed code.
+Providers without a discount still get stateless prompts. The gain comes from one idea: after a scroll, lines the model has already
+read stay valid, so the log only has to add what is new.
+
+### 7R.1 Where the tokens go
+
+| Task | Stateless | Log today | Prototype | What was wasted |
+|---|---|---|---|---|
+| login, form_single, form_batch | 3,170 | 3,170 | 3,158 | Nothing to gain: the prompts stay below the 512-token cache minimum |
+| products | 1,182 | 1,314 | 1,314 | One cache write that is read once |
+| shop | 8,827 | 5,767 | 4,317 | A whole page sent again after a click; link handles that flip while scrolling |
+| inbox | 13,766 | 4,471 | 3,083 | A forced restart after 8 blocks (about 1,300); `[focused]` moving between lines |
+| news | 4,455 | 3,729 | 3,506 | Little: most of each delta is text not seen before |
+| dash | 2,655 | 2,327 | 1,994 | Overlapping rows sent again; 18 stray drop-down options on every scrolled page |
+| article | 2,750 | 2,655 | 2,320 | Overlapping paragraphs sent again: plain text has no handle to anchor on |
+| rustdoc | 3,159 | 2,067 | 1,985 | Overlap |
+| **Total** | **39,964** | **25,502** | **21,677** | |
+
+Task figures are single runs and are rounded, so they can differ from the total by 1. Of the prototype's total, about 2,000 is the ten
+first calls, made before any page is open.
+
+**Two harness defects made the old figures compare different work.**
+- The scripted model read the whole log, not the current page. In `shop` it clicked an "Add to cart" from an old block, which scrolled the
+  page back to the top and caused a 713-token delta.
+- `inbox` looked for `[checked]`, but the view writes `[checked, focused]`. It toggled one checkbox eight times, with and without the log.
+
+With both fixed, and stray options removed, both modes perform the same actions: stateless 39,651, log 25,405 (P). These fixes alone do
+not reach the target.
+
+| Cumulative change | Weighted, Claude 5.5/5.6 (P) |
+|---|---|
+| Committed code | 25,502 |
+| Harness fixes, no stray options | 25,405 |
+| Cumulative page, `@+`, no `[focused]`, up to 24 blocks | 23,037 |
+| Collapse markers kept, `@=` for lines changed in place | **21,677** |
+| The same, but still at most 8 blocks | 22,995 |
+
+| Other measurements (P) | Before | Prototype |
+|---|---|---|
+| 40-call batching script, weighted | 20,941 (older commit); stateless with the prototype's view 28,059 | 18,685 |
+| 59 calls, raw tokens with the log on | 65,661 | 60,503 |
+| 59 calls, no cache discount | 39,964 | 39,615 |
+
+The same prompts priced for other models (S; the engine still made its choices with the 0.05 rate):
+
+| Models | Read price, minimum prefix | Weighted |
+|---|---|---|
+| Fable 5.1, 5.2 | 0.025, 512 | 20,580 |
+| Opus and Sonnet 5.5, 5.6 | 0.05, 512 | 21,677 |
+| Opus 5, Fable 5, Haiku 5.5 | 0.1, 512 | 23,872 |
+| Opus 4.8, Sonnet 5, Sonnet 4.6 | 0.1, 1,024 | 32,276 |
+| Opus 4.7 | 0.1, 2,048 | 50,804, worse than stateless: the correct profile (7R.4) must make the engine restart |
+
+### 7R.2 Design
+
+**The log describes a cumulative page.** It holds every line shown since the last restart that is still in the document, in document
+order. Scrolling adds lines; it does not remove any. An element that leaves the *document* is removed by a region, as today.
+
+1. The engine keeps `known`: the handles of all elements shown in this log, including plain text and collapse markers. It never leaves
+   the process.
+2. The distiller takes `known` and also returns those elements when they are outside the viewport, marked `off`. They pass through
+   the same redaction as all others.
+3. The log's rows are the compact view over visible plus `off` elements. The stateless view and block 0 skip `off` elements.
+4. The existing `diff` compares the old and new cumulative rows. Its proof obligation is unchanged: old rows plus delta equal new rows.
+
+**Block format**
+
+```
+4. scroll down -> scrolled
+page changed
+@=                               lines that changed in place, found by their handle
+45 a Cart (1)
+@A..B                            as today: the lines between A and B are now these
+@+                               lines added after the last line
+646 a Vintage folding backpack 663
+on screen: 545..815 (+287 more below)
+```
+
+`on screen` is written only when it changed. The first delta of a log explains the marks in one line; the system prompt does not change.
+
+**Ideas examined and not chosen**
+
+| Idea | Finding |
+|---|---|
+| Drop stale page copies from the log | Any removal changes the prefix, so everything after it is written again at 1.25. That is a restart, which the cost model already prices |
+| Fixed-size state block for old steps | History lines cost about 10 tokens each. Block 0 already carries the bounded history after a restart |
+| Different cache markers | Keep the last two blocks. The API looks back 20 positions per marker, so 24 blocks are safe when the previous end is always marked |
+| Extend the system prompt to 512 tokens | 18,395 if tasks follow each other within the 5-minute cache life, but **24,033** for tasks run on their own (S). Not worth it for a desktop agent; do not use the warm figure to claim the target |
+
+### 7R.3 Implementation plan
+
+Do the steps in order, one commit each. Weighted figures are "prompts as sent", 0.05 / 1.25, 512, `--append`. All existing tests must
+pass unmodified except those named here. In the prototype all `ibos-agent` tests, canaries included, passed unmodified.
+
+**Step A. Make the harness compare equal work** (`examples/perf/script.rs`)
+- `view()` rebuilds the current page from the last `page:` line plus the later blocks. A missing anchor is a panic, so the harness also
+  checks the format.
+- Match `[checked` instead of `[checked]`.
+- *Accept:* the list of actions is identical with and without `--append` apart from handle numbers; add this as a harness check. `inbox`
+  ticks eight different boxes. Regenerate the tables in `BENCHMARKS.md` and note that older figures used the defective script.
+
+**Step B. Stray options and focus** (`distill.rs`, `observe.rs`)
+- Mark options that belong to the browser's own drop-down. The compact view leaves them out when their drop-down is not in the view.
+  ARIA list boxes and multiple selects keep theirs.
+- Leave `focused` out of the compact view. Decide from a flag on `Elem`, not by editing text as the prototype does: a page can contain
+  the word `[focused]`.
+- *Accept:* stateless at most 39,700; `dash` stateless at most 2,420. Tests: a drop-down scrolled out of view leaves no option lines; an
+  ARIA list box keeps its options; literal page text `[focused]` survives.
+
+**Step C. Cumulative page** (`distill.rs`, `engine.rs`, `agent.rs`)
+- Add `DistillOptions::known` and `Elem::off`. `max_elements` counts visible elements only. A collapse marker whose handle is known is
+  kept when none of its items is on screen; without this, `dash` and `rustdoc` become *more* expensive than today.
+- A restart resets `known` to the visible elements. The `page unchanged` test and `render_full` ignore `off` elements.
+- `off` elements also refresh `shown`, so the guard judges the current name of an off-screen element, not the one first shown.
+- *Accept:* at most 24,500 with the block limit still 8 (E: this exact combination was not measured). With no discount, prompts are byte-identical to stateless.
+
+**Step D. Block format and limits** (`log.rs`, `engine.rs`)
+- Add `@=`, `@+` and `on screen`. Raise `MAX_APPENDED_BLOCKS` to 24 and keep the 12,000-token limit.
+- A page line that starts with `@` still forces a restart. Also quote plain text that starts with `on screen:` or `page changed`, in
+  `imitates_the_view`.
+- *Tests to change:* `the_log_restarts_on_a_new_address_a_new_private_label_and_after_eight_blocks` (now 24) and
+  `a_ticked_checkbox_is_one_region_around_it` (now an `@=` line). No others.
+- *Accept:* **at most 22,500** (prototype 21,681, so 4% is left for the extra checks); batching script at most 19,500; no single task
+  above its stateless cost by more than 150. The property test covers `@=` and `@+` together with regions, over random pages with random
+  viewports, additions, removals and moves.
+
+**Step E. Privacy and safety tests**
+- A value visible in block 0, scrolled off, and then made private: no later request contains it, including in `off` lines (I5).
+- An off-screen field that gains a private value is redacted when it appears in `@=` (I1, I2).
+- An off-screen button renamed from `Next` to `Buy now` is judged as `Buy now` (I3).
+- An off-screen element removed from the document disappears from the log's rows, and clicking it returns an error, not another element.
+- *Accept:* all pass, and the existing canary tests are unmodified. Distil plus redact p95 on `rustdoc` rises by at most 10%.
+
+**Stop rule.** If step D measures above 23,000, compare block by block with the prototype before trying new formats. Keep `append_log` off
+by default until the real-model evaluation in section 7 passes. Whether a model reads a cumulative page as well as a fresh one is unknown.
+
+### 7R.4 Open findings
+
+**C77, cache numbers per model: fix it.** The Claude figures were checked against Anthropic's prompt-caching page on 2026-12-27. The finding
+is correct, except that Sonnet 4.6 uses 0.1 and 1,024. Writes cost 1.25 on all rows (5-minute life).
+
+| Models | Minimum prefix | Read |
+|---|---|---|
+| Fable and Mythos 5.1, 5.2 | 512 | 0.025 |
+| Opus 5.5, 5.6; Sonnet 5.5, 5.6 | 512 | 0.05 |
+| Opus 5, Fable 5, Mythos 5, Haiku 5.5 | 512 | 0.1 |
+| Opus 4.8, Sonnet 5, Sonnet 4.6 | 1,024 | 0.1 |
+| Opus 4.7 | 2,048 | 0.1 |
+| Opus 4.5, 4.6; Haiku 4.5 | 4,096 | 0.1 |
+
+- Match the longest model name first, so that `claude-opus-5` does not also catch `claude-opus-5-6`. An unlisted Claude model gets
+  4,096 and 0.1.
+- Change the test that expects a 512-token minimum for `claude-opus-4-8`, and the Sonnet 4.6 case. Test every row.
+- **OpenAI: numbers unverified.** Its documentation hosts are blocked here. Search summaries of its guide say 1,024 tokens for recent
+  models, 1,024 to 2,048 for older ones, and prices that differ by model. Keep `CONSERVATIVE` until someone reads the price page.
+
+**C60, distant click listeners: fix it with one handle per block.** If an ancestor other than `html` or `body` has a click listener, give a
+handle to the first plain line of each block that has none. Blocks that already have a link or control do not change.
+- *Cost, upper bound (P):* giving **every** such block a handle, listener or not, costs +4.2% stateless (39,509 to 41,185) and brings the
+  log to 22,848, still under 23,000. Pages with no such listener pay nothing.
+- *Limit:* listeners on `document`, `html` or `body` stay uncovered. A `click "text"` action is the fallback if real use shows a need.
+- *Accept:* the critic's page (`<main>` with `closest('[data-id]')`) passes in the compact view, harness totals do not change, and the
+  guard sees the text of the whole block.
+
+**New, not fixed here:** `~` can replace a drop-down's options. `dash` shows `5 select Filter 0 ~`, so the model does not see the choices.
+Never shorten a line with folded options. Expected cost is about 15 tokens per such line (E).
