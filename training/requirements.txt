@@ -1,0 +1,9 @@
+# Only needed for real training (train_sft.py, merge_quantize.py). The dry runs and tests need nothing beyond the standard library.
+# Floors, not tested pins: nothing here has been installed or run in this repository.
+torch>=2.4
+transformers>=4.46
+trl>=0.19
+peft>=0.13
+bitsandbytes>=0.44
+datasets>=3.0
+accelerate>=1.0
