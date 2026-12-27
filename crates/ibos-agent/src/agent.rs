@@ -382,6 +382,11 @@ fn redact_across(r: &ibos_vault::Redactor, snap: &mut ibos_ctx::Snapshot) {
     }
 }
 
+/// The handles of the lines `[N]<role> text` of a note (what `more` lists).
+fn handles_in_note(note: &str) -> Vec<u32> {
+    note.lines().filter_map(|l| l.strip_prefix('[')?.split_once("]<")?.0.parse().ok()).collect()
+}
+
 fn is_fatal(e: &CdpError) -> bool {
     matches!(e, CdpError::Closed | CdpError::Launch(_) | CdpError::Connect(_))
 }
@@ -551,6 +556,8 @@ impl Agent {
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
         let mut baseline: HashMap<u32, NodeIdentity> = HashMap::new();
+        // the rows a `more` listed that the append-only log still holds, and what each was when it was listed
+        let mut listed_by_more: HashMap<u32, NodeIdentity> = HashMap::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -753,14 +760,37 @@ impl Agent {
                     !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
                 };
                 let elems = &dist.snapshot.elems;
-                let actionable: Vec<i64> = elems
+                let mut actionable: Vec<i64> = elems
                     .iter()
                     .filter(|(_, e)| !e.off && acts(e))
                     .chain(elems.iter().filter(|(_, e)| e.off && acts(e)))
                     .map(|(h, _)| i64::from(h))
                     .take(MAX_BASELINE)
                     .collect();
+                let log_on = self.cfg.append_log && self.cfg.compact_view;
+                // C117: the list a `more` returned stays in an append-only log. Once one of its rows is not what it was (renamed,
+                // gone), the list is no longer true: the log starts again, and the old list goes with it.
+                if log_on && !listed_by_more.is_empty() {
+                    let ids: Vec<i64> = listed_by_more.keys().map(|h| i64::from(*h)).collect();
+                    let now = self.page.identities(&ids).await;
+                    let stale = listed_by_more.iter().any(|(h, then)| {
+                        now.get(&i64::from(*h)).is_none_or(|n| !matches!(then.compare(n), Sameness::Same))
+                    });
+                    if stale {
+                        ctx.restart_log();
+                        listed_by_more.clear();
+                    }
+                }
+                // the rows this prompt lists through a note are acted on by their handle too: they get a baseline as well
+                let note_handles: Vec<u32> = note_now.as_deref().map_or_default(handles_in_note);
+                actionable.extend(
+                    note_handles.iter().map(|h| i64::from(*h)).filter(|h| !actionable.contains(h)).collect::<Vec<_>>(),
+                );
                 let built = ctx.next(StepInputs { task, snapshot: dist.snapshot, note: note_now });
+                if log_on && note_handles.is_empty() && built.prompt.blocks.len() <= 1 {
+                    // the log started again without a note: nothing it remembered is left to go stale
+                    listed_by_more.clear();
+                }
                 phases.prompt_us = micros(t0);
                 if built.plan.stop {
                     return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
@@ -774,6 +804,11 @@ impl Agent {
                 // the model thinks, and while it does the identity of every element it may act on is taken
                 let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
                 baseline = seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect();
+                if log_on && !note_handles.is_empty() {
+                    // what the list said each row was, when the model read it
+                    listed_by_more =
+                        note_handles.iter().filter_map(|h| baseline.get(h).map(|i| (*h, i.clone()))).collect();
+                }
                 let resp = match reply {
                     Ok(r) => r,
                     Err(e) => {
