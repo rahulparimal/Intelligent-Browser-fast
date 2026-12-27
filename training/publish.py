@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from common import MANIFEST, info
@@ -26,6 +27,26 @@ def sha256_of(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def check_report(rep: dict, model_id: str, gguf: Path, name: str) -> None:
+    """The report must be a measurement of THIS file: kind endpoint, the model's id, the file's SHA-256, at least one run of every
+    benchmark task, and some success."""
+    if rep.get("model_kind") != "endpoint":
+        raise SystemExit(f"{name} is a {rep.get('model_kind')!r} report, not a measurement of a model")
+    if rep.get("model") != model_id:
+        raise SystemExit(f"{name} measured {rep.get('model')!r}, not {model_id!r} (evaluate.py --model-name {model_id})")
+    if rep.get("gguf_sha256") != sha256_of(gguf):
+        raise SystemExit(f"{name} does not carry the SHA-256 of {gguf} (evaluate.py --gguf <that file>): it measured another file")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import agent_bench  # noqa: E402  (the task list)
+    summary = rep.get("summary") or {}
+    tasks = summary.get("tasks") or {}
+    missing = [t for t in agent_bench.TASKS if not (tasks.get(t) or {}).get("runs")]
+    if missing:
+        raise SystemExit(f"{name} has no run of task(s) {missing}")
+    if not summary.get("overall_success_rate"):
+        raise SystemExit(f"{name} shows a success rate of 0: nothing was measured to be tuned")
 
 
 def publish(manifest_path: Path, model_id: str, gguf: Path, url: str | None, eval_report: Path | None) -> dict:
@@ -42,8 +63,7 @@ def publish(manifest_path: Path, model_id: str, gguf: Path, url: str | None, eva
         if not eval_report:
             raise SystemExit("a tuned model needs --eval-report (output of evaluate.py against the model itself)")
         rep = json.loads(eval_report.read_text())
-        if rep.get("model_kind") != "endpoint":
-            raise SystemExit(f"{eval_report} is a {rep.get('model_kind')!r} report, not a measurement of a model")
+        check_report(rep, model_id, gguf, str(eval_report))
     url = url or entry["url"]
     if not url.startswith("https://"):
         raise SystemExit("--url must be an https URL where the file will be served from")

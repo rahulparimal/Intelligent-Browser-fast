@@ -19,6 +19,7 @@ import statistics
 from pathlib import Path
 
 from common import info
+from publish import sha256_of
 
 
 def summarise(results: list[dict]) -> dict:
@@ -36,6 +37,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--endpoint", help="OpenAI-compatible base URL of the model, e.g. http://127.0.0.1:8080/v1")
     ap.add_argument("--model-name", default="local")
+    ap.add_argument("--gguf", type=Path, help="the GGUF file the endpoint serves; its SHA-256 goes into the report (publish.py checks it)")
     ap.add_argument("--stand-in", choices=["oracle"], help="use the benchmark's scripted oracle instead of a model")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--tasks", nargs="*")
@@ -56,6 +58,8 @@ def main() -> None:
     why = ba.available()
     if why:
         raise SystemExit(f"cannot evaluate: {why}")
+    if a.endpoint and not (a.gguf and a.gguf.is_file()):
+        raise SystemExit("--endpoint needs --gguf <the file it serves>, so the report can say what was measured")
     base = ba.ab.start_site()
     results = []
     for task in tasks:
@@ -66,7 +70,7 @@ def main() -> None:
             results.append(r)
             info(f"{task} #{i}: ok={r['ok']} calls={r['calls']} prompt_tokens={r['prompt_tokens']} completion_tokens={r['completion_tokens']}")
     report = {"model_kind": "oracle-stand-in" if a.stand_in else "endpoint", "model": "oracle" if a.stand_in else a.model_name,
-              "summary": summarise(results), "results": results,
+              "gguf_sha256": sha256_of(a.gguf) if a.gguf else None, "summary": summarise(results), "results": results,
               "caveat": "four easy tasks on a local test site; an oracle is a script, not a model" if a.stand_in
               else "four easy tasks on a local test site; not evidence about the open web"}
     text = json.dumps(report, indent=1)

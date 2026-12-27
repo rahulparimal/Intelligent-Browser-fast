@@ -29,9 +29,12 @@ Run from the repository root. `data/` and `out/` are git-ignored.
    ```bash
    python3 training/gen_synthetic.py --out data/synth_traces.jsonl --repeats 20      # oracle teacher, 4 tasks: small and repetitive
    ```
-   For real coverage record a strong hosted model on many tasks of your own: start `python3 training/record_proxy.py --upstream
-   https://<provider>/v1 --out data/real_traces.jsonl` and run `intelli-rust run ... --base-url http://127.0.0.1:<port>/v1`.
-   Only record tasks you are entitled to use as training data.
+   For real coverage record a strong hosted model on many tasks of your own: start `OPENAI_API_KEY=... python3 training/record_proxy.py
+   --upstream https://<provider>/v1 --api-key-env OPENAI_API_KEY --out data/real_traces.jsonl --port 8099 --ok` and run
+   `intelli-rust run ... --base-url http://127.0.0.1:8099/v1`. The proxy sends the key from the environment as `Authorization:
+   Bearer`; `--ok` marks the steps recorded in that proxy session as from successful runs (use one proxy session per run you
+   checked, with `--run-id`), which `--only-ok` in step 2 needs. The trace file is created owner-only (0600). Only record tasks
+   you are entitled to use as training data.
 2. **Export with the privacy scrub**
    ```bash
    python3 training/export_runs.py data/synth_traces.jsonl data/real_traces.jsonl --only-ok \
@@ -55,7 +58,8 @@ Run from the repository root. `data/` and `out/` are git-ignored.
 6. **Evaluate against the base model on the same tasks** (needs `llama-server` and the release binary):
    ```bash
    llama-server -m out/ibos-browser-1.5b-q4_k_m.gguf --host 127.0.0.1 --port 8080 &
-   python3 training/evaluate.py --endpoint http://127.0.0.1:8080/v1 --model-name ibos-browser --runs 5 --out eval-tuned.json
+   python3 training/evaluate.py --endpoint http://127.0.0.1:8080/v1 --model-name ibos-browser-1.5b-q4_k_m \
+       --gguf out/ibos-browser-1.5b-q4_k_m.gguf --runs 5 --out eval-tuned.json
    # repeat with the untuned qwen2.5-1.5b-instruct-q4_k_m.gguf --out eval-base.json
    ```
    Report success rate and tokens per task for both. The suite is four easy tasks on a local site; a pass is necessary, not
@@ -65,7 +69,8 @@ Run from the repository root. `data/` and `out/` are git-ignored.
    python3 training/publish.py --id ibos-browser-1.5b-q4_k_m --gguf out/ibos-browser-1.5b-q4_k_m.gguf \
        --url https://<host>/ibos-browser-1.5b-q4_k_m.gguf --eval-report eval-tuned.json
    ```
-   `publish.py` refuses a missing/non-GGUF file, a non-https URL, and a tuned model without an `endpoint` evaluation report. It
+   `publish.py` refuses a missing/non-GGUF file, a non-https URL, and a tuned model without an `endpoint` evaluation report that
+   names this model id, carries the SHA-256 of this exact file, has at least one run of every benchmark task and a success rate above 0. It
    writes the SHA-256 and size into `crates/ibos-model/manifest.json`. Then update the "not published yet" assertions in
    `crates/ibos-model` (manifest test) and `crates/ibos-cli/tests/model.rs`, run `cargo test -p ibos-model -p ibos-cli`, and make
    the tuned model the manifest `default` only if `eval-tuned.json` beats `eval-base.json`.
