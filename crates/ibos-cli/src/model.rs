@@ -183,13 +183,18 @@ async fn install(e: &ModelEntry, yes: bool, force: bool) -> Result<ExitCode> {
     }
 }
 
+/// The installed file of `e`, after hashing it again: a model that was changed on disk is not run.
+fn verified_path(inst: &Installer, e: &ModelEntry) -> Result<std::path::PathBuf> {
+    let path = inst.installed_path(e)?;
+    inst.verify(e).context("the installed model no longer matches its checksum; remove it and install again")?;
+    Ok(path)
+}
+
 /// Start the local server for the default (or given) model. Re-hashes the file first: a model that was changed on disk is not run.
 pub(crate) async fn start_local() -> Result<LocalServer> {
     let m = Manifest::embedded();
     let e = m.default_entry().context("manifest has no default model")?;
-    let inst = installer()?;
-    let path = inst.installed_path(e)?;
-    inst.verify(e).context("the installed model no longer matches its checksum; remove it and install again")?;
+    let path = verified_path(&installer()?, e)?;
     let bin = find_server_binary().ok_or(ModelError::NoServerBinary)?;
     let mut cfg = ServerConfig::new(bin, path, e.ctx);
     cfg.log_file = Some(ibos_search::paths::config_dir().join("logs").join("llama-server.log"));
@@ -206,4 +211,33 @@ async fn serve(e: &ModelEntry) -> Result<ExitCode> {
     tokio::signal::ctrl_c().await?;
     s.stop().await;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hash check before a model is started (C147): same size, other bytes, so only re-hashing notices.
+    #[test]
+    fn a_model_changed_on_disk_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = Installer::new(dir.path()).unwrap();
+        let data = vec![7u8; 4096];
+        let mut e = Manifest::embedded().models[0].clone();
+        e.size_bytes = Some(data.len() as u64);
+        std::fs::create_dir_all(inst.dir(&e)).unwrap();
+        std::fs::write(inst.model_path(&e), &data).unwrap();
+        e.sha256 = ibos_model::install::sha256_file(&inst.model_path(&e)).unwrap();
+        std::fs::write(
+            inst.dir(&e).join("receipt.json"),
+            format!(r#"{{"id":"{}","sha256":"{}","size_bytes":{}}}"#, e.id, e.sha256, data.len()),
+        )
+        .unwrap();
+        assert!(verified_path(&inst, &e).is_ok());
+        let mut other = data;
+        other[100] ^= 1;
+        std::fs::write(inst.model_path(&e), other).unwrap();
+        let err = format!("{:#}", verified_path(&inst, &e).unwrap_err());
+        assert!(err.contains("no longer matches its checksum"), "{err}");
+    }
 }

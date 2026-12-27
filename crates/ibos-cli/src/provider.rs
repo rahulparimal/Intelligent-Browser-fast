@@ -28,6 +28,15 @@ fn nonempty(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
 /// A hosted provider, or a remote `--base-url`, is refused rather than quietly used.
 pub(crate) fn confidential_allows(spec: Option<&str>, base_url: Option<&str>) -> Result<()> {
     let provider = spec.map_or("local", |s| s.split_once(':').map_or(s, |(p, _)| p));
+    // Ollama runs a model whose name ends in `-cloud` (or `:cloud`) on its own servers, whatever the address in front of it says
+    let model = spec.and_then(|s| s.split_once(':')).map_or("", |(_, m)| m).to_ascii_lowercase();
+    if matches!(provider, "ollama" | "compat" | "openai-compatible")
+        && (model.ends_with("-cloud") || model.ends_with(":cloud"))
+    {
+        bail!(
+            "--confidential: the model {model:?} runs on Ollama's servers, not on this computer. Use a model that is stored here; the task is not sent."
+        );
+    }
     let loopback = |default: Option<&str>| base_url.or(default).is_some_and(ibos_llm::net::is_loopback_url);
     let ok = match provider {
         "local" => base_url.is_none(),
@@ -169,6 +178,10 @@ mod tests {
             (Some("compat:m"), Some("https://api.example.com/v1")),
             (Some("local"), Some("https://evil.example/v1")),
             (Some("nope"), None),
+            (Some("ollama:gpt-oss:120b-cloud"), None),
+            (Some("ollama:qwen3-coder:480b-cloud"), None),
+            (Some("ollama:gpt-oss:cloud"), None),
+            (Some("compat:Kimi-K2:1T-CLOUD"), Some("http://127.0.0.1:11434/v1")),
         ] {
             assert!(confidential_allows(spec, base).is_err(), "{spec:?} {base:?}");
         }

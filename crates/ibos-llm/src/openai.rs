@@ -45,6 +45,24 @@ impl OpenAiCompat {
         self
     }
 
+    /// For a task that must not leave this computer: ask the endpoint (`GET /models`, no key, no task text) and refuse it if the
+    /// answer carries the marks of a gateway that passes requests on (a `Via` header, `LiteLLM`, Helicone, Portkey, this repository's
+    /// `record_proxy.py`). Only a mark that is there can be seen: a relay that adds none is not found, and an endpoint that does not
+    /// answer is not refused.
+    ///
+    /// # Errors
+    /// A sentence naming the mark.
+    pub async fn refuse_if_relay(&self) -> Result<(), String> {
+        let Ok(resp) = self.http.get(format!("{}/models", self.base_url)).send().await else { return Ok(()) };
+        match relay_mark(resp.headers()) {
+            Some(h) => Err(format!(
+                "the server on {} passes requests on (its answer carries the header {h:?}); a confidential task is not given to it",
+                self.base_url
+            )),
+            None => Ok(()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn body(req: &ChatRequest) -> Value {
         Self::body_for(req, reasoning_model(&req.model))
@@ -134,6 +152,14 @@ impl OpenAiCompat {
     }
 }
 
+/// The name of a response header that says the answer came through a gateway, if there is one.
+pub(crate) fn relay_mark(h: &reqwest::header::HeaderMap) -> Option<String> {
+    h.keys().map(|k| k.as_str().to_owned()).find(|k| {
+        matches!(k.as_str(), "via" | "forwarded" | "x-intelli-relay")
+            || ["x-litellm-", "helicone-", "x-portkey-", "x-forwarded-"].iter().any(|p| k.starts_with(p))
+    })
+}
+
 /// Models that only take the newer parameter set: `o1`, `o3`, `o4-mini`, `gpt-5` and what follows them, with or without a vendor
 /// prefix (`openai/o3`).
 pub(crate) fn reasoning_model(model: &str) -> bool {
@@ -167,6 +193,18 @@ pub(crate) fn redact(text: &str, key: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_headers_are_recognised() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("content-type", "application/json".parse().unwrap());
+        assert_eq!(relay_mark(&h), None);
+        for name in ["via", "x-intelli-relay", "x-litellm-call-id", "helicone-id", "x-portkey-trace-id"] {
+            let mut h = h.clone();
+            h.insert(reqwest::header::HeaderName::from_static(name), "1".parse().unwrap());
+            assert_eq!(relay_mark(&h).as_deref(), Some(name));
+        }
+    }
 
     #[test]
     fn parses_usage_including_cached_tokens() {

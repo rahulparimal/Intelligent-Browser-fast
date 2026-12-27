@@ -43,9 +43,17 @@ Set-Content "$Harness\docs\leave.md" "Employees receive twenty five days of annu
 Set-Content "$Harness\docs\security.md" "All laptops must use disk encryption. Multi-factor authentication is mandatory for e-mail and VPN."
 & $IR index "$Harness\docs" *> $null; if ($LASTEXITCODE -eq 0) { Ok "indexed sample documents" } else { Bad "index" }
 if ((& $IR search "annual leave days" 2>&1) -match "leave") { Ok "search finds the leave policy" } else { Bad "search" }
-& $IR model install < $null *> $null; if ($LASTEXITCODE -ne 0) { Ok "model install refuses without consent (or while unpublished)" } else { Bad "model install ran without consent" }
-& $IR run "x" --confidential --model anthropic --headless *> $null; if ($LASTEXITCODE -ne 0) { Ok "confidential task refuses a hosted model" } else { Bad "confidential run accepted a hosted model" }
-& $IR run "x" --confidential --headless *> $null; if ($LASTEXITCODE -ne 0) { Ok "confidential task without a local model fails closed" } else { Bad "confidential run started without a local model" }
+# dummy keys: a refusal below must come from the confidentiality guard, not from "no key"
+$env:ANTHROPIC_API_KEY = "sk-harness-dummy-not-a-key"; $env:OPENAI_API_KEY = "sk-harness-dummy-not-a-key"
+$defaultPinned = [bool](($st | ConvertFrom-Json).models | Where-Object { $_.default -and $_.pinned })
+if ($defaultPinned) {
+  $o = (& $IR model install < $null 2>&1) -join "`n"
+  if ($LASTEXITCODE -eq 0) { Bad "model install ran without consent" } elseif ($o -match "needs your consent") { Ok "model install refuses without consent" } else { Bad "model install refused for another reason: $o" }
+} else { Skp "consent for model install: not testable while the default model has no pinned checksum (the refusal seen is 'no pinned checksum')" }
+$o = (& $IR run "x" --confidential --model anthropic --headless 2>&1) -join "`n"
+if ($LASTEXITCODE -eq 0) { Bad "confidential run accepted a hosted model" } elseif ($o -match "would send the task off this machine") { Ok "confidential task refuses a hosted model (with an API key set)" } else { Bad "refused for another reason: $o" }
+$o = (& $IR run "x" --confidential --headless 2>&1) -join "`n"
+if ($LASTEXITCODE -eq 0) { Bad "confidential run started without a local model" } elseif ($o -match "is not installed") { Ok "confidential task without a local model fails closed (and does not use the key)" } else { Bad "failed for another reason: $o" }
 
 Step "3. browser (needs Edge, Chrome or Chromium)"
 if ($doctor -match "\[ok  \] browser") {
@@ -60,7 +68,7 @@ if ($doctor -match "\[ok  \] browser") {
 Step "4. local model"
 if (-not $WithModel) { Skp "not requested (pass -WithModel)" }
 elseif (-not (Get-Command llama-server -ErrorAction SilentlyContinue) -and -not $env:IBOS_LLAMA_SERVER) { Skp "llama-server not found: install llama.cpp (winget install llama.cpp) or set IBOS_LLAMA_SERVER" }
-elseif ($st -match '"pinned": false') { Skp "the model is not published yet (no pinned checksum in this build). See docs\MODEL-TRAINING.md" }
+elseif (-not $defaultPinned) { Skp "the default model is not published yet (no pinned checksum in this build). See docs\MODEL-TRAINING.md" }
 else {
   & $IR model install; if ($LASTEXITCODE -eq 0) { Ok "model installed and verified" } else { Bad "model install" }
   $p = Start-Process $IR -ArgumentList "model","serve" -RedirectStandardOutput "$Harness\serve.log" -RedirectStandardError "$Harness\serve.err" -PassThru -WindowStyle Hidden
@@ -68,6 +76,11 @@ else {
   1..120 | ForEach-Object { if (-not $url -and (Test-Path "$Harness\serve.log")) { $m = Select-String -Path "$Harness\serve.log" -Pattern 'http://127.0.0.1:\d+/v1' | Select-Object -First 1; if ($m) { $url = $m.Matches[0].Value } }; if (-not $url) { Start-Sleep 1 } }
   if ($url) { Ok "model server is up on $url (loopback only)" } else { Bad "model server did not start (see $Harness\serve.err)" }
   Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  $page = Join-Path $Repo "fixtures\pages\login.html"
+  if ((Test-Path $page) -and ($doctor -match "\[ok  \] browser")) {
+    $o = (& $IR run "open file://$page and say what the page title is" --confidential --headless --max-steps 5 2>&1) -join "`n"
+    if ($o -match "confidential task: local model only") { Ok "confidential task ran with the local model (whether it solved the task is not judged here)" } else { Bad "confidential run with the model: $o" }
+  } else { Skp "confidential run with the model: needs a browser and the fixture page" }
 }
 
 Write-Host ""; Write-Host "passed: $script:pass   failed: $script:fail   skipped: $script:skip"

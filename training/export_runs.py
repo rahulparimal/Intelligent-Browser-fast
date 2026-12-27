@@ -22,7 +22,11 @@ from common import Scrubber, info, parse_actions, read_jsonl, write_jsonl
 
 
 def load_list(p: Path | None) -> list[str]:
-    return [l.rstrip("\n") for l in open(p, encoding="utf-8") if l.strip()] if p else []
+    # utf-8-sig: a file saved by Windows with a byte order mark must not hide its first value
+    if not p:
+        return []
+    with open(p, encoding="utf-8-sig") as f:
+        return [l.rstrip("\r\n") for l in f if l.strip()]
 
 
 def export(traces: list[dict], scrub: Scrubber, only_ok: bool = False) -> tuple[list[dict], collections.Counter]:
@@ -39,14 +43,15 @@ def export(traces: list[dict], scrub: Scrubber, only_ok: bool = False) -> tuple[
         if parse_actions(reply) is None:
             dropped["not-a-valid-action"] += 1
             continue
+        system, user, reply = scrub.clean(system), scrub.clean(user), scrub.clean(reply)  # hash what is exported, not what was masked
         key = hashlib.sha256(f"{system}\0{user}\0{reply}".encode()).hexdigest()
         if key in seen:
             dropped["duplicate"] += 1
             continue
         seen.add(key)
         out.append({
-            "prompt": [{"role": "system", "content": scrub.clean(system)}, {"role": "user", "content": scrub.clean(user)}],
-            "completion": [{"role": "assistant", "content": scrub.clean(reply)}],
+            "prompt": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "completion": [{"role": "assistant", "content": reply}],
             "meta": {"source": t.get("source", "recorded"), "id": key[:12]},
         })
     return out, dropped

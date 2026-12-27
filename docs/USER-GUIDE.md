@@ -5,7 +5,7 @@ English, (3) keeps private data (passwords, cards, addresses) in an encrypted st
 AI model that runs on your own computer, so confidential work never leaves it.
 
 > **What has been checked, and what has not** is listed in [the last section](#what-has-been-verified-and-what-has-not). Short
-> version: everything below works with a hosted model or the scripted stand-in; **the small local model is not published yet**, so
+> version: everything below works with the scripted stand-in; **no hosted model was run**; **the small local model is not published yet**, so
 > `model install` refuses until a maintainer pins its checksum ([MODEL-TRAINING.md](MODEL-TRAINING.md)).
 
 ## 1. Install
@@ -58,6 +58,15 @@ intelli-rust run "open https://intranet.example/hr and read the leave balance" -
 `--confidential` means: only a model on this computer may see the task. It uses the local model, or a server on `localhost`. It
 refuses `--model anthropic|openai` and any remote `--base-url`, and if no local model is available it **stops** instead of
 quietly using a hosted one. Without `--confidential` you choose the model as usual.
+
+What the program can and cannot check for a server on `localhost` (`--model ollama` or `compat:<name>`):
+* It checks the **address** (a real loopback address; no proxy is used; redirects are refused) and refuses Ollama model names that end
+  in `-cloud` or `:cloud`, which Ollama runs on its own servers.
+* It cannot see what the program on that port does with the request. A gateway or relay on `localhost` that passes requests on to a
+  hosted service (LiteLLM, `training/record_proxy.py` with a hosted `--upstream`, Ollama configured with a cloud model, a port
+  forwarded to another machine) gets the task. The program refuses a server whose answer to `GET /models` carries a gateway header
+  (`Via`, `X-LiteLLM-*`, `Helicone-*`, `X-Portkey-*`, `X-Intelli-Relay`), but a relay that adds none is not found. **You** must
+  make sure the program on that port keeps the task on this computer. Every such run prints a line saying so.
 Documents follow the same idea: anything not labelled otherwise is confidential (see `intelli-rust label --help`; `index
 --allow-hosted` is how you say a hosted model may see a folder).
 
@@ -97,7 +106,7 @@ intelli-rust admin                      # settings and admin page
 | `checksum mismatch ... deleted` | The download was corrupted or tampered with; nothing was installed. Retry; if it repeats, do not use that mirror |
 | `could not find llama-server` | Install llama.cpp, put `llama-server` on `PATH`, or set `IBOS_LLAMA_SERVER=/full/path` |
 | `the model server did not become ready` | See `<config>/logs/llama-server.log`; usually too little memory or an old llama.cpp |
-| `this task is confidential and no local model is available` | Install the model, or drop `--confidential` if a hosted model may see the task |
+| `model local is not installed; run `intelli-rust model install`` (on `run --confidential`) | Install the model, or drop `--confidential` if a hosted model may see the task |
 | `no Chrome, Chromium or Edge found` | Install one, or set `INTELLI_BROWSER` to its path |
 | Chromium refuses to start as root | `--allow-no-sandbox` or `INTELLI_NO_SANDBOX=1` (trusted sites only) |
 | `No LLM configured` | Set an API key, or pass `--model local|ollama:<m>|compat:<m> --base-url ...` |
@@ -113,7 +122,7 @@ scripts/local-harness.sh --with-model       # also installs and serves the local
 .\scripts\local-harness.ps1                 # Windows; add -WithModel for the model step
 ```
 It reports `[pass]`, `[FAIL]` and `[skip]` for: version and `doctor`; `model status`; indexing and searching two sample files;
-`model install` refused without consent; a confidential run refused with a hosted model and without a local one; (if a browser
+`model install` refused without consent (checked by the text of the refusal); a confidential run refused with a hosted model (text of the refusal, with a dummy API key set) and without a local one; (if a browser
 is found) `distill` of a test page and the four benchmark tasks driven by the scripted stand-in model; (with `--with-model` and
 `llama-server`) install, serve on loopback, health check. The stand-in is a script that knows the right answers: those tasks
 passing shows the browser agent works, **not** that any language model can do them. Set `HARNESS_DIR` to use another folder.
@@ -123,7 +132,7 @@ passing shows the browser agent works, **not** that any language model can do th
 * Unit and integration tests: downloader against a fake HTTP server (consent, checksum mismatch, resume, atomic install, placeholder
   refusal), runner against a fake `llama-server` (loopback-only binding, random ports, early exit, timeout, cleanup), routing
   (confidential never reaches a hosted model), the `model` and `--confidential` commands, the training scripts' privacy scrub.
-* `scripts/local-harness.sh` ran end to end: 11 passed, 0 failed, 1 skipped (the model step).
+* `scripts/local-harness.sh` ran end to end: 10 passed, 0 failed, 2 skipped (the model install consent check and the model step, both because no model is published). Its confidentiality checks fail on a build with the two guards removed (checked), and it sets a dummy API key so a refusal cannot be "no key". `--with-model` with a published model was never run.
 
 **Not verified**
 * **No real model was downloaded, trained, run or evaluated.** The default entry's checksum is a placeholder; the browser-use

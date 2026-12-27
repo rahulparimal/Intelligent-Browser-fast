@@ -1440,6 +1440,7 @@ name = "ibos-model"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.3.4",
  "hex",
  "ibos-ctx",
  "ibos-llm",
