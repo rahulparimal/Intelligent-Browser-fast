@@ -1189,8 +1189,8 @@ impl Agent {
                 };
                 model_calls += 1;
                 ctx.record_usage_for(&req.model, resp.usage);
-                // the model and effort of every request, and nothing of the page
-                if let Some(c) = &call {
+                // with routing, the model and effort of every request, and nothing of the page (without it the model never changes)
+                if let Some(c) = call.as_ref().filter(|_| self.cfg.routing.is_some()) {
                     self.audit(
                         n,
                         &json!({"model_call": {"model": c.model, "effort": c.effort, "route": c.reason, "failures_in_a_row": fails}}),

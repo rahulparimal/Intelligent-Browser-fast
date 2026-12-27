@@ -107,7 +107,7 @@ mod tests {
             "open the site, then search for shoes, then add the first one to the basket",
             "log in; open settings; change the language",
             "1. open the page\n2. click login\n3. read the title",
-            "- open the page\n- click login",
+            "- open the page\n- click login\n- read the title",
             "Open the page. Click login. Read the title.",
             "open it and after that click login and afterwards read the title",
         ] {
@@ -115,6 +115,7 @@ mod tests {
         }
         for t in [
             "read the title of the page",
+            "- open the page\n- click login",
             "open example.com and read the title",
             "open example.com, then read the title",
             "Read the title. Thanks",
