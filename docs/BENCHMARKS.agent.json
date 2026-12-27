@@ -18,7 +18,7 @@
     },
     "inbox": {
       "calls": 11,
-      "input_tokens": 25779
+      "input_tokens": 25852
     },
     "login": {
       "calls": 3,
@@ -34,7 +34,7 @@
     },
     "rustdoc": {
       "calls": 6,
-      "input_tokens": 4780
+      "input_tokens": 4788
     },
     "shop": {
       "calls": 10,
@@ -43,6 +43,6 @@
   },
   "total": {
     "calls": 59,
-    "input_tokens": 72756
+    "input_tokens": 72837
   }
 }

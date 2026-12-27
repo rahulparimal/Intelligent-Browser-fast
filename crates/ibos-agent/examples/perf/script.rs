@@ -63,6 +63,49 @@ fn reply(actions: &[A], syntax: Syntax) -> String {
     }
 }
 
+/// The page as it is now: the lines of the last whole page (`page:` header) with the regions of the later blocks applied. A region
+/// whose anchor is not in the page is a panic, so the harness also checks the log format. Without a `page:` line (a prompt that is
+/// not a log) every line is returned as it stands.
+fn current_lines(tail: &str) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    enum At {
+        Page,
+        Skip,
+        Region(usize),
+    }
+    let key = |l: &str| l.split(' ').next().and_then(|w| w.parse::<u32>().ok());
+    let outcome = |l: &str| l.split_once(". ").is_some_and(|(n, r)| n.parse::<u32>().is_ok() && r.contains(" -> "));
+    let mut rows: Vec<String> = Vec::new();
+    let mut at = At::Skip;
+    let mut seen_page = false;
+    for l in tail.lines() {
+        if l.starts_with("page: ") {
+            rows.clear();
+            (seen_page, at) = (true, At::Page);
+        } else if !seen_page {
+        } else if outcome(l) || l.starts_with("page changed") || l.starts_with("page unchanged") {
+            at = At::Skip;
+        } else if let Some((a, b)) = l.strip_prefix('@').and_then(|r| r.trim_end_matches(" (none)").split_once("..")) {
+            let find = |h: &str| rows.iter().position(|r| key(r).is_some_and(|k| k.to_string() == h));
+            let from = if a == "start" { 0 } else { find(a).unwrap_or_else(|| panic!("missing anchor {a}")) + 1 };
+            let to = if b == "end" { rows.len() } else { find(b).unwrap_or_else(|| panic!("missing anchor {b}")) };
+            assert!(from <= to, "region {a}..{b} out of order");
+            rows.drain(from..to);
+            at = At::Region(from);
+        } else {
+            match at {
+                At::Page => rows.push(l.to_owned()),
+                At::Region(i) => {
+                    rows.insert(i, l.to_owned());
+                    at = At::Region(i + 1);
+                }
+                At::Skip => {}
+            }
+        }
+    }
+    if seen_page { rows } else { tail.lines().map(str::to_owned).collect() }
+}
+
 /// `(handle, role, text)` of every element line of the prompt's tail, in the old (`[12]<btn> text`) or the compact
 /// (`12 btn text`) syntax.
 pub fn view(req: &ChatRequest) -> Vec<(u32, String, String)> {
@@ -70,7 +113,8 @@ pub fn view(req: &ChatRequest) -> Vec<(u32, String, String)> {
     // lines whose text ends in `~` stand for the name of the row's link, which may come later: fill them in when it does
     let mut waiting: Vec<usize> = Vec::new();
     let mut last_link = String::new();
-    for l in req.prompt.tail.lines() {
+    for l in current_lines(&req.prompt.tail) {
+        let l = l.as_str();
         if let Some(rest) = l.strip_prefix('[')
             && let Some((h, rest)) = rest.split_once("]<")
             && let (Ok(h), Some((r, t))) = (h.parse(), rest.split_once("> "))
@@ -205,7 +249,7 @@ pub fn tasks() -> Vec<Task> {
                     // a checked box stays listed, so the next one still unchecked is the one to click
                     let all: Vec<u32> = view(req)
                         .into_iter()
-                        .filter(|v| v.1 == "chk" && v.2.contains("Invoice") && !v.2.contains("[checked]"))
+                        .filter(|v| v.1 == "chk" && v.2.contains("Invoice") && !v.2.contains("[checked"))
                         .map(|v| v.0)
                         .collect();
                     reply(&[A::Click(need!(all.first().copied(), s))], s)

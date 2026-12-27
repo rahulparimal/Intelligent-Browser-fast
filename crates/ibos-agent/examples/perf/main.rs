@@ -101,6 +101,10 @@ struct TaskResult {
     raw: Vec<Vec<[String; 3]>>,
     /// per call of every run: the blocks of the log and how many of the last ones carry a cache marker
     logs: Vec<Vec<(Vec<String>, usize)>>,
+    /// the actions of every run with the handle numbers masked, to compare designs on equal work
+    actions: Vec<Vec<String>>,
+    /// the handles clicked by every run, unmasked
+    clicks: Vec<Vec<u32>>,
     /// total input tokens of each run
     totals: Vec<usize>,
     /// tokens of the page text alone (from the `page:` line to the end of the prompt) summed over the calls of each run
@@ -113,7 +117,9 @@ struct TaskResult {
 }
 
 #[allow(clippy::struct_excessive_bools)]
+#[derive(Clone)]
 struct Args {
+    check_actions: bool,
     write: Option<String>,
     runs: usize,
     mode: Mode,
@@ -130,6 +136,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut a = Args {
+        check_actions: false,
         write: None,
         runs: 5,
         mode: Mode::Single,
@@ -159,6 +166,7 @@ fn parse_args() -> Args {
             }
             "--only" => a.only = it.next(),
             "--check" => a.check = it.next(),
+            "--check-actions" => a.check_actions = true,
             "--label" => a.label = it.next().unwrap_or_default(),
             "--section" => a.section = it.next().unwrap_or_default(),
             _ => {}
@@ -230,7 +238,32 @@ async fn main() {
         if args.only.as_deref().is_some_and(|o| o != task.name) {
             continue;
         }
-        results.push(run_task(&browser, &base, &task, &args).await);
+        let r = run_task(&browser, &base, &task, &args).await;
+        if args.check_actions && args.append {
+            // the same script on the stateless prompts must do the same things
+            let plain = Args { append: false, ..args.clone() };
+            let other = run_task(&browser, &base, &task, &plain).await;
+            for (a, b) in r.actions.iter().zip(&other.actions) {
+                if a != b {
+                    eprintln!("ACTIONS DIFFER in {}:\n  log:       {a:?}\n  stateless: {b:?}", task.name);
+                    std::process::exit(3);
+                }
+            }
+            // `inbox` ticks eight different boxes
+            if task.name == "inbox" && args.mode == Mode::Single {
+                for c in &r.clicks {
+                    let mut boxes: Vec<u32> = c.iter().copied().take(8).collect();
+                    boxes.sort_unstable();
+                    boxes.dedup();
+                    if boxes.len() != 8 {
+                        eprintln!("inbox clicked {} different boxes in its first 8 clicks, not 8: {c:?}", boxes.len());
+                        std::process::exit(3);
+                    }
+                }
+            }
+            eprintln!("{}: same actions with and without the log", task.name);
+        }
+        results.push(r);
     }
     browser.close().await;
     let _ = child.kill();
@@ -269,6 +302,14 @@ async fn main() {
             r.per_call = per;
         }
     }
+    for r in &results {
+        eprintln!(
+            "task {} weighted {:.0} raw {}",
+            r.name,
+            weighted_as_sent(r, &tok, 0.05, 1.25, 512),
+            r.totals.last().copied().unwrap_or(0)
+        );
+    }
     if let Some((path, buf)) = pairs {
         std::fs::write(path, buf).unwrap();
     }
@@ -298,6 +339,17 @@ async fn main() {
     if results.iter().any(|r| r.ok.iter().any(|o| !o)) {
         eprintln!("some scripted runs did not finish with a successful `done`");
         std::process::exit(2);
+    }
+}
+
+/// `click 12` becomes `click #`: handles are browser node ids and differ between two runs.
+fn mask_handle(action: &str) -> String {
+    let mut w = action.splitn(3, ' ');
+    match (w.next(), w.next(), w.next()) {
+        (Some(v @ ("click" | "type" | "select" | "more")), Some(h), rest) if h.parse::<u32>().is_ok() => {
+            format!("{v} # {}", rest.unwrap_or(""))
+        }
+        _ => action.to_owned(),
     }
 }
 
@@ -339,6 +391,10 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
             eprintln!("  answer: {}", report.answer);
         }
         res.steps.push(report.steps.len());
+        res.actions.push(report.steps.iter().map(|s| mask_handle(&s.action)).collect());
+        res.clicks.push(
+            report.steps.iter().filter_map(|s| s.action.strip_prefix("click ").and_then(|h| h.parse().ok())).collect(),
+        );
         let reqs = llm.requests();
         if let Some(n) = std::env::var("PERF_DUMP").ok().and_then(|v| v.parse::<usize>().ok())
             && let Some(r) = reqs.get(n)
