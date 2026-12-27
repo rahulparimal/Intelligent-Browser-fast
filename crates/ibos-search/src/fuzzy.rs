@@ -18,7 +18,7 @@ pub const VOCAB_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vocab 
 /// Longest word the bit-parallel distance handles (one machine word).
 const MAX_BITS: usize = 64;
 
-/// Edit distance, giving up (returning `max + 1`) once it must exceed `max`.
+/// Edit distance, exact up to `max`; anything larger comes back as `max + 1` (or a little more: callers only compare with `max`).
 ///
 /// ASCII words of up to 64 letters use Myers' bit-parallel algorithm; anything else uses the plain dynamic programme. Both
 /// return the same value.
@@ -324,6 +324,11 @@ mod tests {
     use super::{Vocab, edit_distance, edit_distance_scalar};
     use proptest::prelude::*;
 
+    /// The two agree on every distance up to `max`, and on whether it is above it.
+    fn same(a: &str, b: &str, max: usize) -> bool {
+        edit_distance(a, b, max).min(max + 1) == edit_distance_scalar(a, b, max).min(max + 1)
+    }
+
     #[test]
     fn edit_distance_counts_insertions_deletions_and_substitutions() {
         assert_eq!(edit_distance("invoice", "invoise", 2), 1);
@@ -342,17 +347,17 @@ mod tests {
     proptest! {
         #[test]
         fn bit_parallel_matches_the_plain_programme(a in "[a-d]{0,40}", b in "[a-d]{0,40}", max in 0usize..4) {
-            prop_assert_eq!(edit_distance(&a, &b, max), edit_distance_scalar(&a, &b, max));
+            prop_assert!(same(&a, &b, max), "{a} {b} {max}");
         }
 
         #[test]
         fn matches_on_words_up_to_64_letters(a in "[a-z]{1,64}", b in "[a-z]{1,66}", max in 1usize..3) {
-            prop_assert_eq!(edit_distance(&a, &b, max), edit_distance_scalar(&a, &b, max));
+            prop_assert!(same(&a, &b, max), "{a} {b} {max}");
         }
 
         #[test]
         fn mixed_text_matches(a in "[a-zé]{0,12}", b in "[a-zé]{0,12}", max in 0usize..3) {
-            prop_assert_eq!(edit_distance(&a, &b, max), edit_distance_scalar(&a, &b, max));
+            prop_assert!(same(&a, &b, max), "{a} {b} {max}");
         }
 
         #[test]

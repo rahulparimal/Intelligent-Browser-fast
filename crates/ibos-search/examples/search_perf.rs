@@ -151,6 +151,9 @@ fn main() {
         let (a, b, c) = timed(&store, qs);
         println!("{name:20} p50 {a:6.2}  p95 {b:6.2}  p99 {c:6.2} ms");
     }
+    let repeat = vec![groups[0].1[0].clone(); 200];
+    let (a, b, c) = timed(&store, &repeat);
+    println!("{:20} p50 {a:6.3}  p95 {b:6.3}  p99 {c:6.3} ms", "repeated query");
     // a label write while an index runs is measured by the tests, not here
     if keep.is_some() {
         println!("kept at {}", root.display());

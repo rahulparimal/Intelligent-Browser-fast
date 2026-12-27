@@ -117,6 +117,10 @@ pub struct LiteStore {
     /// Callers waiting for the connection. The indexer yields between batches while this is non-zero, so a label or access-list
     /// write is never starved by a long run of batches.
     waiting: AtomicUsize,
+    /// Repeated searches. See [`crate::cache`].
+    cache: crate::cache::ResultCache,
+    /// Opened read-only and used for nothing but `PRAGMA data_version`, so that it can never write.
+    probe: Mutex<Connection>,
 }
 
 /// Explicit labels: `(documents, folders)`, each `(path, label)`.
@@ -161,6 +165,11 @@ impl LiteStore {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let reader = Connection::open(&path)?;
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        let probe = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        probe.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self {
             path,
             db: Mutex::new(db),
@@ -169,6 +178,8 @@ impl LiteStore {
             vocab: crate::fuzzy::VocabCache::default(),
             reader: Mutex::new(reader),
             waiting: AtomicUsize::new(0),
+            cache: crate::cache::ResultCache::default(),
+            probe: Mutex::new(probe),
         };
         store.migrate()?;
         Ok(store)
@@ -177,6 +188,28 @@ impl LiteStore {
     /// Read documents in restricted worker processes from now on (see [`crate::sandbox`]); `None` reads them in this process.
     pub fn set_sandbox(&self, sandbox: Option<crate::sandbox::Sandbox>) {
         *self.sandbox.lock().unwrap_or_else(PoisonError::into_inner) = sandbox;
+    }
+
+    /// Count searches against this memory budget (the process-wide one, so the cache is shed under pressure). The cache holds
+    /// at most 256 results and 4 MB whatever the budget allows.
+    pub fn set_memory_budget(&self, budget: ibos_mem::MemoryBudget) {
+        self.cache.set_budget(budget);
+    }
+
+    /// Drop every cached result.
+    pub fn clear_result_cache(&self) {
+        self.cache.clear();
+    }
+
+    pub fn cache_stats(&self) -> crate::cache::CacheStats {
+        self.cache.stats()
+    }
+
+    /// SQLite's `data_version`: changes whenever any connection (this process's indexer, a label write, the Python indexer)
+    /// commits to the index file.
+    fn data_version(&self) -> i64 {
+        let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+        probe.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(-1)
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -799,6 +832,12 @@ impl LiteStore {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        // -1 means the version could not be read: never cached
+        let version = self.data_version();
+        let key = (version >= 0).then(|| crate::cache::Key::new(query, limit, group, fuzzy, &cfg, access, version));
+        if let Some(hits) = key.as_ref().and_then(|k| self.cache.get(k)) {
+            return Ok(hits);
+        }
         let principals = access.clean();
         let fetch = if group { limit * 6 } else { limit };
         let sql = format!(
@@ -827,7 +866,7 @@ impl LiteStore {
                 break;
             }
             if terms.len() == 1 {
-                return Ok(Vec::new());
+                break;
             }
         }
         let mut seen = HashSet::new();
@@ -857,6 +896,9 @@ impl LiteStore {
         };
         for (h, l) in hits.iter_mut().zip(labels) {
             h.sensitivity = l;
+        }
+        if let Some(k) = key {
+            self.cache.put(k, &hits);
         }
         Ok(hits)
     }
