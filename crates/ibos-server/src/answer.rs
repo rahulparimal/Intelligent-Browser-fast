@@ -108,6 +108,8 @@ fn friendly(e: &LlmError, cfg: &Settings, quiet: bool) -> String {
         LlmError::Http { status, body } => format!("The AI endpoint returned HTTP {status}: {body}"),
         LlmError::Transport(d) => format!("Could not reach the AI endpoint at {} ({d})", cfg.llm_base_url),
         LlmError::Format(_) => "The AI endpoint returned an unexpected response".into(),
+        LlmError::Truncated => "The AI endpoint cut its answer off at the output limit".into(),
+        LlmError::Refused(_) => "The AI model declined to answer".into(),
         LlmError::ScriptExhausted => e.to_string(),
     }
 }

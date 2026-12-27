@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::openai::redact;
 use crate::retry::RetryPolicy;
-use crate::{ChatRequest, ChatResponse, Llm, LlmError, clip};
+use crate::{ChatRequest, ChatResponse, Llm, LlmError, ModelProfile, Provider, StopReason, clip};
 
 const VERSION: &str = "2023-06-01";
 
@@ -57,7 +57,15 @@ impl Anthropic {
 
     pub(crate) fn body(req: &ChatRequest) -> Value {
         let (system, messages) = req.prompt.to_anthropic();
-        json!({"model": req.model, "max_tokens": req.max_tokens, "temperature": req.temperature, "system": system, "messages": messages})
+        let p = ModelProfile::for_model(Provider::Anthropic, &req.model);
+        let mut body = json!({"model": req.model, "max_tokens": req.max_tokens.max(p.min_output_tokens), "system": system, "messages": messages});
+        if p.send_temperature {
+            body["temperature"] = json!(req.temperature);
+        }
+        if let Some(effort) = p.effort {
+            body["output_config"] = json!({"effort": effort});
+        }
+        body
     }
 
     pub(crate) fn parse(v: &Value) -> Result<ChatResponse, LlmError> {
@@ -75,13 +83,21 @@ impl Anthropic {
             u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
         );
         // Anthropic reports uncached, cache-read and cache-write input separately; the prompt is all three.
+        let stop = match v["stop_reason"].as_str() {
+            Some("end_turn" | "stop_sequence") | None => StopReason::End,
+            Some("max_tokens") => StopReason::MaxTokens,
+            Some("refusal") => StopReason::Refusal,
+            Some(other) => StopReason::Other(other.to_owned()),
+        };
         Ok(ChatResponse {
             text,
             usage: Usage {
                 prompt: fresh + read + created,
                 completion: u["output_tokens"].as_u64().unwrap_or(0),
                 cached_prompt: read,
+                cache_write: created,
             },
+            stop,
         })
     }
 }
@@ -116,7 +132,7 @@ impl Llm for Anthropic {
                     ));
                 }
                 let v: Value = serde_json::from_str(&text).map_err(|e| (LlmError::Format(e.to_string()), None))?;
-                Self::parse(&v).map_err(|e| (e, None))
+                Self::parse(&v).and_then(ChatResponse::complete).map_err(|e| (e, None))
             })
             .await
     }
@@ -150,11 +166,50 @@ mod tests {
         assert_eq!(b["max_tokens"], 100);
     }
 
+    fn with_model(model: &str, max_tokens: u32) -> ChatRequest {
+        ChatRequest { model: model.into(), max_tokens, ..req() }
+    }
+
+    #[test]
+    fn golden_body_for_a_current_claude_model() {
+        let b = Anthropic::body(&with_model("claude-sonnet-5-5", 256));
+        assert!(b.get("temperature").is_none(), "current Claude models reject sampling parameters");
+        assert_eq!(b["output_config"], json!({"effort": "low"}));
+        assert_eq!(b["max_tokens"], 2048, "thinking counts towards the limit: never below 2,048");
+        assert_eq!(Anthropic::body(&with_model("claude-opus-5-6", 8000))["max_tokens"], 8000);
+        let mut keys: Vec<_> = b.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["max_tokens", "messages", "model", "output_config", "system"]);
+    }
+
+    #[test]
+    fn golden_body_for_older_and_unknown_models_keeps_temperature_and_adds_nothing() {
+        for m in ["claude-sonnet-4-6", "mystery-model"] {
+            let b = Anthropic::body(&with_model(m, 256));
+            assert_eq!((b["temperature"].as_f64(), b["max_tokens"].as_u64()), (Some(0.0), Some(256)), "{m}");
+            assert!(b.get("output_config").is_none(), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_cut_off_or_refused_reply_is_never_handed_on() {
+        let cut = json!({"content": [{"type": "text", "text": "{\"a\":\"back\"}"}], "stop_reason": "max_tokens", "usage": {}});
+        let r = Anthropic::parse(&cut).unwrap();
+        assert!(matches!(r.complete(), Err(LlmError::Truncated)), "text that parses is still not used");
+        let no = json!({"content": [], "stop_reason": "refusal", "usage": {}});
+        assert!(matches!(Anthropic::parse(&no).unwrap().complete(), Err(LlmError::Refused(_))));
+        let ok = json!({"content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn", "usage": {}});
+        assert!(Anthropic::parse(&ok).unwrap().complete().is_ok());
+    }
+
     #[test]
     fn usage_sums_fresh_read_and_written_input() {
         let v = json!({"content": [{"type": "text", "text": "he"}, {"type": "text", "text": "llo"}], "usage": {"input_tokens": 50, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 100, "output_tokens": 7}});
         let r = Anthropic::parse(&v).unwrap();
-        assert_eq!((r.text.as_str(), r.usage), ("hello", Usage { prompt: 1050, completion: 7, cached_prompt: 900 }));
+        assert_eq!(
+            (r.text.as_str(), r.usage),
+            ("hello", Usage { prompt: 1050, completion: 7, cached_prompt: 900, cache_write: 100 })
+        );
         assert!(Anthropic::parse(&json!({})).is_err());
     }
 }

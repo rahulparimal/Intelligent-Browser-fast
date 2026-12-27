@@ -145,3 +145,15 @@ Before the browser starts: 4 MB.
 | rustdoc | 160 | 160 |
 
 <!-- END perf:agent -->
+
+## Step log
+
+### Step 1: harness
+Baseline: 59 calls, 71,170 input tokens (design: 59 / 71,202). System prompt 303 tokens. Agent RSS after rustdoc 160 MB.
+
+### Step 2: provider profiles
+No token change (request bodies only): 59 calls, 71,170 tokens. Anthropic body for current Claude models: no `temperature`,
+`output_config.effort = "low"`, `max_tokens` at least 2,048 (was 256 and `temperature: 0`); the agent default output limit is 2,048.
+Replies stopped by `max_tokens`, `refusal` or any non-end reason are errors and are never executed. Golden body tests cover
+current, older and unknown models. **Not done:** the one manual live call per provider (no API key or network in this
+environment); the parameters were checked against the Claude API reference only, not against the live API.

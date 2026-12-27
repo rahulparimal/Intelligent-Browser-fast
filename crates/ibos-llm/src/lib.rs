@@ -9,6 +9,7 @@
 mod anthropic;
 pub mod net;
 mod openai;
+mod profile;
 mod retry;
 mod scripted;
 
@@ -18,6 +19,7 @@ use ibos_ctx::usage::Usage;
 
 pub use anthropic::Anthropic;
 pub use openai::OpenAiCompat;
+pub use profile::{ModelProfile, Provider};
 pub use retry::RetryPolicy;
 pub use scripted::{FnLlm, ScriptedLlm};
 
@@ -35,6 +37,19 @@ pub struct ChatRequest {
 pub struct ChatResponse {
     pub text: String,
     pub usage: Usage,
+    pub stop: StopReason,
+}
+
+/// Why the model stopped. Only [`StopReason::End`] is a complete reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    End,
+    /// Cut off by the output limit (thinking counts towards it).
+    MaxTokens,
+    /// Declined by the provider's safety systems.
+    Refusal,
+    /// Anything else the provider reported.
+    Other(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +60,10 @@ pub enum LlmError {
     Transport(String),
     #[error("unexpected response from the endpoint: {0}")]
     Format(String),
+    #[error("the reply was cut off by the output limit; it was not used")]
+    Truncated,
+    #[error("the model declined to answer (stop reason: {0})")]
+    Refused(String),
     #[error("no scripted reply left")]
     ScriptExhausted,
 }
@@ -55,7 +74,7 @@ impl LlmError {
         match self {
             Self::Http { status, .. } => *status == 429 || *status >= 500,
             Self::Transport(_) => true,
-            Self::Format(_) | Self::ScriptExhausted => false,
+            Self::Format(_) | Self::ScriptExhausted | Self::Truncated | Self::Refused(_) => false,
         }
     }
 }
@@ -63,6 +82,22 @@ impl LlmError {
 #[async_trait]
 pub trait Llm: Send + Sync {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError>;
+}
+
+impl ChatResponse {
+    /// The reply, or the reason it must not be used: a reply that was cut off, or refused, is never handed on, even if its text
+    /// happens to parse.
+    ///
+    /// # Errors
+    /// [`LlmError::Truncated`] or [`LlmError::Refused`].
+    pub fn complete(self) -> Result<Self, LlmError> {
+        match &self.stop {
+            StopReason::End => Ok(self),
+            StopReason::MaxTokens => Err(LlmError::Truncated),
+            StopReason::Refusal => Err(LlmError::Refused("refusal".into())),
+            StopReason::Other(s) => Err(LlmError::Refused(s.clone())),
+        }
+    }
 }
 
 /// Trim a response body for inclusion in an error message.

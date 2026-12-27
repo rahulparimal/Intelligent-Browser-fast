@@ -40,7 +40,13 @@ impl Llm for ScriptedLlm {
             .ok_or(LlmError::ScriptExhausted)?;
         let prompt = req.prompt.flatten().chars().count().div_ceil(4) as u64;
         Ok(ChatResponse {
-            usage: Usage { prompt, completion: text.chars().count().div_ceil(4) as u64, cached_prompt: 0 },
+            usage: Usage {
+                prompt,
+                completion: text.chars().count().div_ceil(4) as u64,
+                cached_prompt: 0,
+                cache_write: 0,
+            },
+            stop: crate::StopReason::End,
             text,
         })
     }
@@ -79,7 +85,13 @@ impl<F: Fn(&ChatRequest, usize) -> String + Send + Sync> Llm for FnLlm<F> {
         let text = (self.reply)(req, n);
         let prompt = req.prompt.flatten().chars().count().div_ceil(4) as u64;
         Ok(ChatResponse {
-            usage: Usage { prompt, completion: text.chars().count().div_ceil(4) as u64, cached_prompt: 0 },
+            usage: Usage {
+                prompt,
+                completion: text.chars().count().div_ceil(4) as u64,
+                cached_prompt: 0,
+                cache_write: 0,
+            },
+            stop: crate::StopReason::End,
             text,
         })
     }

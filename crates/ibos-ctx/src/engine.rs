@@ -297,14 +297,14 @@ mod tests {
     fn budget_pressure_degrades_the_plan_and_finally_stops() {
         let mut e = engine(1000);
         assert_eq!(e.next(StepInputs { task: "t", snapshot: snap("u", 3, None), note: None }).plan.level, Level::Full);
-        e.record_usage(Usage { prompt: 500, completion: 10, cached_prompt: 0 });
+        e.record_usage(Usage { prompt: 500, completion: 10, cached_prompt: 0, cache_write: 0 });
         assert_eq!(e.level(), Level::NoScreenshots);
-        e.record_usage(Usage { prompt: 200, completion: 10, cached_prompt: 100 });
+        e.record_usage(Usage { prompt: 200, completion: 10, cached_prompt: 100, cache_write: 0 });
         assert_eq!(
             e.next(StepInputs { task: "t", snapshot: snap("u", 3, None), note: None }).plan.level,
             Level::CompactHistory
         );
-        e.record_usage(Usage { prompt: 400, completion: 0, cached_prompt: 0 });
+        e.record_usage(Usage { prompt: 400, completion: 0, cached_prompt: 0, cache_write: 0 });
         assert!(e.next(StepInputs { task: "t", snapshot: snap("u", 3, None), note: None }).plan.stop);
         assert!(e.usage().cache_hit_rate() > 0.0 && e.usage().calls() == 3);
     }

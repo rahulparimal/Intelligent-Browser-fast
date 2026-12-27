@@ -67,7 +67,7 @@ impl Default for AgentConfig {
             model: String::new(),
             max_steps: 30,
             token_budget: 200_000,
-            max_output_tokens: 256,
+            max_output_tokens: 2048,
             distill: DistillOptions::default(),
             settle: Duration::from_millis(150),
             max_invalid_replies: 3,
@@ -346,6 +346,20 @@ impl Agent {
                     }
                 };
                 ctx.record_usage(resp.usage);
+                // a reply that was cut off or refused is never run, even if the part that arrived parses
+                let resp = match resp.complete() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return report(
+                            steps,
+                            ctx.usage().clone(),
+                            &self.guard,
+                            StopReason::ModelError(e.to_string()),
+                            "",
+                            false,
+                        );
+                    }
+                };
                 match parse_actions(&resp.text) {
                     Ok(mut list) => {
                         invalid = 0;

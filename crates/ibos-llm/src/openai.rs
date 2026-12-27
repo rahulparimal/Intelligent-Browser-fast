@@ -60,6 +60,13 @@ impl OpenAiCompat {
                 prompt: u["prompt_tokens"].as_u64().unwrap_or(0),
                 completion: u["completion_tokens"].as_u64().unwrap_or(0),
                 cached_prompt: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                cache_write: 0,
+            },
+            stop: match v["choices"][0]["finish_reason"].as_str() {
+                Some("stop") | None => crate::StopReason::End,
+                Some("length") => crate::StopReason::MaxTokens,
+                Some("content_filter") => crate::StopReason::Refusal,
+                Some(other) => crate::StopReason::Other(other.to_owned()),
             },
         })
     }
@@ -94,7 +101,7 @@ impl Llm for OpenAiCompat {
                     ));
                 }
                 let v: Value = serde_json::from_str(&text).map_err(|e| (LlmError::Format(e.to_string()), None))?;
-                Self::parse(&v).map_err(|e| (e, None))
+                Self::parse(&v).and_then(ChatResponse::complete).map_err(|e| (e, None))
             })
             .await
     }
@@ -116,12 +123,28 @@ mod tests {
     fn parses_usage_including_cached_tokens() {
         let v = json!({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 900}}});
         let r = OpenAiCompat::parse(&v).unwrap();
-        assert_eq!((r.text.as_str(), r.usage), ("hi", Usage { prompt: 1000, completion: 20, cached_prompt: 900 }));
+        assert_eq!(
+            (r.text.as_str(), r.usage),
+            ("hi", Usage { prompt: 1000, completion: 20, cached_prompt: 900, cache_write: 0 })
+        );
         assert_eq!(
             OpenAiCompat::parse(&json!({"choices": [{"message": {"content": "x"}}]})).unwrap().usage,
             Usage::default()
         );
         assert!(matches!(OpenAiCompat::parse(&json!({"choices": []})), Err(LlmError::Format(_))));
+    }
+
+    #[test]
+    fn a_length_stop_is_a_truncated_reply() {
+        let v = json!({"choices": [{"message": {"content": "{\"a\":"}, "finish_reason": "length"}]});
+        assert!(matches!(OpenAiCompat::parse(&v).unwrap().complete(), Err(LlmError::Truncated)));
+        let body = OpenAiCompat::body(&crate::ChatRequest {
+            model: "m".into(),
+            prompt: ibos_ctx::Prompt { prefix: String::new(), task_block: String::new(), tail: String::new() },
+            max_tokens: 5,
+            temperature: 0.0,
+        });
+        assert_eq!(body["temperature"].as_f64(), Some(0.0), "OpenAI-compatible endpoints keep the old body");
     }
 
     #[test]

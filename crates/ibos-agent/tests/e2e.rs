@@ -983,3 +983,26 @@ async fn titles_lists_and_other_step_output_do_not_carry_private_values_to_the_m
     );
     assert!(everything.contains("[private:shop.password]"), "{everything}");
 }
+
+/// A model whose reply was cut off by the output limit, but whose text happens to be a valid action.
+struct CutOff;
+
+#[async_trait]
+impl Llm for CutOff {
+    async fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        Ok(ChatResponse {
+            text: json!({"a": "done", "t": "pwned", "ok": true}).to_string(),
+            usage: ibos_ctx::usage::Usage::default(),
+            stop: ibos_llm::StopReason::MaxTokens,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_by_the_output_limit_is_never_executed_even_if_it_parses() {
+    let Some((_b, page)) = browser().await else { return };
+    let report = Agent::new(page, Arc::new(CutOff), cfg(), deny()).run("anything").await;
+    assert!(!report.success && report.answer.is_empty(), "{report:?}");
+    assert!(matches!(report.stop, StopReason::ModelError(ref m) if m.contains("cut off")), "{:?}", report.stop);
+    assert!(report.steps.is_empty(), "nothing ran");
+}
