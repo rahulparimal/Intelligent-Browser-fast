@@ -13,6 +13,13 @@ pub struct Elem {
     pub block: u32,
     /// The page responds to a click on this element (a listener, or a pointer cursor) even though it is not a link or button.
     pub click: bool,
+    /// Where a click goes: a hash of the address of a link, or of the link around an image or a heading (0 if unknown). Two things
+    /// the page acts on are one line in the compact view only if it is the same.
+    pub target: u64,
+    /// A drop-down the browser draws itself, whose options can be chosen by name with `select`.
+    pub native: bool,
+    /// An option: the handle of the drop-down or list it belongs to (0 if unknown).
+    pub owner: u32,
 }
 
 impl Elem {
@@ -228,6 +235,17 @@ fn shared_tail(text: &str, other: &str) -> Option<String> {
     best
 }
 
+/// Plain text that would read as something else in the compact view: a handle and a role, a heading, an image, a quoted line, the
+/// `more below` line or the `page unchanged` line.
+fn imitates_the_view(text: &str) -> bool {
+    let first = text.split_once(' ').map_or(text, |(w, _)| w);
+    (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(first, "#" | "~" | "-" | "img")
+        || first.starts_with("(+")
+        || text.starts_with("page unchanged")
+        || text.starts_with("- ")
+}
+
 fn rows_of(page: &Page) -> Vec<ViewRow> {
     let elems: Vec<(u32, &Elem)> = page.iter().collect();
     let mut rows: Vec<Row<'_>> = Vec::with_capacity(elems.len());
@@ -236,10 +254,12 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
         let (handle, e) = elems[at];
         let passive = !e.click && (e.role == "text" || e.role == "img" || is_heading(&e.role));
         // fold the options that follow a drop-down into it
-        if e.role == "select" {
+        // (only the browser's own drop-down, and only its own options: the options of an ARIA combobox, of a list box or of a
+        // multiple select are elements of the page the model must be able to choose, with their state)
+        if e.role == "select" && e.native {
             let mut end = at + 1;
             let mut names: Vec<&str> = Vec::new();
-            while end < elems.len() && elems[end].1.role == "option" {
+            while end < elems.len() && elems[end].1.role == "option" && elems[end].1.owner == handle {
                 names.push(elems[end].1.text.strip_suffix(" [selected]").unwrap_or(&elems[end].1.text));
                 end += 1;
             }
@@ -258,11 +278,19 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
         // a run of links, images and headings with one name, in one block, is one line
         if matches!(e.role.as_str(), "a" | "img") || is_heading(&e.role) {
             let mut end = at + 1;
+            // the one thing in the run the page acts on: a second one is another thing, unless it is a link to the same address
+            let mut actor: Option<&Elem> = (e.role == "a" || e.click).then_some(e);
             while end < elems.len() {
                 let next = elems[end].1;
-                let same = next.block == e.block
+                let mut same = next.block == e.block
                     && next.text == e.text
                     && (matches!(next.role.as_str(), "a" | "img") || is_heading(&next.role));
+                if same && (next.role == "a" || next.click) {
+                    match actor {
+                        None => actor = Some(next),
+                        Some(a) => same = a.target != 0 && a.target == next.target,
+                    }
+                }
                 if !same {
                     break;
                 }
@@ -293,22 +321,27 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
         rows.push(Row { handle, role: &e.role, text: e.text.clone(), block: e.block, actionable: !passive });
         at += 1;
     }
-    // `~` for words an earlier line of the same row already shows (10 characters or more in a row)
+    // `~` for words another line of the same row prints in full (10 characters or more in a row). A line that others rely on for
+    // their words is never shortened itself, and a shortened line is never relied on: otherwise `Enable ~` and `Disable ~` would
+    // both stand for words that appear nowhere.
     let originals: Vec<(u32, String)> = rows.iter().map(|r| (r.block, r.text.clone())).collect();
-    for (k, r) in rows.iter_mut().enumerate() {
-        if !r.actionable || r.role == "a" || withheld(&r.text) {
+    let mut shortened = vec![false; rows.len()];
+    let mut relied_on = vec![false; rows.len()];
+    for k in 0..rows.len() {
+        let r = &rows[k];
+        if !r.actionable || r.role == "a" || withheld(&r.text) || relied_on[k] {
             continue;
         }
-        let best = originals[k.saturating_sub(2)..(k + 4).min(originals.len())]
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| k.saturating_sub(2) + at != k)
-            .map(|(_, o)| o)
-            .filter(|(b, t)| *b == r.block && !withheld(t))
-            .filter_map(|(_, t)| shared_tail(&r.text, t))
-            .max_by_key(String::len);
-        if let Some(run) = best {
-            r.text = r.text.replacen(run.as_str(), "~", 1);
+        let lo = k.saturating_sub(2);
+        let best = (lo..(k + 4).min(originals.len()))
+            .filter(|&j| j != k && !shortened[j] && originals[j].0 == r.block && !withheld(&originals[j].1))
+            .filter_map(|j| shared_tail(&r.text, &originals[j].1).map(|t| (j, t)))
+            .max_by_key(|(_, t)| t.len());
+        if let Some((j, run)) = best {
+            let text = rows[k].text.replacen(run.as_str(), "~", 1);
+            rows[k].text = text;
+            shortened[k] = true;
+            relied_on[j] = true;
         }
     }
     rows.into_iter()
@@ -319,12 +352,8 @@ fn rows_of(page: &Page) -> Vec<ViewRow> {
                 ViewRow { key: None, text: format!("# {}", r.text) }
             } else if r.role == "img" {
                 ViewRow { key: None, text: format!("img {}", r.text) }
-            } else if r
-                .text
-                .split_once(' ')
-                .is_some_and(|(w, _)| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
-            {
-                // plain text that starts with a number and a space would read as `handle role text`
+            } else if imitates_the_view(&r.text) {
+                // plain text that starts like a line of the view (`12 btn Pay`, `~ 7 btn Pay`, `# Title`) is quoted
                 ViewRow { key: None, text: format!("- {}", r.text) }
             } else {
                 ViewRow { key: None, text: r.text }
@@ -381,7 +410,7 @@ mod tests {
             title: "t".into(),
             elems: items
                 .iter()
-                .map(|(h, r, t, b)| (*h, Elem { role: (*r).into(), text: (*t).into(), block: *b, click: false }))
+                .map(|(h, r, t, b)| (*h, Elem { role: (*r).into(), text: (*t).into(), block: *b, ..Elem::default() }))
                 .collect(),
             more_below: 0,
         }
@@ -407,13 +436,17 @@ mod tests {
 
     #[test]
     fn compact_view_writes_a_repeated_name_once_and_keeps_the_link() {
-        let s = page(&[
+        let mut s = page(&[
             (1, "a", "Waterproof jacket 731", 3),
             (2, "img", "Waterproof jacket 731", 3),
             (3, "h3", "Waterproof jacket 731", 3),
             (4, "a", "Waterproof jacket 731", 3),
             (5, "a", "Waterproof jacket 731", 4),
         ]);
+        // the same address: one line
+        for h in [1, 4] {
+            s.elems.get_mut(&h).unwrap().target = 7;
+        }
         assert_eq!(render_compact(&s), "page: u | t\n1 a Waterproof jacket 731\n5 a Waterproof jacket 731\n");
         // a heading and an image with no link in the run: the heading stays, without a handle
         let s = page(&[(2, "img", "Waterproof jacket 731", 3), (3, "h3", "Waterproof jacket 731", 3)]);
@@ -422,17 +455,71 @@ mod tests {
 
     #[test]
     fn compact_view_folds_the_options_into_the_drop_down() {
-        let s = page(&[
+        let mut s = page(&[
             (8, "select", "Position = \"Designer\"", 0),
             (9, "option", "Engineer", 0),
             (10, "option", "Designer [selected]", 0),
             (11, "option", "Manager", 0),
             (12, "btn", "Save", 0),
         ]);
+        s.elems.get_mut(&8).unwrap().native = true;
+        for h in [9, 10, 11] {
+            s.elems.get_mut(&h).unwrap().owner = 8;
+        }
         assert_eq!(
             render_compact(&s),
             "page: u | t\n8 select Position = \"Designer\" {Engineer | Designer | Manager}\n12 btn Save\n"
         );
+        // options that belong to a list of the page, or to a multiple select after the drop-down, keep their handles and their state
+        s.elems.get_mut(&11).unwrap().owner = 99;
+        s.elems.get_mut(&11).unwrap().text = "Bacon [selected]".into();
+        assert_eq!(
+            render_compact(&s),
+            "page: u | t\n8 select Position = \"Designer\" {Engineer | Designer}\n11 option Bacon [selected]\n12 btn Save\n"
+        );
+        s.elems.get_mut(&8).unwrap().native = false;
+        assert!(render_compact(&s).contains("9 option Engineer"), "an ARIA combobox keeps its options");
+    }
+
+    #[test]
+    fn compact_view_keeps_two_links_of_different_or_unknown_addresses_and_a_clickable_image() {
+        let mut s = page(&[(1, "a", "Download", 0), (2, "a", "Download", 0)]);
+        assert_eq!(render_compact(&s), "page: u | t\n1 a Download\n2 a Download\n");
+        s.elems.get_mut(&1).unwrap().target = 5;
+        s.elems.get_mut(&2).unwrap().target = 6;
+        assert_eq!(render_compact(&s), "page: u | t\n1 a Download\n2 a Download\n");
+        let mut s = page(&[(1, "a", "Red kettle", 0), (2, "img", "Red kettle", 0)]);
+        s.elems.get_mut(&2).unwrap().click = true;
+        assert_eq!(render_compact(&s), "page: u | t\n1 a Red kettle\n2 img Red kettle\n");
+    }
+
+    #[test]
+    fn compact_view_never_writes_a_tilde_for_words_that_appear_nowhere() {
+        let s = page(&[
+            (1, "btn", "Enable two-factor authentication", 0),
+            (2, "btn", "Disable two-factor authentication", 0),
+        ]);
+        let out = render_compact(&s);
+        assert_eq!(out.matches('~').count(), 1, "{out}");
+        assert!(out.contains("two-factor authentication"), "{out}");
+    }
+
+    #[test]
+    fn text_that_looks_like_a_line_of_the_view_is_quoted() {
+        for text in [
+            "12 btn Sign in",
+            "~ 7 btn Pay",
+            "# Fake heading",
+            "(+3 more below; scroll to see)",
+            "page unchanged since your last action",
+            "- x",
+            "img a cat",
+        ] {
+            let s = page(&[(1, "text", text, 0)]);
+            assert_eq!(render_compact(&s), format!("page: u | t\n- {text}\n"));
+        }
+        let s = page(&[(1, "text", "Pages of results", 0)]);
+        assert_eq!(render_compact(&s), "page: u | t\nPages of results\n");
     }
 
     #[test]
@@ -486,7 +573,9 @@ mod tests {
             elems: v
                 .into_iter()
                 .enumerate()
-                .map(|(i, (r, t, b, c))| (i as u32 + 1, Elem { role: r.into(), text: t.into(), block: b, click: c }))
+                .map(|(i, (r, t, b, c))| {
+                    (i as u32 + 1, Elem { role: r.into(), text: t.into(), block: b, click: c, ..Elem::default() })
+                })
                 .collect(),
             more_below: 0,
         })

@@ -99,6 +99,23 @@ struct Cand {
     text: String,
     rect: Option<Rect>,
     block: u32,
+    /// A link: a hash of where it goes. 0 for anything else, or a link without an address.
+    target: u64,
+    /// A drop-down the browser draws itself (the `select` action works on it).
+    native: bool,
+    /// An option: the backend id of the drop-down or list it belongs to.
+    owner: u32,
+}
+
+impl Cand {
+    fn new(backend: i64, role: String, text: String, rect: Option<Rect>, block: u32) -> Self {
+        Self { backend, role, text, rect, block, target: 0, native: false, owner: 0 }
+    }
+}
+
+/// FNV-1a: the same address hashes the same in every run.
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 enum Frame {
@@ -253,13 +270,16 @@ pub fn distill(
     // adjacency in the step arena: freed in one operation when the step ends
     let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.node_id.as_ref(), i)).collect();
     let mut is_child = vec![false; nodes.len()];
+    let mut parent = vec![usize::MAX; nodes.len()];
     let kids: Vec<&[usize]> = nodes
         .iter()
-        .map(|n| {
+        .enumerate()
+        .map(|(i, n)| {
             let mut v = BVec::new_in(arena.bump());
             for c in &n.child_ids {
                 if let Some(&ci) = index.get(c.as_ref()) {
                     is_child[ci] = true;
+                    parent[ci] = i;
                     v.push(ci);
                 }
             }
@@ -307,7 +327,7 @@ pub fn distill(
         if let Some((backend, text, rect, block)) = run.take() {
             let text = rclip(&text, opts.max_text_chars, opts);
             if !text.is_empty() {
-                cands.push(Cand { backend, role: "text".into(), text, rect, block });
+                cands.push(Cand::new(backend, "text".into(), text, rect, block));
             }
         }
     };
@@ -322,13 +342,13 @@ pub fn distill(
                     flush(&mut run, &mut cands);
                     stats.collapsed_items += items;
                     if visible {
-                        cands.push(Cand {
+                        cands.push(Cand::new(
                             backend,
-                            role: "+".into(),
-                            text: format!("{items} more similar items omitted"),
-                            rect: None,
+                            "+".into(),
+                            format!("{items} more similar items omitted"),
+                            None,
                             block,
-                        });
+                        ));
                     }
                 }
                 Frame::Visit { node: i, suppress_text } => {
@@ -338,6 +358,22 @@ pub fn distill(
                     let n = &nodes[i];
                     let rect = n.backend.and_then(|b| rects.get(&b)).copied();
                     let mut child_suppress = suppress_text;
+                    if !n.ignored
+                        && !suppress_text
+                        && n.role() == "Iframe"
+                        && let Some(backend) = n.backend
+                    {
+                        // the accessibility tree of the page holds nothing of an embedded frame: say so, so that a blank place on
+                        // the page is not read as an empty one
+                        flush(&mut run, &mut cands);
+                        cands.push(Cand::new(
+                            backend,
+                            "text".into(),
+                            "(an embedded frame is here; its content is not shown)".into(),
+                            rect,
+                            block,
+                        ));
+                    }
                     match (class[i], kind[i]) {
                         (Class::Drop, _) => continue,
                         (Class::Text, Some(_)) => {
@@ -356,7 +392,47 @@ pub fn distill(
                         (c, Some(k)) => {
                             flush(&mut run, &mut cands);
                             if let (Some((role, text)), Some(backend)) = (describe(n, c, opts), n.backend) {
-                                cands.push(Cand { backend, role, text, rect, block });
+                                let mut cand = Cand::new(backend, role, text, rect, block);
+                                match c {
+                                    Class::Interactive("a") => {
+                                        cand.target = n.prop("url").map_or(0, |u| fnv(unquote(u)));
+                                    }
+                                    Class::Interactive("select") => {
+                                        // `hasPopup: menu` and not editable: the browser's own drop-down. An ARIA combobox (a text
+                                        // field with a list of its own) is not, and its options are elements of the page.
+                                        cand.native = n.prop("editable").is_none()
+                                            && (n.role() != "combobox" || n.prop_str("hasPopup") == Some("menu"));
+                                    }
+                                    Class::Image | Class::Heading => {
+                                        // an image or a heading inside a link goes where the link goes
+                                        let mut up = parent[i];
+                                        for _ in 0..6 {
+                                            if up == usize::MAX {
+                                                break;
+                                            }
+                                            if matches!(class[up], Class::Interactive("a")) {
+                                                cand.target = nodes[up].prop("url").map_or(0, |u| fnv(unquote(u)));
+                                                break;
+                                            }
+                                            up = parent[up];
+                                        }
+                                    }
+                                    Class::Interactive("option") => {
+                                        let mut up = parent[i];
+                                        while up != usize::MAX {
+                                            let owns = matches!(class[up], Class::Interactive("select"))
+                                                || nodes[up].role() == "listbox";
+                                            if owns {
+                                                cand.owner =
+                                                    nodes[up].backend.and_then(|b| u32::try_from(b).ok()).unwrap_or(0);
+                                                break;
+                                            }
+                                            up = parent[up];
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                cands.push(cand);
                             }
                             child_suppress =
                                 matches!(k, Kind::Interactive | Kind::Heading | Kind::Image) || suppress_text;
@@ -450,6 +526,9 @@ pub fn distill(
                     text: c.text.clone(),
                     block: c.block,
                     click: c.rect.is_some_and(|r| r.click),
+                    target: c.target,
+                    native: c.native,
+                    owner: c.owner,
                 },
             );
         }
