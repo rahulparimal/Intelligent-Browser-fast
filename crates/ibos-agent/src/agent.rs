@@ -49,6 +49,8 @@ pub struct AgentConfig {
     /// How long an action that seems to have done nothing (no DOM change, no request, no dialog) is waited for before the result
     /// is believed: a timer or a debounced handler shows its result 60 to 150 ms later.
     pub settle_grace: Duration,
+    /// The same after typing, where suggestions are usually debounced (150 to 300 ms).
+    pub type_grace: Duration,
     /// Stop after this many replies in a row that are not valid actions.
     pub max_invalid_replies: u32,
     pub guard: GuardConfig,
@@ -102,6 +104,7 @@ impl Default for AgentConfig {
             settle: Duration::from_millis(40),
             settle_cap: Duration::from_secs(1),
             settle_grace: Duration::from_millis(150),
+            type_grace: Duration::from_millis(300),
             max_invalid_replies: 3,
             guard: GuardConfig::default(),
             tokenizer: None,
@@ -1154,7 +1157,7 @@ impl Agent {
             }
             Action::Type { h, t, clear } => {
                 self.page.type_text(i64::from(*h), t, *clear).await?;
-                self.settle_with(Duration::ZERO, self.cfg.settle_cap).await; // a suggestion list that arrives by fetch
+                self.settle_with(self.cfg.type_grace, self.cfg.settle_cap).await; // a suggestion list that arrives by fetch or after a debounce
                 Ok("typed".into()) // not the length: with private data it would tell the model how long the secret is
             }
             Action::Select { h, t } => {

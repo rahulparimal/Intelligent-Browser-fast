@@ -580,3 +580,22 @@ async fn c103_a_table_row_is_one_line_and_keeps_its_empty_cells() {
         assert_eq!(cells.len(), 4, "{}: the empty cell is kept: {row:?}", m.0);
     }
 }
+
+/// C97: a suggestion that a page shows 200 ms after the last key (a debounce) is in the next observation.
+#[tokio::test(flavor = "multi_thread")]
+async fn c97_a_debounced_suggestion_after_typing_is_seen() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<label>City <input oninput=\"clearTimeout(window.t);window.t=setTimeout(()=>{r.textContent='Suggestion: Paris'},200)\"></label><p id=r></p>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let (_, q, _) = plain(p.clone(), m, "t", true, move |q, n| match n {
+            0 => go(&u),
+            1 => typ(h(q, "input", "City"), "Par"),
+            _ => done(),
+        })
+        .await;
+        let last = q.last().unwrap().prompt.flatten();
+        assert!(last.contains("Suggestion: Paris"), "{}: the suggestion is not in the next prompt:\n{last}", m.0);
+    }
+}

@@ -734,3 +734,15 @@ Zipf corpus, 60,000-word vocabulary, 5 passages per document, 4 cores, shared ma
 Not kept: the integer dot product. It made the resident search 33% faster (14.0 to 9.4 ms for 60,000 x 384) but moved the dense
 rows of the retrieval quality table by 0.001 to 0.003, and the design requires that table not to change.
 <!-- search:end -->
+
+## Critic round 3 (C88-C116): what changed in these numbers
+
+- Tokens: the single, append and batch baselines were re-recorded. Table rows that hold only text are one line (`a | b | | d`), so
+  the viewport holds more rows of the `dash` page: its input tokens went from 5,203 to 6,268 and the single-step total from 71,704 to
+  72,764 (+1.5%); the batch figure had already exceeded its old baseline before this round (53,893 against 53,309, round 2).
+- Time: after an action that seems to have done nothing (no DOM change, no request, no dialog) the wait is up to 150 ms after a
+  click or a select and 300 ms after typing, because results shown by a timer or a debounced handler 60 to 300 ms later were missed.
+  An action that did something is not held. Pages that poll are learned by the hash of the address (second request) and stop
+  costing the cap. The identity of the elements is taken beside the model's reply, so it adds no time. The harness `--check` gates
+  tokens only, so the time figures in the tables above were not re-recorded.
+
