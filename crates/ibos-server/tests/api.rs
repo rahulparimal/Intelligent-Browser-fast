@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use ibos_search::LiteStore;
+use ibos_search::sensitivity::Sensitivity;
 use ibos_server::{Running, ServeOptions, start};
 use serde_json::{Value, json};
 
@@ -48,6 +49,8 @@ async fn fixture() -> Fixture {
     }
     let store = Arc::new(LiteStore::open(Some(&dir.path().join("idx").join("i.db")), None).unwrap());
     store.index_path(&docs, ibos_search::IndexOptions::default(), None).unwrap();
+    // the sample documents may be shown to a hosted model (unlabelled documents are confidential)
+    store.set_folder_label(&docs.to_string_lossy(), Some(Sensitivity::HostedAllowed)).unwrap();
     let server = start(Arc::clone(&store), &ServeOptions { port: 0, open_browser: false, ..ServeOptions::default() })
         .await
         .unwrap();
@@ -582,5 +585,75 @@ async fn the_page_finds_documents_despite_typos_and_still_hides_restricted_ones(
     let (_, out) = f.get("/api/search?q=anual+leev").await;
     let titles: Vec<&str> = out["results"].as_array().unwrap().iter().filter_map(|r| r["title"].as_str()).collect();
     assert!(!titles.contains(&"leave-policy"), "a typo must not get around the access list: {titles:?}");
+    f.server.shutdown().await;
+}
+
+// ------------------------------------------------------------------------- confidential text and the model
+
+const CANARY: &str = "CANARY-8c41e7";
+
+async fn answer_text(f: &Fixture, q: &str) -> (u16, Value) {
+    f.post("/api/answer", &json!({"q": q})).await
+}
+
+#[tokio::test]
+async fn confidential_text_never_reaches_a_model_unless_the_user_vouched_for_a_local_one() {
+    let f = fixture().await;
+    std::fs::write(
+        f.docs.join("merger.md"),
+        format!("# Merger plan\n\nThe merger budget is 40 million. Internal code {CANARY}. Announce in March."),
+    )
+    .unwrap();
+    f.store.index_path(&f.docs, ibos_search::IndexOptions::default(), None).unwrap();
+    let merger = f.docs.join("merger.md").to_string_lossy().to_string();
+    f.store.set_doc_label(&merger, Some(Sensitivity::Confidential)).unwrap();
+    // a stand-in for a hosted service: any non-loopback name would do, but the recording server is what counts
+    let (llm, url) = fake_llm("The merger budget is 40 million [1].").await;
+    configure(&f, &url, "good").await;
+    let q = "what is the merger budget";
+
+    // 1. confidential: answered by quoting, and the model server receives nothing at all
+    let (code, out) = answer_text(&f, q).await;
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["engine"], "extractive", "{out}");
+    assert!(out["text"].as_str().unwrap().contains("40 million"), "{out}");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 0, "the endpoint was contacted for confidential text");
+
+    // 2. a question that also pulls in a hosted-allowed passage: the whole request is confidential
+    let (_, out) = answer_text(&f, "merger budget leave policy").await;
+    assert_eq!(out["engine"], "extractive");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 0);
+
+    // 3. positive control: once released, the same question does reach the model, canary and all (so the recorder works)
+    f.store.set_doc_label(&merger, Some(Sensitivity::HostedAllowed)).unwrap();
+    let (_, out) = answer_text(&f, q).await;
+    assert_eq!(out["engine"], "local", "the fake server is on loopback, so it counts as local: {out}");
+    let (_, body) = llm.last.lock().unwrap().clone().expect("the model was called");
+    assert!(body.to_string().contains(CANARY), "the recorder sees what is sent");
+    let calls_after_release = llm.calls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_release, 1);
+
+    // 4. confidential again, and the user vouches for the local server: now it may be sent there, and the answer says so
+    f.store.set_doc_label(&merger, Some(Sensitivity::Confidential)).unwrap();
+    let (_, out) = answer_text(&f, q).await;
+    assert_eq!(out["engine"], "extractive", "a loopback address alone is not trusted");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), calls_after_release);
+    let (code, _) = f.post("/api/admin/settings", &json!({"confidential_local_vouched": true})).await;
+    assert_eq!(code, 200);
+    let (_, out) = answer_text(&f, q).await;
+    assert_eq!(out["engine"], "local", "{out}");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), calls_after_release + 1);
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unlabelled_documents_are_confidential_by_default() {
+    let f = fixture().await;
+    f.store.set_folder_label(&f.docs.to_string_lossy(), None).unwrap();
+    let (llm, url) = fake_llm("should never be asked").await;
+    configure(&f, &url, "good").await;
+    let (code, out) = answer_text(&f, "how many days of annual leave").await;
+    assert_eq!((code, out["engine"].as_str()), (200, Some("extractive")), "{out}");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 0);
     f.server.shutdown().await;
 }

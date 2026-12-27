@@ -21,6 +21,7 @@ pub enum SettingsError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // independent on/off settings that are stored as such
 pub struct Settings {
     pub result_limit: i64,
     pub group_by_document: bool,
@@ -35,6 +36,9 @@ pub struct Settings {
     pub llm_api_key: String,
     pub answer_passages: i64,
     pub llm_timeout_s: i64,
+    /// The user vouches that the model at a loopback endpoint keeps text on this machine, so confidential documents may be sent
+    /// to it. Off by default: a server the app did not start can forward elsewhere (some local servers can reach a cloud).
+    pub confidential_local_vouched: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +57,7 @@ impl Default for Settings {
             llm_api_key: String::new(),
             answer_passages: 5,
             llm_timeout_s: 30,
+            confidential_local_vouched: false,
         }
     }
 }
@@ -221,6 +226,7 @@ fn lenient(o: &Map<String, Value>) -> Settings {
         llm_api_key: string("llm_api_key"),
         answer_passages: int("answer_passages", d.answer_passages),
         llm_timeout_s: int("llm_timeout_s", d.llm_timeout_s),
+        confidential_local_vouched: boolean("confidential_local_vouched", d.confidential_local_vouched),
     }
 }
 

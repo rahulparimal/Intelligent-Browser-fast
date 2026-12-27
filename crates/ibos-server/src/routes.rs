@@ -287,8 +287,9 @@ async fn answer_route(State(app): State<Arc<App>>, bytes: Bytes) -> Api {
     let n = usize::try_from(cfg.answer_passages).unwrap_or(5);
     let (a, q2) = (Arc::clone(&app), q.clone());
     let hits = blocking(move || a.store.search_as(&q2, Some(n), Some(true), &a.access)).await??;
-    match answer::ask(&cfg, &q, &hits).await {
-        Ok(a) => Ok(Json(json!({"text": a.text, "sources": a.sources, "warnings": a.warnings}))),
+    let route = answer::route(&hits, &cfg);
+    match answer::ask(&cfg, &q, &hits, route).await {
+        Ok(a) => Ok(Json(json!({"engine": a.engine, "text": a.text, "sources": a.sources, "warnings": a.warnings}))),
         Err(e) => Err(ApiError::new(StatusCode::BAD_GATEWAY, e)),
     }
 }

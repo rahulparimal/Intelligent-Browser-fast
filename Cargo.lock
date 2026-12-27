@@ -1337,6 +1337,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1355,6 +1356,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ibos-ctx",
+ "ibos-llm",
  "ibos-mem",
  "ibos-search",
  "proptest",

@@ -154,6 +154,8 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SyncStats {
+    /// Passages left alone because they are confidential and the embedder is not local.
+    pub skipped_confidential: usize,
     pub embedded: usize,
     pub kept: usize,
     pub removed: usize,
@@ -323,9 +325,32 @@ impl Retriever {
                 }
             }
             let mut todo: Vec<(i64, i64, String, Vec<u8>)> = Vec::new();
+            // Confidential passages are only given to an embedder that keeps text on this machine.
+            let mut confidential_docs: HashSet<i64> = HashSet::new();
+            if !emb.is_local() {
+                let mut docs = db.prepare("SELECT id, path FROM docs")?;
+                let all: Vec<(i64, String)> =
+                    docs.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                let paths: Vec<&str> = all.iter().map(|d| d.1.as_str()).collect();
+                let labels = ibos_search::sensitivity::classify(&db, &paths)?;
+                confidential_docs = all
+                    .iter()
+                    .zip(labels)
+                    .filter(|(_, l)| *l == ibos_search::sensitivity::Sensitivity::Confidential)
+                    .map(|(d, _)| d.0)
+                    .collect();
+                // vectors that already exist for a document that is now confidential are dropped
+                for d in &confidential_docs {
+                    stats.removed += db.execute("DELETE FROM vec_chunks WHERE doc_id=?1", [d])?;
+                }
+            }
             let mut st = db.prepare("SELECT rowid, doc_id, text FROM chunks")?;
             for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
                 let (id, doc, text) = r?;
+                if confidential_docs.contains(&doc) {
+                    stats.skipped_confidential += 1;
+                    continue;
+                }
                 let h = chunk_hash(&text);
                 match have.get(&id) {
                     Some((d, old)) if *old == h && *d == doc => stats.kept += 1,

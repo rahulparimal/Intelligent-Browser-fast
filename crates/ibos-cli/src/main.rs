@@ -25,6 +25,8 @@ enum Command {
     Index(commands::IndexArgs),
     /// Restrict documents to certain users or groups (list, set, clear)
     Acl(commands::AclArgs),
+    /// Say which documents a hosted model may see (everything else is confidential)
+    Label(commands::LabelArgs),
     /// Search your documents from the terminal
     Search(commands::SearchArgs),
     /// Score search quality on a file of judged queries (keyword, fuzzy, dense, hybrid)
@@ -78,6 +80,7 @@ fn main() -> ExitCode {
             Command::Admin(a) => commands::ui(a, "/admin").await,
             Command::Index(a) => commands::index(&a),
             Command::Acl(a) => commands::acl(&a),
+            Command::Label(a) => commands::label(&a),
             Command::Search(a) => commands::search(&a),
             Command::Eval(a) => commands::eval(&a),
             Command::Run(a) => browse::run(a).await,

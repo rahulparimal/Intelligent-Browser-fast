@@ -331,6 +331,10 @@ fn remote_failures_are_errors_that_do_not_echo_the_server_body() {
 struct ConceptEmbedder;
 
 impl Embedder for ConceptEmbedder {
+    fn is_local(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> String {
         "concepts-test".into()
     }
@@ -380,4 +384,60 @@ fn the_fuzzy_vocabulary_follows_the_index() {
         .unwrap();
     store.index_path(&docs, IndexOptions::default(), None).unwrap();
     assert_eq!(lexical("zebrafsh migration")[0], "fish.txt", "a stale cache would miss the new word");
+}
+
+/// Remembers every text it was given, and says it is not local (like a hosted embedding service).
+#[derive(Debug, Default, Clone)]
+struct Recorder(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Embedder for Recorder {
+    fn id(&self) -> String {
+        "recorder".into()
+    }
+
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.0.lock().unwrap().extend(texts.iter().map(|t| (*t).to_owned()));
+        Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+    }
+}
+
+#[test]
+fn confidential_passages_are_never_given_to_an_embedder_that_is_not_local() {
+    use ibos_search::sensitivity::Sensitivity;
+    let dir = tempfile::tempdir().unwrap();
+    let store = corpus(dir.path());
+    let docs = dir.path().join("docs");
+    // only the shipping note may leave the machine; everything else is unlabelled, so confidential
+    store.set_doc_label(&docs.join("shipping.txt").to_string_lossy(), Some(Sensitivity::HostedAllowed)).unwrap();
+    let rec = Recorder::default();
+    let e: Arc<dyn Embedder> = Arc::new(rec.clone());
+    let r = Retriever::open(&store, Some(e), MemoryBudget::new(1 << 20, 1 << 24)).unwrap();
+    let s = r.sync_vectors(None).unwrap();
+    let seen = rec.0.lock().unwrap().join("\n");
+    assert!(seen.contains("remote regions"), "the released document was embedded (the recorder works): {seen}");
+    for secret in ["thirty days of delivery", "Payment terms are net 30", "executive compensation table"] {
+        assert!(!seen.contains(secret), "confidential text reached a non-local embedder: {secret}");
+    }
+    assert_eq!(s.embedded, 1);
+    assert!(s.skipped_confidential >= 4, "{s:?}");
+    assert_eq!(r.vector_count().unwrap(), 1);
+
+    // releasing more documents lets them in on the next sync; making one confidential again removes its vectors
+    store.set_doc_label(&docs.join("invoicing.txt").to_string_lossy(), Some(Sensitivity::HostedAllowed)).unwrap();
+    assert_eq!(r.sync_vectors(None).unwrap().embedded, 1);
+    store.set_doc_label(&docs.join("invoicing.txt").to_string_lossy(), Some(Sensitivity::Confidential)).unwrap();
+    let again = r.sync_vectors(None).unwrap();
+    assert_eq!(r.vector_count().unwrap(), 1, "{again:?}");
+}
+
+#[test]
+fn a_local_embedder_may_see_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = corpus(dir.path());
+    let r = retriever(&store, (1 << 20, 1 << 24)); // the built-in hashing embedder runs in this process
+    assert_eq!(r.vector_count().unwrap(), store.stats().unwrap().chunks);
 }

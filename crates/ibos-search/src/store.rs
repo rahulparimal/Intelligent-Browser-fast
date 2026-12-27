@@ -16,6 +16,7 @@ use walkdir::WalkDir;
 use crate::acl::{self, Access};
 use crate::extract::{ExtractError, extract};
 use crate::paths::default_db_path;
+use crate::sensitivity::{self, Sensitivity};
 use crate::settings::{Settings, SettingsError, SettingsStore};
 use crate::text::{alt_forms, chunk, query_terms};
 
@@ -60,6 +61,9 @@ pub struct Hit {
     pub path: String,
     pub page: i64,
     pub snippet: String,
+    /// The whole passage (not just the highlighted snippet), for answering.
+    pub text: String,
+    pub sensitivity: Sensitivity,
     pub score: f64,
     pub doc_id: i64,
 }
@@ -110,6 +114,9 @@ pub struct LiteStore {
     vocab: crate::fuzzy::VocabCache,
     reader: Mutex<Connection>,
 }
+
+/// Explicit labels: `(documents, folders)`, each `(path, label)`.
+pub type Labels = (Vec<(String, Sensitivity)>, Vec<(String, Sensitivity)>);
 
 type Progress<'a> = Option<&'a (dyn Fn(usize, usize) + Sync)>;
 
@@ -211,6 +218,7 @@ impl LiteStore {
             }
         }
         db.execute_batch(crate::fuzzy::VOCAB_SCHEMA)?;
+        db.execute_batch(sensitivity::SCHEMA)?;
         db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
     }
@@ -442,6 +450,53 @@ impl LiteStore {
         })
     }
 
+    // ---- sensitivity labels ---------------------------------------------------------------------------------------
+    /// Label one document (`None` removes its own label so a folder rule or the default applies).
+    pub fn set_doc_label(&self, path: &str, label: Option<Sensitivity>) -> Result<(), SearchError> {
+        let db = self.conn();
+        match label {
+            Some(l) => db.execute(
+                "INSERT INTO doc_label(path,label) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET label=excluded.label",
+                params![path, l.as_str()],
+            )?,
+            None => db.execute("DELETE FROM doc_label WHERE path=?1", [path])?,
+        };
+        Ok(())
+    }
+
+    /// Label every document under a folder (`None` removes the rule).
+    pub fn set_folder_label(&self, folder: &str, label: Option<Sensitivity>) -> Result<(), SearchError> {
+        let folder = folder.trim_end_matches(['/', '\\']);
+        let db = self.conn();
+        match label {
+            Some(l) => db.execute(
+                "INSERT INTO folder_label(prefix,label) VALUES(?1,?2) ON CONFLICT(prefix) DO UPDATE SET label=excluded.label",
+                params![folder, l.as_str()],
+            )?,
+            None => db.execute("DELETE FROM folder_label WHERE prefix=?1", [folder])?,
+        };
+        Ok(())
+    }
+
+    /// The label that applies to `path` right now.
+    pub fn sensitivity_of(&self, path: &str) -> Result<Sensitivity, SearchError> {
+        Ok(sensitivity::classify(&self.conn(), &[path])?.first().copied().unwrap_or_default())
+    }
+
+    /// Explicit labels: `(documents, folders)`.
+    pub fn labels(&self) -> Result<Labels, SearchError> {
+        let db = self.conn();
+        let read = |sql: &str| -> Result<Vec<(String, Sensitivity)>, SearchError> {
+            let mut st = db.prepare(sql)?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.filter_map(Result::ok).filter_map(|(p, l)| Sensitivity::parse(&l).map(|l| (p, l))).collect())
+        };
+        Ok((
+            read("SELECT path, label FROM doc_label ORDER BY path")?,
+            read("SELECT prefix, label FROM folder_label ORDER BY prefix")?,
+        ))
+    }
+
     // ---- access lists ---------------------------------------------------------------------------------------------
     /// Restrict a document to the given principals, replacing any earlier list. An empty list hides it from everyone.
     pub fn set_acl(&self, path: &str, principals: &[&str]) -> Result<(), SearchError> {
@@ -601,12 +656,12 @@ impl LiteStore {
         let principals = access.clean();
         let fetch = if group { limit * 6 } else { limit };
         let sql = format!(
-            "SELECT d.id, d.title, d.path, c.page, snippet(chunks, 0, '<mark>', '</mark>', ' ... ', {}), bm25(chunks, 1.0, 2.0, 1.0) AS s \
+            "SELECT d.id, d.title, d.path, c.page, snippet(chunks, 0, '<mark>', '</mark>', ' ... ', {}), bm25(chunks, 1.0, 2.0, 1.0) AS s, c.text \
              FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE chunks MATCH ?1 AND {} ORDER BY s LIMIT ?2",
             cfg.snippet_words,
             acl::visible_sql(access.policy, 3, principals.len())
         );
-        let mut rows: Vec<(i64, String, String, i64, String, f64)> = Vec::new();
+        let mut rows: Vec<(i64, String, String, i64, String, f64, String)> = Vec::new();
         let clauses = {
             let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
             self.vocab.clauses(&reader, &terms, fuzzy)
@@ -619,7 +674,7 @@ impl LiteStore {
             let mut st = db.prepare_cached(&sql)?;
             rows = st
                 .query_map(rusqlite::params_from_iter(args), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 })?
                 .collect::<Result<_, _>>()?;
             if !rows.is_empty() {
@@ -631,14 +686,31 @@ impl LiteStore {
         }
         let mut seen = HashSet::new();
         let mut hits = Vec::new();
-        for (doc_id, title, path, page, snippet, score) in rows {
+        for (doc_id, title, path, page, snippet, score, text) in rows {
             if group && !seen.insert(doc_id) {
                 continue;
             }
-            hits.push(Hit { title, path, page, snippet, score: -score, doc_id });
+            hits.push(Hit {
+                title,
+                path,
+                page,
+                snippet,
+                text,
+                sensitivity: Sensitivity::Confidential,
+                score: -score,
+                doc_id,
+            });
             if hits.len() >= limit {
                 break;
             }
+        }
+        let labels = {
+            let db = self.conn();
+            let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+            sensitivity::classify(&db, &paths)?
+        };
+        for (h, l) in hits.iter_mut().zip(labels) {
+            h.sensitivity = l;
         }
         Ok(hits)
     }

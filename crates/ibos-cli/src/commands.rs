@@ -7,6 +7,7 @@ use clap::Args;
 use ibos_mem::MemoryBudget;
 use ibos_retrieval::eval::{Config, Judged, evaluate, table};
 use ibos_retrieval::{Embedder, HashingEmbedder, Mode, Query, RemoteEmbedder, Retriever};
+use ibos_search::sensitivity::Sensitivity;
 use ibos_search::{IndexOptions, LiteStore, paths};
 use ibos_server::ServeOptions;
 
@@ -36,6 +37,50 @@ pub(crate) enum AclCommand {
     Clear { path: PathBuf },
 }
 
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum LabelCommand {
+    /// Show every explicit label (anything not listed is confidential)
+    List,
+    /// Label one document
+    Doc {
+        path: PathBuf,
+        #[arg(value_enum)]
+        label: LabelChoice,
+    },
+    /// Label everything under a folder
+    Folder {
+        path: PathBuf,
+        #[arg(value_enum)]
+        label: LabelChoice,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum LabelChoice {
+    /// Text may go only to this program or a local model you vouched for
+    Confidential,
+    /// A hosted model may see this text
+    Hosted,
+    /// Remove the label (back to the folder rule, or confidential)
+    Clear,
+}
+
+impl LabelChoice {
+    fn value(self) -> Option<Sensitivity> {
+        match self {
+            Self::Confidential => Some(Sensitivity::Confidential),
+            Self::Hosted => Some(Sensitivity::HostedAllowed),
+            Self::Clear => None,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LabelArgs {
+    #[command(subcommand)]
+    command: LabelCommand,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct AclArgs {
     #[command(subcommand)]
@@ -50,6 +95,10 @@ pub(crate) struct IndexArgs {
     /// Re-read every file even if unchanged
     #[arg(long)]
     force: bool,
+    /// Let hosted models see these documents (folders and files you pass). Without it they are confidential: only this
+    /// program, or a local model you vouched for, ever sees their text.
+    #[arg(long)]
+    allow_hosted: bool,
     /// Also compute vectors for semantic search (see `INTELLI_EMBED_URL`; built-in hashing embedder otherwise)
     #[arg(long)]
     embed: bool,
@@ -144,6 +193,14 @@ pub(crate) fn index(a: &IndexArgs) -> Result<ExitCode> {
             .index_path(p, IndexOptions { prune: true, force: a.force }, None)
             .with_context(|| format!("{} not found or unreadable", p.display()))?;
         println!("{}: {}", p.display(), serde_json::to_string(&stats)?);
+        if a.allow_hosted {
+            let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).to_string_lossy().into_owned();
+            if p.is_dir() {
+                store.set_folder_label(&abs, Some(Sensitivity::HostedAllowed))?;
+            } else {
+                store.set_doc_label(&abs, Some(Sensitivity::HostedAllowed))?;
+            }
+        }
     }
     let s = store.stats()?;
     println!("index now holds {{documents: {}, chunks: {}}}", s.documents, s.chunks);
@@ -151,7 +208,10 @@ pub(crate) fn index(a: &IndexArgs) -> Result<ExitCode> {
         let r = retriever(&store, true)?;
         let st = r.sync_vectors(Some(&|done, total| eprint!("\rembedding {done}/{total}")))?;
         eprintln!();
-        println!("vectors: {} computed, {} unchanged, {} removed", st.embedded, st.kept, st.removed);
+        println!(
+            "vectors: {} computed, {} unchanged, {} removed, {} confidential passages not sent to a non-local embedder",
+            st.embedded, st.kept, st.removed, st.skipped_confidential
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -244,6 +304,34 @@ fn search_keyword_only(a: &SearchArgs) -> Result<ExitCode> {
                 h.score,
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn label(a: &LabelArgs) -> Result<ExitCode> {
+    let store = open_store()?;
+    let abs = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).to_string_lossy().into_owned();
+    match &a.command {
+        LabelCommand::List => {
+            let (docs, folders) = store.labels()?;
+            if docs.is_empty() && folders.is_empty() {
+                println!("No labels: every document is confidential.");
+            }
+            for (p, l) in folders {
+                println!("folder  {}  ->  {}", p, l.as_str());
+            }
+            for (p, l) in docs {
+                println!("doc     {}  ->  {}", p, l.as_str());
+            }
+        }
+        LabelCommand::Doc { path, label } => {
+            store.set_doc_label(&abs(path), label.value())?;
+            println!("{}: {}", abs(path), label.value().map_or("label removed", Sensitivity::as_str));
+        }
+        LabelCommand::Folder { path, label } => {
+            store.set_folder_label(&abs(path), label.value())?;
+            println!("{}: {}", abs(path), label.value().map_or("label removed", Sensitivity::as_str));
         }
     }
     Ok(ExitCode::SUCCESS)

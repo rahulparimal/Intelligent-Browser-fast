@@ -11,8 +11,9 @@ pub mod extract;
 pub mod fuzzy;
 pub mod paths;
 pub mod sandbox;
+pub mod sensitivity;
 pub mod settings;
 mod store;
 pub mod text;
 
-pub use store::{DocInfo, Hit, IndexOptions, IndexStats, LiteStore, SearchError, StoreStats};
+pub use store::{DocInfo, Hit, IndexOptions, IndexStats, Labels, LiteStore, SearchError, StoreStats};

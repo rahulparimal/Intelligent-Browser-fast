@@ -21,6 +21,11 @@ pub trait Embedder: Send + Sync + fmt::Debug {
     fn id(&self) -> String;
     fn dim(&self) -> usize;
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
+    /// True if text given to this embedder stays on this machine. Confidential passages are only ever given to one that says so.
+    /// Default: false.
+    fn is_local(&self) -> bool {
+        false
+    }
 }
 
 /// Model-free embedder (feature hashing). See the module note for what it can and cannot do.
@@ -71,6 +76,10 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 }
 
 impl Embedder for HashingEmbedder {
+    fn is_local(&self) -> bool {
+        true // computed in this process
+    }
+
     fn id(&self) -> String {
         format!("hashing-v1-{}", self.dim)
     }
@@ -121,6 +130,8 @@ pub struct RemoteEmbedder {
     key: Option<String>,
     dim: usize,
     batch: usize,
+    /// The user vouched (`INTELLI_EMBED_LOCAL_VOUCH=1`) that this loopback service keeps text on this machine.
+    vouched: bool,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
@@ -144,6 +155,7 @@ impl RemoteEmbedder {
             key,
             dim: 0,
             batch: 64,
+            vouched: std::env::var("INTELLI_EMBED_LOCAL_VOUCH").is_ok_and(|v| v == "1"),
         };
         let probe = e.call(&["dimension probe"])?;
         e.dim = probe
@@ -202,6 +214,10 @@ impl RemoteEmbedder {
 }
 
 impl Embedder for RemoteEmbedder {
+    fn is_local(&self) -> bool {
+        self.vouched && ibos_llm::net::is_loopback_url(&self.base_url)
+    }
+
     fn id(&self) -> String {
         format!("remote:{}:{}", self.model, self.dim)
     }
@@ -289,6 +305,7 @@ mod tests {
             key: Some("sk-secret".into()),
             dim: 3,
             batch: 8,
+            vouched: false,
         };
         assert!(!format!("{e:?}").contains("sk-secret"));
     }
