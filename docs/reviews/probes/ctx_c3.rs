@@ -1,0 +1,10 @@
+#![allow(warnings)]
+use ibos_ctx::*; use std::sync::Arc;
+#[test] fn tok(){
+ let x=OpenAiTokenizer::o200k().unwrap(); let f=FittedTokenizer;
+ let s:Vec<(&str,String)>=vec![
+ ("tamil","தொடர உள்நுழையவும் வாங்குதல் ".repeat(40)),("burmese","ကျေးဇူးပြု၍ ဝင်ရောက်ပါ ".repeat(40)),("khmer","សូមចូលដើម្បីបន្ត ".repeat(40)),("amharic","እባክዎ ለመቀጠል ይግቡ ".repeat(40)),("georgian","გთხოვთ შეხვიდეთ სისტემაში ".repeat(40)),("armenian","Խնդրում ենք մուտք գործել ".repeat(40)),("tibetan","བཀྲ་ཤིས་བདེ་ལེགས་ ".repeat(40)),("sinhala","කරුණාකර පුරනය වන්න ".repeat(40)),("lao","ກະລຸນາເຂົ້າສູ່ລະບົບ ".repeat(40)),("cherokee","ᎣᏏᏲ ᏙᎯᏧ ".repeat(40)),("bengali","চালিয়ে যেতে লগ ইন করুন ".repeat(40)),("malayalam","തുടരാൻ ലോഗിൻ ചെയ്യുക ".repeat(40)),
+ ("hebrew niqqud","שָׁלוֹם עֲלֵיכֶם ".repeat(40)),("rare han","龘靐齉爩鱻麤灪籱".repeat(40)),("ext han","𠀀𠀁𠀂𠀃".repeat(40)),("zwj emoji","👨‍👩‍👧‍👦🏳️‍🌈👩🏽‍💻".repeat(40)),("flags","🇳🇴🇸🇪🇩🇰".repeat(40)),("keycaps","1️⃣2️⃣3️⃣".repeat(40)),("math bold","𝐇𝐞𝐥𝐥𝐨 𝐖𝐨𝐫𝐥𝐝 ".repeat(40)),("fullwidth","ＨＥＬＬＯ　ｗｏｒｌｄ ".repeat(40)),("box","┌──┬──┐│▓▓│░░│".repeat(40)),("arrows","→←↑↓⇒⇐✓✗★☆".repeat(40)),("combining","Z͑ͫ̓a̴l̵g̷o̸ ".repeat(40)),("vietnamese","Vui lòng đăng nhập để tiếp tục mua hàng ".repeat(40)),("uuid","550e8400-e29b-41d4-a716-446655440000 ".repeat(40)),("short ids","aB3xQ9 zK2pL7 ".repeat(40)),("upper b32","MFRGGZDFMZTWQ2LK ".repeat(40)),("LOWER base36 lines","k3j9x\np0q2z\n".repeat(40)),("phone","+47 912 34 567\n".repeat(40)),("spaces","a          b\t\t\tc ".repeat(40)),("english prose","The committee has considered the proposal and decided that further investigation is necessary before any final recommendation can be made. ".repeat(20)),("turkish","Alışverişinize devam etmek için lütfen giriş yapın ".repeat(40)),("finnish","Epäjärjestelmällistyttämättömyydellänsäkäänköhän ".repeat(40)),("polish","Zaloguj się, aby kontynuować zakupy w sklepie ".repeat(40)),("prices kr","kr 1 299,00\n".repeat(40)),
+ ];
+ for (n,t) in s { let(e,r)=(f.count(&t),x.count(&t)); println!("{} {n}: est {e} exact {r} ratio {:.2}", if (e as f64)<0.9*r as f64||e as f64>2.5*r as f64{"BAD "}else{"ok  "}, e as f64/r as f64); }
+}
