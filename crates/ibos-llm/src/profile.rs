@@ -28,6 +28,30 @@ pub struct ModelProfile {
     pub cache_write: f64,
 }
 
+/// `(model name, smallest cacheable prefix in tokens, price of a cached read)` per Claude model, from the provider's documentation.
+/// Names are matched as prefixes that end at a `-` (so a dated name matches, and `claude-fable-5-20260101` is not `claude-fable-5-2`) and the longest match wins: `claude-opus-5-6` before `claude-opus-5`.
+const CLAUDE_CACHE: &[(&str, usize, f64)] = &[
+    ("claude-fable-5-1", 512, 0.025),
+    ("claude-fable-5-2", 512, 0.025),
+    ("claude-mythos-5-1", 512, 0.025),
+    ("claude-mythos-5-2", 512, 0.025),
+    ("claude-opus-5-5", 512, 0.05),
+    ("claude-opus-5-6", 512, 0.05),
+    ("claude-sonnet-5-5", 512, 0.05),
+    ("claude-sonnet-5-6", 512, 0.05),
+    ("claude-opus-5", 512, 0.1),
+    ("claude-fable-5", 512, 0.1),
+    ("claude-mythos-5", 512, 0.1),
+    ("claude-haiku-5", 512, 0.1),
+    ("claude-sonnet-5", 1024, 0.1),
+    ("claude-sonnet-4-6", 1024, 0.1),
+    ("claude-opus-4-8", 1024, 0.1),
+    ("claude-opus-4-7", 2048, 0.1),
+    ("claude-opus-4-6", 4096, 0.1),
+    ("claude-opus-4-5", 4096, 0.1),
+    ("claude-haiku-4-5", 4096, 0.1),
+];
+
 impl ModelProfile {
     /// No assumed discount; the parameters every provider accepts.
     pub const CONSERVATIVE: Self = Self {
@@ -44,8 +68,11 @@ impl ModelProfile {
             Provider::OpenAiCompat => Self::CONSERVATIVE,
             Provider::Anthropic => {
                 let m = model.to_ascii_lowercase();
+                if !m.starts_with("claude-") {
+                    return Self::CONSERVATIVE;
+                }
                 // Claude 5 family (Fable, Mythos, Opus 5.x, Sonnet 5.x, Haiku 5.x) and Opus 4.7 and later: no sampling parameters,
-                // thinking on by default, 512-token cache minimum, cached reads at 5% and writes at 125%.
+                // thinking on by default.
                 let current = [
                     "claude-fable",
                     "claude-mythos",
@@ -57,24 +84,34 @@ impl ModelProfile {
                 ]
                 .iter()
                 .any(|p| m.starts_with(p));
+                let (cache_min_prefix, cache_read) = Self::claude_cache(&m);
+                let base = Self {
+                    cache_min_prefix: Some(cache_min_prefix),
+                    cache_read,
+                    cache_write: 1.25,
+                    ..Self::CONSERVATIVE
+                };
                 if current {
-                    Self {
-                        send_temperature: false,
-                        effort: Some("low"),
-                        min_output_tokens: 2048,
-                        cache_min_prefix: Some(512),
-                        cache_read: 0.05,
-                        cache_write: 1.25,
-                    }
-                } else if m.starts_with("claude-") {
-                    // older Claude: sampling parameters still accepted; the smallest cacheable prefix is 1,024 to 4,096 tokens
-                    // depending on the model, so assume the largest; reads at 10%
-                    Self { cache_min_prefix: Some(4096), cache_read: 0.1, cache_write: 1.25, ..Self::CONSERVATIVE }
+                    Self { send_temperature: false, effort: Some("low"), min_output_tokens: 2048, ..base }
                 } else {
-                    Self::CONSERVATIVE
+                    // older Claude: sampling parameters still accepted
+                    base
                 }
             }
         }
+    }
+
+    /// The smallest cacheable prefix (tokens) and the price of a cached read for a Claude model, by the longest name in
+    /// [`CLAUDE_CACHE`] that the model starts with. A Claude model that is not listed gets the largest minimum and the usual 10%:
+    /// the agent never counts on a saving it may not get.
+    fn claude_cache(model: &str) -> (usize, f64) {
+        CLAUDE_CACHE
+            .iter()
+            .filter(|(name, _, _)| {
+                model.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '@', ':', '.']))
+            })
+            .max_by_key(|(name, _, _)| name.len())
+            .map_or((4096, 0.1), |&(_, min, read)| (min, read))
     }
 
     /// Whether a prefix of `tokens` tokens is cached at all.
@@ -92,8 +129,53 @@ mod tests {
         for m in ["claude-sonnet-5-5", "claude-opus-5-6", "claude-fable-5-2", "claude-haiku-5-5", "claude-opus-4-8"] {
             let p = ModelProfile::for_model(Provider::Anthropic, m);
             assert!(!p.send_temperature && p.effort == Some("low") && p.min_output_tokens >= 2048, "{m}");
-            assert!(p.caches(600) && !p.caches(400), "{m}");
+            assert!(p.caches(5000), "{m}");
         }
+    }
+
+    /// C77: every row of the table, by its own numbers; dated names match their model; the longest name wins.
+    #[test]
+    fn every_claude_model_has_its_own_cache_minimum_and_price() {
+        let rows: &[(&str, usize, f64)] = &[
+            ("claude-fable-5-1", 512, 0.025),
+            ("claude-fable-5-2", 512, 0.025),
+            ("claude-mythos-5-1", 512, 0.025),
+            ("claude-mythos-5-2", 512, 0.025),
+            ("claude-opus-5-5", 512, 0.05),
+            ("claude-opus-5-6", 512, 0.05),
+            ("claude-sonnet-5-5", 512, 0.05),
+            ("claude-sonnet-5-6", 512, 0.05),
+            ("claude-opus-5", 512, 0.1),
+            ("claude-fable-5", 512, 0.1),
+            ("claude-mythos-5", 512, 0.1),
+            ("claude-haiku-5-5", 512, 0.1),
+            ("claude-haiku-5", 512, 0.1),
+            ("claude-sonnet-5", 1024, 0.1),
+            ("claude-sonnet-4-6", 1024, 0.1),
+            ("claude-opus-4-8", 1024, 0.1),
+            ("claude-opus-4-7", 2048, 0.1),
+            ("claude-opus-4-6", 4096, 0.1),
+            ("claude-opus-4-5", 4096, 0.1),
+            ("claude-haiku-4-5", 4096, 0.1),
+            // not listed: the largest minimum and the usual 10%
+            ("claude-sonnet-3-7", 4096, 0.1),
+            ("claude-future-9", 4096, 0.1),
+        ];
+        for &(m, min, read) in rows {
+            for name in [m.to_owned(), format!("{m}-20260101"), m.to_uppercase()] {
+                let p = ModelProfile::for_model(Provider::Anthropic, &name);
+                assert_eq!(p.cache_min_prefix, Some(min), "{name}");
+                assert!((p.cache_read - read).abs() < 1e-9, "{name}: {}", p.cache_read);
+                assert!((p.cache_write - 1.25).abs() < 1e-9, "{name}");
+                assert!(p.caches(min) && !p.caches(min - 1), "{name}");
+            }
+        }
+        // the longest name wins: 5.6 is not "Opus 5"
+        let a = ModelProfile::for_model(Provider::Anthropic, "claude-opus-5-6");
+        let b = ModelProfile::for_model(Provider::Anthropic, "claude-opus-5");
+        assert!(a.cache_read < b.cache_read);
+        // OpenAI keeps the conservative profile whatever the name says
+        assert_eq!(ModelProfile::for_model(Provider::OpenAiCompat, "claude-opus-5-6"), ModelProfile::CONSERVATIVE);
     }
 
     #[test]
@@ -108,6 +190,6 @@ mod tests {
             assert!(!p.caches(1_000_000));
         }
         let old = ModelProfile::for_model(Provider::Anthropic, "claude-sonnet-4-6");
-        assert!(old.send_temperature && old.effort.is_none() && !old.caches(2000) && old.caches(5000));
+        assert!(old.send_temperature && old.effort.is_none() && old.caches(2000) && !old.caches(900));
     }
 }

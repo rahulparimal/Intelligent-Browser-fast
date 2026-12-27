@@ -623,7 +623,26 @@ impl Agent {
                     shown.clear();
                     last_url.clone_from(&fresh.url);
                 }
-                shown.extend(dist.snapshot.elems.iter().map(|(h, e)| (h, format!("{} {}", e.role, e.text))));
+                // The name the guard judges: for a line of plain text that got a handle because the page responds to a click on its
+                // block (a delegated listener), the text of the whole block, since a click there acts on the whole block.
+                let block_text = |block: u32| -> String {
+                    let mut t = String::new();
+                    for (_, o) in dist.snapshot.elems.iter().filter(|(_, o)| o.block == block) {
+                        if t.len() > 400 {
+                            break;
+                        }
+                        t.push(' ');
+                        t.push_str(&o.text);
+                    }
+                    t
+                };
+                shown.extend(dist.snapshot.elems.iter().map(|(h, e)| {
+                    if e.role == "text" && e.click {
+                        (h, format!("{}{}", e.role, block_text(e.block)))
+                    } else {
+                        (h, format!("{} {}", e.role, e.text))
+                    }
+                }));
 
                 // names (never values) of the private entries that may be used on this very page
                 let site_note = self.vault.as_ref().and_then(|v| {
@@ -1117,6 +1136,8 @@ impl Agent {
                 keep_repeat: usize::MAX,
                 include_offscreen: true,
                 max_elements: usize::MAX,
+                // `more` reads what the page view had to cut: whole paragraphs
+                max_text_chars: 6000,
                 ..self.cfg.distill.clone()
             },
             used,

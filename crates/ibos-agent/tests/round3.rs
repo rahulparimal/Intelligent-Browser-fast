@@ -10,6 +10,7 @@ use std::sync::Arc;
 use common::*;
 use ibos_agent::{Agent, Guard, GuardConfig};
 use ibos_llm::{ChatRequest, FnLlm};
+use serde_json::json;
 
 // ---- privacy: what a page echoes (C88, C93, C94, C100, C105) ----------------------------------------------------------------
 
@@ -472,5 +473,110 @@ async fn c95_a_counter_a_new_message_or_a_clock_next_to_the_targets_do_not_stop_
         })
         .await;
         assert_eq!(p.evaluate("r.textContent").await.unwrap(), "xxx", "{}: the batch stopped: {:?}", m.0, steps(&r));
+    }
+}
+
+// ---- handles (C60) -----------------------------------------------------------------------------------------------------------
+
+/// C60: rows under a click listener that sits on `<main>`, far above the text, can be clicked in every view.
+#[tokio::test(flavor = "multi_thread")]
+async fn c60_rows_under_a_delegated_listener_have_a_handle() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<main id=app><section><div><ul><li data-id=1><span>Kettle 29 EUR</span></li><li data-id=2><span>Teapot 35 EUR</span></li><li data-id=3><span>Mug 9 EUR</span></li></ul></div></section></main><div id=r></div>\
+        <script>app.addEventListener('click',e=>{const row=e.target.closest('[data-id]');if(row)r.textContent='picked '+row.dataset.id})</script>";
+    let (b, _) = serve(vec![("/p", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let (r, q, _) = plain(p.clone(), m, "t", true, move |q, n| match n {
+            0 => go(&u),
+            1 => click(h(q, "text", "Teapot")),
+            _ => done(),
+        })
+        .await;
+        assert_eq!(
+            p.evaluate("r.textContent").await.unwrap(),
+            "picked 2",
+            "{}: {:?}\n{}",
+            m.0,
+            steps(&r),
+            q[1].prompt.tail
+        );
+    }
+}
+
+// ---- what the view cuts (C102, C103) -----------------------------------------------------------------------------------------
+
+/// C102: a paragraph cut at the limit can be read to its end with `more`, in every view.
+#[tokio::test(flavor = "multi_thread")]
+async fn c102_a_long_paragraph_can_be_read_to_its_end() {
+    let Some((_b, p)) = browser().await else { return };
+    let long = format!("{} THE ANSWER IS 42", "Lorem ipsum dolor sit amet consectetur. ".repeat(10));
+    let (b, _) =
+        serve(vec![("/p", page("s", &format!("<h1>Article</h1><p>{long}</p><p>Second paragraph.</p>")))]).await;
+    for m in MODES {
+        let u = format!("{b}/p");
+        let (_, q, _) = plain(p.clone(), m, "t", true, move |r, n| match n {
+            0 => go(&u),
+            1 => json!({"a":"more","h":h(r, "text", "Lorem ipsum"),"q":"ANSWER"}).to_string(),
+            _ => done(),
+        })
+        .await;
+        let last = q.last().unwrap().prompt.flatten();
+        assert!(last.contains("THE ANSWER IS 42"), "{}: the end of the paragraph cannot be read:\n{last}", m.0);
+    }
+}
+
+// ---- one test per layer of the echo check (C104) ------------------------------------------------------------------------------------
+
+/// C50, again: a value split over two neighbouring items that `more` reveals does not reach the model through the note of `more`.
+async fn more_split(m: (&'static str, bool, bool)) {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<label>Password <input id=p></label><button onclick=\"L.innerHTML=Array.from({length:14},(_,i)=>'<li><button>Delete '+(i==9?p.value.slice(0,9):i==10?p.value.slice(9):'item')+' '+i+'</button></li>').join('')\">Continue</button><ul id=L></ul>";
+    let (b, _) = serve(vec![("/m", page("R", pag))]).await;
+    let u = format!("{b}/m");
+    let o = run_private(p.clone(), m, "fill it", false, move |r, n| match n {
+        0 => go(&u),
+        1 => typ(h(r, "input", "Password"), SITE_PW),
+        2 => click(h(r, "btn", "Continue")),
+        3 => json!({"a":"more","h":h(r, "+", "more similar")}).to_string(),
+        _ => done(),
+    })
+    .await;
+    assert!(o.prompts.iter().any(|p| p.contains("hidden items for")), "{}: `more` showed nothing", m.0);
+    no_leak("more_split", m.0, &o, 0, &["S3cr3t", "nary 4471", "S3cr3t&Can"]);
+}
+
+in_every_mode! {
+    c50_more_does_not_reveal_a_split_value => more_split,
+}
+
+/// C103: a table row is one line and an empty cell keeps its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn c103_a_table_row_is_one_line_and_keeps_its_empty_cells() {
+    let Some((_b, p)) = browser().await else { return };
+    let pag = "<table><tr><th>No</th><th>Customer</th><th>Due</th><th>Paid</th></tr>\
+        <tr><td>101</td><td>Customer 1</td><td>2026-01-05</td><td>paid</td></tr>\
+        <tr><td>102</td><td>Customer 2</td><td></td><td>paid</td></tr>\
+        <tr><td>103</td><td>Customer 3</td><td>2026-03-09</td><td>open</td></tr></table>";
+    let (b, _) = serve(vec![("/t", page("s", pag))]).await;
+    for m in MODES {
+        let u = format!("{b}/t");
+        let (_, q, _) = plain(p.clone(), m, "t", true, move |_, n| if n == 0 { go(&u) } else { done() }).await;
+        let tail = &q[1].prompt.tail;
+        let row = tail.lines().find(|l| l.contains("Customer 2")).unwrap_or("");
+        let cells: Vec<&str> = row
+            .rsplit_once(']')
+            .map_or(row, |(_, r)| r)
+            .trim_start_matches("<text>")
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert_eq!(cells.last().copied(), Some("paid"), "{}: {tail}", m.0);
+        assert!(
+            cells.iter().any(|c| c.ends_with("102")) && cells.contains(&"Customer 2") && cells.contains(&""),
+            "{}: {tail}",
+            m.0
+        );
+        assert_eq!(cells.len(), 4, "{}: the empty cell is kept: {row:?}", m.0);
     }
 }

@@ -105,11 +105,13 @@ struct Cand {
     native: bool,
     /// An option: the backend id of the drop-down or list it belongs to.
     owner: u32,
+    /// Plain text that was cut at the limit: it gets a handle, for `more`.
+    clipped: bool,
 }
 
 impl Cand {
     fn new(backend: i64, role: String, text: String, rect: Option<Rect>, block: u32) -> Self {
-        Self { backend, role, text, rect, block, target: 0, native: false, owner: 0 }
+        Self { backend, role, text, rect, block, target: 0, native: false, owner: 0, clipped: false }
     }
 }
 
@@ -327,7 +329,11 @@ pub fn distill(
         if let Some((backend, text, rect, block)) = run.take() {
             let text = rclip(&text, opts.max_text_chars, opts);
             if !text.is_empty() {
-                cands.push(Cand::new(backend, "text".into(), text, rect, block));
+                // text that was cut gets a handle, so that `more` on it can read the rest
+                let cut = text.ends_with("...") && text.chars().count() >= opts.max_text_chars;
+                let mut c = Cand::new(backend, "text".into(), text, rect, block);
+                c.clipped = cut;
+                cands.push(c);
             }
         }
     };
@@ -373,6 +379,21 @@ pub fn distill(
                             rect,
                             block,
                         ));
+                    }
+                    // A table row whose cells hold only text is one line, `102 | Customer 2 | | paid`: an empty cell keeps its place, so
+                    // that a value stays under its column, and the row costs one line instead of one per cell.
+                    if !suppress_text
+                        && !n.ignored
+                        && n.role() == "row"
+                        && let Some(cells) = plain_row(i, &kids, nodes, &class, &kind)
+                    {
+                        flush(&mut run, &mut cands);
+                        block += 1;
+                        let line = rclip(&cells.join(" | "), opts.max_text_chars, opts);
+                        cands.push(Cand::new(n.backend.unwrap_or(-1), "text".into(), line, rect, block));
+                        block += 1;
+                        mark_visited(i, &kids, &mut visited);
+                        continue;
                     }
                     match (class[i], kind[i]) {
                         (Class::Drop, _) => continue,
@@ -495,6 +516,29 @@ pub fn distill(
     flush(&mut run, &mut cands);
     stats.candidates = cands.len();
 
+    // Text under a click listener that sits far above it (a delegated listener on `<main>` that reads `event.target.closest(...)`)
+    // has no handle of its own, so the model could not act on it. Give the first plain line of each block that has no handle at
+    // all one, as the page does respond to a click there. Blocks that already have a link or a control do not change.
+    {
+        let passive = |c: &Cand| {
+            (c.role == "text" || c.role == "img" || (c.role.len() == 2 && c.role.starts_with('h')))
+                && !c.rect.is_some_and(|r| r.click)
+        };
+        let with_handle: std::collections::HashSet<u32> =
+            cands.iter().filter(|c| !passive(c)).map(|c| c.block).collect();
+        let mut given: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for c in &mut cands {
+            if c.role == "text"
+                && !with_handle.contains(&c.block)
+                && c.rect.is_some_and(|r| r.distant && !r.click)
+                && given.insert(c.block)
+                && let Some(r) = c.rect.as_mut()
+            {
+                r.click = true;
+            }
+        }
+    }
+
     // visibility, then the element cap
     let mut kept: Vec<&Cand> = Vec::new();
     for c in &cands {
@@ -525,7 +569,7 @@ pub fn distill(
                     role: c.role.clone(),
                     text: c.text.clone(),
                     block: c.block,
-                    click: c.rect.is_some_and(|r| r.click),
+                    click: c.rect.is_some_and(|r| r.click) || c.clipped,
                     target: c.target,
                     native: c.native,
                     owner: c.owner,
@@ -567,6 +611,39 @@ fn first_backend(root: usize, kids: &[&[usize]], nodes: &[AxNode<'_>], kind: &[O
         stack.extend(kids[i].iter().rev());
     }
     None
+}
+
+/// The cells of a table row that holds nothing but text (two cells or more, at least one not empty), as the text of each cell;
+/// `None` for a row with a link, a control, a heading or an image in it.
+fn plain_row(
+    row: usize,
+    kids: &[&[usize]],
+    nodes: &[AxNode<'_>],
+    class: &[Class],
+    kind: &[Option<Kind>],
+) -> Option<Vec<String>> {
+    let mut cells = Vec::new();
+    for &cell in kids[row] {
+        if !matches!(nodes[cell].role(), "cell" | "gridcell" | "columnheader" | "rowheader") {
+            return None;
+        }
+        let mut text = String::new();
+        let mut stack = vec![cell];
+        while let Some(d) = stack.pop() {
+            match kind[d] {
+                Some(Kind::Text) => {
+                    text.push(' ');
+                    text.push_str(nodes[d].name().trim());
+                }
+                Some(_) => return None,
+                None if matches!(class[d], Class::Drop) => continue,
+                None => {}
+            }
+            stack.extend(kids[d].iter().rev());
+        }
+        cells.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    (cells.len() >= 2 && cells.iter().any(|c| !c.is_empty())).then_some(cells)
 }
 
 fn mark_visited(root: usize, kids: &[&[usize]], visited: &mut [bool]) {

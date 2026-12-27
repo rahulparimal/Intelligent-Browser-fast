@@ -249,6 +249,8 @@ pub(crate) struct Rect {
     pub h: f64,
     /// The page responds to a click here: a click listener on the node or its parent element, or a pointer cursor.
     pub click: bool,
+    /// An ancestor other than `html` and `body` has a click listener, however far up (a delegated listener on `<main>`).
+    pub distant: bool,
 }
 
 /// `backend node id -> rectangle relative to the viewport`. The first rectangle seen for a node wins.
@@ -284,6 +286,41 @@ pub(crate) fn rects(dom_json: &str) -> Result<HashMap<i64, Rect>, serde_json::Er
             }
             false
         };
+        // below a node with a click listener, other than the top of the page (the document, `html`, `body`: a listener there sees
+        // every click)? One bit per node; parents come before their children in a snapshot, so one pass in order is enough.
+        let mut sorted_copy;
+        let listeners: &[usize] = match &doc.nodes.is_clickable {
+            Some(r) if r.index.is_sorted() => &r.index,
+            Some(r) => {
+                sorted_copy = r.index.clone();
+                sorted_copy.sort_unstable();
+                &sorted_copy
+            }
+            None => &[],
+        };
+        let parent_of =
+            |i: usize| doc.nodes.parent_index.get(i).and_then(|&p| usize::try_from(p).ok()).filter(|&p| p < i);
+        // depth 0 is the document, 1 `html`, 2 `body`
+        let top_of_page = |i: usize| {
+            let mut d = 0;
+            let mut n = i;
+            while let Some(p) = parent_of(n) {
+                n = p;
+                d += 1;
+                if d > 2 {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut under = vec![0u64; doc.nodes.parent_index.len().div_ceil(64)];
+        for i in 0..doc.nodes.parent_index.len() {
+            if let Some(p) = parent_of(i)
+                && ((under[p / 64] >> (p % 64)) & 1 != 0 || (listeners.binary_search(&p).is_ok() && !top_of_page(p)))
+            {
+                under[i / 64] |= 1 << (i % 64);
+            }
+        }
         for (layout_i, &node_i) in doc.layout.node_index.iter().enumerate() {
             let (Some(&backend), Some(b)) = (doc.nodes.backend_node_id.get(node_i), doc.layout.bounds.get(layout_i))
             else {
@@ -296,6 +333,7 @@ pub(crate) fn rects(dom_json: &str) -> Result<HashMap<i64, Rect>, serde_json::Er
                 w: b[2],
                 h: b[3],
                 click,
+                distant: under.get(node_i / 64).is_some_and(|&u| (u >> (node_i % 64)) & 1 != 0),
             });
         }
     }
