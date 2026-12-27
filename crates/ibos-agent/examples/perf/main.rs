@@ -249,14 +249,14 @@ async fn main() {
             for (a, b) in r.actions.iter().zip(&other.actions) {
                 if a != b {
                     eprintln!("ACTIONS DIFFER in {}:\n  log:       {a:?}\n  stateless: {b:?}", task.name);
-                    std::process::exit(3);
+                    stop(&mut child);
                 }
             }
             // the same verbs are not the same work: the same things must have been clicked, typed into and selected
             for (a, b) in r.targets.iter().zip(&other.targets) {
                 if a != b {
                     eprintln!("TARGETS DIFFER in {}:\n  log:       {a:?}\n  stateless: {b:?}", task.name);
-                    std::process::exit(3);
+                    stop(&mut child);
                 }
             }
             // `inbox` ticks eight different boxes
@@ -267,7 +267,7 @@ async fn main() {
                     boxes.dedup();
                     if boxes.len() != 8 {
                         eprintln!("inbox clicked {} different boxes in its first 8 clicks, not 8: {c:?}", boxes.len());
-                        std::process::exit(3);
+                        stop(&mut child);
                     }
                 }
             }
@@ -352,6 +352,13 @@ async fn main() {
     }
 }
 
+/// The two runs did not do the same work: end with status 3, without leaving the web server behind.
+fn stop(server: &mut std::process::Child) -> ! {
+    let _ = server.kill();
+    let _ = server.wait();
+    std::process::exit(3)
+}
+
 /// `click 12` becomes `click #`: handles are browser node ids and differ between two runs.
 fn mask_handle(action: &str) -> String {
     let mut w = action.splitn(3, ' ');
@@ -381,7 +388,7 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
         let named2 = Arc::clone(&named);
         let llm = Arc::new(FnLlm::new(move |req, n| {
             let reply = script(req, n + skip, &u2, mode, syntax, &state);
-            named2.lock().unwrap().extend(names::target_lines(&req.prompt.tail, &reply));
+            named2.lock().unwrap().extend(names::target_lines(&script::current_lines(&req.prompt.tail), &reply));
             reply
         }));
         let cfg = AgentConfig {

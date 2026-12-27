@@ -68,8 +68,8 @@ fn runs(line: &str) -> Vec<(String, String)> {
     let (mut out, mut rest) = (Vec::new(), line);
     let mut from: Option<String> = None;
     loop {
-        let len = if rest.starts_with('"') {
-            rest[1..].find('"').map_or(0, |i| i + 2)
+        let len = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.find('"').map_or(0, |i| i + 2)
         } else {
             rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())
         };
@@ -91,7 +91,7 @@ fn runs(line: &str) -> Vec<(String, String)> {
 /// The page as it is now: the lines of the last whole page (`page:` header) with the regions of the later blocks applied. A region
 /// whose anchor is not in the page is a panic, so the harness also checks the log format. Without a `page:` line (a prompt that is
 /// not a log) every line is returned as it stands.
-fn current_lines(tail: &str) -> Vec<String> {
+pub fn current_lines(tail: &str) -> Vec<String> {
     #[derive(Clone, Copy)]
     enum At {
         Page,
@@ -102,7 +102,11 @@ fn current_lines(tail: &str) -> Vec<String> {
         Added,
         Region(usize),
     }
-    let key = |l: &str| l.split(' ').next().and_then(|w| w.parse::<u32>().ok());
+    let key = |l: &str| {
+        let mut w = l.split(' ');
+        let h = w.next()?.parse::<u32>().ok()?;
+        w.next().is_some_and(crate::names::is_role).then_some(h)
+    };
     let outcome = |l: &str| l.split_once(". ").is_some_and(|(n, r)| n.parse::<u32>().is_ok() && r.contains(" -> "));
     let mut rows: Vec<String> = Vec::new();
     let mut at = At::Skip;

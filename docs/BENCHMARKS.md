@@ -831,7 +831,8 @@ that explained all of them at once made the first block of a small page larger t
 `on screen:` or `page changed` is quoted like the other lines that imitate the view.
 Since the fifth critic round (C133) the line names the first and last line of every part in view, plain text by its first words:
 `on screen: 9, "Paragraph number 15"..210 (+4 more below)`; lines between two parts were scrolled away, with a handle or not. It
-costs about 350 weighted tokens on the 59 calls (21,571 before, 21,916 after); the stateless prompts do not change.
+costs about 380 weighted tokens on the 59 calls (21,571 before, 21,945 to 21,957 after); the stateless prompts do not change.
+`--check-actions` compares the role and name of what is acted on, its number among lines of the same name and the two lines before it (C135).
 
 | Measure | Before (7R-C) | After | Target |
 |---|---|---|---|

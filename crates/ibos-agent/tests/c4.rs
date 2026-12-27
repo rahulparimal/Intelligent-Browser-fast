@@ -323,23 +323,53 @@ async fn c122_text_of_a_dialog_or_a_failed_select_writes_no_line_of_the_log() {
 #[path = "../examples/perf/names.rs"]
 mod names;
 
-/// C123: the benchmark's `--check-actions` compares what a reply acts on (role and name of the line), so that clicking another
-/// product passes no longer. The old comparison turned `click 12` and `click 13` into the same `click #`.
+/// C123, C135: the benchmark's `--check-actions` compares what a reply acts on (role and name of the line, and the lines around it),
+/// so that clicking another product passes no longer, also when every product has the same button.
 #[test]
 fn c123_the_action_check_tells_two_products_apart() {
-    let compact = "page: u | T\n12 btn Add Red shoes\n13 btn Add Blue hat\n14 chk Tick [checked]\n";
-    let default = "page: u | T\n[12]<btn> Add Red shoes\n[13]<btn> Add Blue hat\n";
-    for tail in [compact, default] {
-        let a = names::target_lines(tail, r#"{"a":"click","h":12}"#);
-        let b = names::target_lines(tail, r#"{"a":"click","h":13}"#);
-        assert_eq!(a, ["click btn Add Red shoes"]);
+    let lines = |s: &str| -> Vec<String> { s.lines().map(str::to_owned).collect() };
+    let compact =
+        lines("12 btn Add Red shoes\n13 btn Add Blue hat\n14 chk Tick [checked]\n(+3 more below; scroll to see)");
+    let default = lines("[12]<btn> Add Red shoes\n[13]<btn> Add Blue hat");
+    for page in [&compact, &default] {
+        let a = names::target_lines(page, r#"{"a":"click","h":12}"#);
+        let b = names::target_lines(page, r#"{"a":"click","h":13}"#);
+        assert_eq!(a, ["click btn Add Red shoes (no. 1, after: )"]);
         assert_ne!(a, b, "another product is other work");
     }
-    // several actions in one reply, one that names no handle, and a handle the prompt does not show
-    let both =
-        names::target_lines(compact, r#"[{"a":"click","h":14},{"a":"scroll","d":"down"},{"a":"type","h":99,"t":"x"}]"#);
-    assert_eq!(both, ["click chk Tick [checked]", "type ?"]);
-    // a later line with the same handle (a change written into the log) is the one the model chose from
-    let log = "12 btn Add Red shoes\n@=\n12 btn Add Green shoes\n";
-    assert_eq!(names::target_lines(log, r#"{"a":"click","h":12}"#), ["click btn Add Green shoes"]);
+    // plain text that starts with a number is no handle
+    let mail = lines("11 btn Archive\n# Mail\n11 Dec");
+    assert!(names::target_lines(&mail, r#"{"a":"click","h":11}"#)[0].starts_with("click btn Archive"));
+    // several actions in one reply, one that names no handle, and a handle the page does not show
+    let both = names::target_lines(
+        &compact,
+        r#"[{"a":"click","h":14},{"a":"scroll","d":"down"},{"a":"type","h":99,"t":"x"}]"#,
+    );
+    assert!(both.len() == 2 && both[0].starts_with("click chk Tick [checked]") && both[1] == "type ?", "{both:?}");
+}
+
+/// C135: the same button in every row. Handles differ between two runs of a page, so they are no part of what is compared.
+#[test]
+fn c135_the_action_check_tells_two_buttons_of_one_name_apart_by_their_rows() {
+    let page = |h: u32| -> Vec<String> {
+        [("Steel kettle", "$20.00"), ("Red kettle", "$20.00"), ("Blue kettle", "$31.50")]
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (name, price))| {
+                let h = h + 10 * i as u32;
+                [
+                    format!("{h} a {name}"),
+                    "4.5 out of 5 stars".into(),
+                    (*price).into(),
+                    format!("{} btn Add to cart", h + 1),
+                ]
+            })
+            .collect()
+    };
+    let hit = |first: u32, row: u32| {
+        names::target_lines(&page(first), &json!({"a":"click","h":first + 10 * row + 1}).to_string())
+    };
+    assert_ne!(hit(100, 0), hit(100, 1));
+    assert_ne!(hit(100, 1), hit(100, 2));
+    assert_eq!(hit(100, 1), hit(507, 1), "the same product in another run");
 }

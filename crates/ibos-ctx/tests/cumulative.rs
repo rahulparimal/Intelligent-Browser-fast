@@ -58,8 +58,8 @@ struct Reader {
 fn runs(line: &str) -> Vec<(String, String)> {
     let (mut out, mut ends, mut rest) = (Vec::new(), Vec::new(), line);
     loop {
-        let len = if rest.starts_with('"') {
-            rest[1..].find('"').unwrap() + 2
+        let len = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.find('"').unwrap() + 2
         } else {
             rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())
         };
