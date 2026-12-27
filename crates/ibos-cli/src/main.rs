@@ -70,7 +70,14 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    // A browsing run keeps the agent on the main thread and gives the browser connection one worker thread of its own, so a
+    // question to the person (which blocks the main thread) never stops the browser's events. Other commands serve many requests.
+    let browsing = matches!(cli.command, Some(Command::Run(_) | Command::Distill(_)));
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if browsing {
+        builder.worker_threads(1);
+    }
+    let rt = match builder.enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: could not start the async runtime: {e}");

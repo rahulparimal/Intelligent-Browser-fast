@@ -1414,3 +1414,43 @@ async fn a_page_that_never_stops_changing_is_waited_for_only_until_the_cap() {
         page.wait_quiet(std::time::Duration::from_millis(40), std::time::Duration::from_secs(1)).await;
     assert!(quiet && waited < std::time::Duration::from_millis(200), "{waited:?}");
 }
+
+/// The command-line tools run the agent on the main thread with one worker thread for the browser connection. While a person
+/// is asked to approve a risky action (here: 600 ms), an alert the page raises must still be answered by that worker.
+#[test]
+fn an_alert_during_an_approval_question_is_still_answered() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let Some((_b, page)) = browser().await else { return };
+        let (_site, base) = serve_site().await;
+        let url = format!("{base}/");
+        let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+            0 => json!({"a": "go", "url": url}).to_string(),
+            1 => json!({"a": "click", "h": handle(req, "btn", "Place order")}).to_string(),
+            _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+        }));
+        let (p2, handle_rt) = (page.clone(), tokio::runtime::Handle::current());
+        let answered = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&answered);
+        let guard = Guard::new(
+            GuardConfig::default(),
+            Box::new(move |_| {
+                // while the question is open the page raises an alert, then the person says yes
+                let p3 = p2.clone();
+                handle_rt.spawn(async move {
+                    let _ = p3.evaluate("setTimeout(() => alert('raised during the question'), 0)").await;
+                });
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                a2.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+        );
+        let started = std::time::Instant::now();
+        let r = Agent::new(page.clone(), llm, cfg(), guard).run("buy").await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(answered.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "stalled for {:?}", started.elapsed());
+        let seen = format!("{:?}", r.steps);
+        assert!(seen.contains("raised during the question"), "the alert was answered and reported:\n{seen}");
+    });
+}

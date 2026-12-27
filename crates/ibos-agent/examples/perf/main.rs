@@ -193,7 +193,7 @@ fn status_kb_of(path: &str, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-#[tokio::main(flavor = "multi_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() {
     if std::env::args().any(|a| a == "--serve") {
         serve().await;

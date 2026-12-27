@@ -164,6 +164,14 @@ pub struct Agent {
     vault: Option<Arc<std::sync::Mutex<ibos_vault::Vault>>>,
     /// Microseconds spent waiting for the page to settle since the step began.
     wait_us: std::sync::atomic::AtomicU64,
+    /// The redaction patterns for the vault as it was and the labels used so far, prepared once and rebuilt when either changes.
+    redactor: std::sync::Mutex<Option<CachedRedactor>>,
+}
+
+struct CachedRedactor {
+    edits: u64,
+    used: std::collections::HashSet<String>,
+    redactor: std::sync::Arc<ibos_vault::Redactor>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -225,7 +233,15 @@ fn report(
 impl Agent {
     /// `guard` decides which actions need approval; with no one to ask use [`Guard::deny_risky`].
     pub fn new(page: Page, llm: Arc<dyn Llm>, cfg: AgentConfig, guard: Guard) -> Self {
-        Self { page, llm, guard, cfg, vault: None, wait_us: std::sync::atomic::AtomicU64::new(0) }
+        Self {
+            page,
+            llm,
+            guard,
+            cfg,
+            vault: None,
+            wait_us: std::sync::atomic::AtomicU64::new(0),
+            redactor: std::sync::Mutex::new(None),
+        }
     }
 
     /// Let the model type saved private values by name. It is told which labels exist (never the values); each value is typed
@@ -434,18 +450,17 @@ impl Agent {
                 };
                 phases.distil_us = micros(t0);
                 let t0 = std::time::Instant::now();
-                if let Some(v) = &self.vault {
-                    let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    dist.snapshot.title = v.redact_scoped(&dist.snapshot.title, &used_labels);
+                if let Some(v) = self.redactor_for(&used_labels) {
+                    dist.snapshot.title = v.apply(&dist.snapshot.title);
                     // a form submitted with GET puts what was typed into the address
-                    dist.snapshot.url = v.redact_scoped(&dist.snapshot.url, &used_labels);
+                    dist.snapshot.url = v.apply(&dist.snapshot.url);
                     let keys: Vec<u32> = dist.snapshot.elems.keys().collect();
                     for k in keys {
                         if let Some(e) = dist.snapshot.elems.get_mut(&k) {
                             if private_handles.contains(&k) {
                                 e.text = hide_value(&e.text);
                             }
-                            e.text = v.redact_scoped(&e.text, &used_labels);
+                            e.text = v.apply(&e.text);
                         }
                     }
                 }
@@ -740,10 +755,27 @@ impl Agent {
 
     /// `text` with the private values typed during this run, and every sensitive saved value, replaced by `[private:label]`.
     fn redact(&self, text: &str, used: &std::collections::HashSet<String>) -> String {
-        match &self.vault {
-            Some(v) => v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).redact_scoped(text, used),
+        match self.redactor_for(used) {
+            Some(r) => r.apply(text),
             None => text.to_owned(),
         }
+    }
+
+    /// The prepared redaction patterns. Rebuilt when the vault changed or a new label was used, otherwise reused, so a page of
+    /// 130 elements does not rebuild every pattern 130 times.
+    fn redactor_for(&self, used: &std::collections::HashSet<String>) -> Option<std::sync::Arc<ibos_vault::Redactor>> {
+        let v = self.vault.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.redactor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = cache.as_ref()
+            && c.edits == v.edits()
+            && &c.used == used
+        {
+            return Some(std::sync::Arc::clone(&c.redactor));
+        }
+        let redactor = std::sync::Arc::new(v.redactor(used));
+        *cache =
+            Some(CachedRedactor { edits: v.edits(), used: used.clone(), redactor: std::sync::Arc::clone(&redactor) });
+        Some(redactor)
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.

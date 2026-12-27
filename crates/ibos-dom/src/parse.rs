@@ -9,8 +9,32 @@ use serde_json::value::RawValue;
 
 #[derive(Deserialize)]
 pub(crate) struct AxResult<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "nodes_without_text_boxes")]
     pub nodes: Vec<AxNode<'a>>,
+}
+
+/// The accessibility nodes, except `InlineTextBox`: one per line of every text run, never shown (the text is the `StaticText`
+/// above it), and often half of all nodes. They are dropped while reading, so they are never stored.
+fn nodes_without_text_boxes<'de: 'a, 'a, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AxNode<'a>>, D::Error> {
+    struct Keep;
+    impl<'de> serde::de::Visitor<'de> for Keep {
+        type Value = Vec<AxNode<'de>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of accessibility nodes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
+            while let Some(node) = seq.next_element::<AxNode<'de>>()? {
+                if node.role() != "InlineTextBox" {
+                    out.push(node);
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Keep)
 }
 
 /// An accessibility string such as a name, role or value. Chrome sends the value of a number, date or range input, a progress bar
@@ -107,11 +131,33 @@ impl AxNode<'_> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct DomResult<'a> {
-    #[serde(borrow, default)]
-    pub strings: Vec<Cow<'a, str>>,
+pub(crate) struct DomResult {
+    /// For every string of the snapshot: is it `pointer`? (Only that is ever asked, so the strings themselves are not kept.)
+    #[serde(default, deserialize_with = "pointer_strings")]
+    pub strings: Vec<bool>,
     #[serde(default)]
     pub documents: Vec<DomDoc>,
+}
+
+/// Keep one flag per string instead of the strings (the table is large on big pages).
+fn pointer_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<bool>, D::Error> {
+    struct Flags;
+    impl<'de> serde::de::Visitor<'de> for Flags {
+        type Value = Vec<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of strings")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+            while let Some(text) = seq.next_element::<Cow<'de, str>>()? {
+                out.push(text == "pointer");
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Flags)
 }
 
 #[derive(Deserialize)]
@@ -148,9 +194,50 @@ pub(crate) struct DomLayout {
     pub node_index: Vec<usize>,
     #[serde(default)]
     pub bounds: Vec<[f64; 4]>,
-    /// One entry per layout node: indexes into `strings`, in the order of the requested computed styles (`cursor`).
-    #[serde(default)]
-    pub styles: Vec<Vec<i64>>,
+    /// One entry per layout node: the index into `strings` of the first requested computed style (`cursor`), or -1.
+    #[serde(default, deserialize_with = "first_styles")]
+    pub styles: Vec<i64>,
+}
+
+/// From each layout node's list of style indexes keep the first one (the cursor): a list per node would be an allocation per node.
+fn first_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::Error> {
+    struct First;
+    impl<'de> serde::de::Visitor<'de> for First {
+        type Value = Vec<i64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of style lists")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            struct One(i64);
+            impl<'de> Deserialize<'de> for One {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    struct V;
+                    impl<'de> serde::de::Visitor<'de> for V {
+                        type Value = One;
+
+                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            f.write_str("a list of numbers")
+                        }
+
+                        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<One, A::Error> {
+                            let first = seq.next_element::<i64>()?.unwrap_or(-1);
+                            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                            Ok(One(first))
+                        }
+                    }
+                    d.deserialize_seq(V)
+                }
+            }
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+            while let Some(One(i)) = seq.next_element::<One>()? {
+                out.push(i);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(First)
 }
 
 /// Rectangle in viewport coordinates (CSS pixels), top-left origin.
@@ -166,7 +253,7 @@ pub(crate) struct Rect {
 
 /// `backend node id -> rectangle relative to the viewport`. The first rectangle seen for a node wins.
 pub(crate) fn rects(dom_json: &str) -> Result<HashMap<i64, Rect>, serde_json::Error> {
-    let dom: DomResult<'_> = serde_json::from_str(dom_json)?;
+    let dom: DomResult = serde_json::from_str(dom_json)?;
     let mut out = HashMap::new();
     for doc in &dom.documents {
         // nodes the page responds to a click on: a click listener, or a pointer cursor
@@ -177,10 +264,9 @@ pub(crate) fn rects(dom_json: &str) -> Result<HashMap<i64, Rect>, serde_json::Er
                 .layout
                 .styles
                 .get(layout_i)
-                .and_then(|st| st.first())
                 .and_then(|&i| usize::try_from(i).ok())
                 .and_then(|i| dom.strings.get(i))
-                .is_some_and(|c| c == "pointer");
+                .is_some_and(|&p| p);
             if pointer {
                 reacts.insert(node_i);
             }

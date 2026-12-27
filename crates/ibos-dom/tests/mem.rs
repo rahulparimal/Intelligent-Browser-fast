@@ -38,7 +38,7 @@ fn distilling_a_large_page_stays_within_a_small_multiple_of_its_input() {
         arena.allocated_bytes()
     );
 
-    assert!(growth < input * 2, "peak heap growth {growth} B exceeds 2x the {input} B input");
+    assert!(growth <= input, "peak heap growth {growth} B exceeds the {input} B input");
     // no leak: steady state is flat from step 3 to step 30
     let (early, late) = (live_after[2], live_after[29]);
     assert!(late <= early + 4 * 1024, "live heap grew from {early} B to {late} B over 27 further steps");

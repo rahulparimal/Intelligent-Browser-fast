@@ -666,3 +666,25 @@ filter is unchanged.
 A page that answers a `fetch` after 300 ms shows the answer in the next prompt (tested; the old wait could not guarantee it); a page
 that changes every 10 ms is waited for until the cap only (tested with a 400 ms cap). Not done: starting the model connection while the
 browser launches (the model clients are built lazily and a warm-up call needs the network).
+
+### Step 9: memory and the cost of redaction
+What changed: (1) the command-line `run` and `distill` commands (and the harness) use one runtime worker thread for the browser connection
+while the agent runs on the main thread, so a question to the person (which blocks the main thread; on a multi-threaded runtime
+`Guard` also hands the thread over with `block_in_place`) never stops the browser's events; (2) pipe messages are moved into the
+dispatcher, not copied; (3) `InlineTextBox` nodes are dropped while the accessibility tree is read, never stored; (4) the DOM
+snapshot keeps one flag per string and the first cursor style per node, instead of every string and a `Vec` per node;
+(5) roles were already `&'static str` in the distiller (`classify`); (6) `Vault::redactor` prepares the patterns of
+`redact_scoped` once for a vault state and a set of used labels (zeroised on drop; the agent rebuilds it when `Vault::edits()` or
+the used labels change), and skips the digit and cut-off passes for text that cannot match.
+
+| Measure | Before | After | Target |
+|---|---|---|---|
+| Agent RSS after `rustdoc` (current) | 160 MB (this branch: 182 MB with the default worker count) | **48 MB** | at most 65 MB |
+| Agent peak RSS (`VmHWM`) during `rustdoc` | 196 MB | **97 MB** (not a target; the page's DevTools payload is read once) | |
+| Distiller peak heap on `products` (dhat) | 1.32x input | **1.00x** (677,906 B of 679,738 B) | at most 1.0x |
+| Redaction, 30 saved values, 130 elements (release build) | not measured; rebuilds every pattern per element | **0.13 ms** (`redact_scoped` per element is much slower) | at most 1 ms |
+| Old and new redaction give the same text | | property test (200 cases) over typed, percent-encoded, form-encoded, HTML-escaped, digit-reformatted and cut-off forms, with `redact_scoped` kept as the oracle | identical |
+| Alert while an approval question is open | | answered (test with a 600 ms question on a one-worker runtime) | answered |
+
+Not done: moving the DevTools reply into `Box<RawValue>` without the one copy of the result (needs unchecked construction of a
+`RawValue`; the copy is transient), and the dispatcher still copies WebSocket text (the pipe is the default transport).

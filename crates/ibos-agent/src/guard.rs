@@ -214,7 +214,7 @@ impl Guard {
         if self.cfg.confirm_mode == ConfirmMode::Off {
             return true;
         }
-        let ok = (self.confirm)(reason);
+        let ok = self.question(reason);
         if !ok {
             self.denied.fetch_add(1, Ordering::Relaxed);
         }
@@ -269,13 +269,22 @@ impl Guard {
         else {
             return Verdict::Allow { approved: false };
         };
-        if (self.confirm)(&reason) {
+        if self.question(&reason) {
             Verdict::Allow { approved: true }
         } else {
             self.denied.fetch_add(1, Ordering::Relaxed);
             Verdict::Deny(format!(
                 "Blocked by guardrail: the agent {reason}. The user did not approve. Choose a different approach or finish."
             ))
+        }
+    }
+
+    /// Ask the person. The question can wait for minutes, so on a multi-threaded runtime the thread is handed over to the runtime's
+    /// other work first: the page's dialogs and the browser's events are still answered while the question is open.
+    fn question(&self, reason: &str) -> bool {
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| (self.confirm)(reason)),
+            _ => (self.confirm)(reason),
         }
     }
 

@@ -129,6 +129,8 @@ pub struct Vault {
     entries: BTreeMap<String, Entry>,
     /// Fingerprint of the file as last read or written, to notice another program changing it.
     disk: u64,
+    /// Counts changes to the entries in memory, so a prepared [`Redactor`] can tell it is out of date.
+    edits: u64,
 }
 
 impl std::fmt::Debug for Vault {
@@ -209,7 +211,7 @@ impl Vault {
         }
         let salt = random::<16>();
         let key = derive(passphrase, &salt, kdf)?;
-        let mut v = Self { path: path.to_path_buf(), key, kdf, salt, entries: BTreeMap::new(), disk: 0 };
+        let mut v = Self { path: path.to_path_buf(), key, kdf, salt, entries: BTreeMap::new(), disk: 0, edits: 0 };
         v.save()?;
         Ok(v)
     }
@@ -236,7 +238,7 @@ impl Vault {
             cipher.decrypt(&xnonce, Payload { msg: &ct, aad: &aad(f.kdf, &f.salt) }).map_err(|_| VaultError::Unlock)?,
         );
         let entries: BTreeMap<String, Entry> = serde_json::from_slice(&plain).map_err(|_| VaultError::Format)?;
-        Ok(Self { path: path.to_path_buf(), key, kdf: f.kdf, salt, entries, disk: fingerprint(&raw) })
+        Ok(Self { path: path.to_path_buf(), key, kdf: f.kdf, salt, entries, disk: fingerprint(&raw), edits: 0 })
     }
 
     /// Encrypt and write atomically (temporary file, then rename), readable only by the owner.
@@ -296,11 +298,13 @@ impl Vault {
         if sensitive && sites.iter().any(|s| s == "*") {
             return Err(VaultError::SensitiveWildcard);
         }
+        self.edits += 1;
         self.entries.insert(label.to_owned(), Entry { value: value.to_owned(), sites, sensitive });
         Ok(())
     }
 
     pub fn remove(&mut self, label: &str) -> bool {
+        self.edits += 1;
         self.entries.remove(label).is_some()
     }
 
@@ -390,6 +394,42 @@ impl Vault {
         out
     }
 
+    /// Changes in memory since the vault was opened. A [`Redactor`] made at another count is out of date.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    /// The patterns of [`redact_scoped`](Self::redact_scoped) for these labels, prepared once. Rebuild it whenever
+    /// [`edits`](Self::edits) or the labels change.
+    pub fn redactor(&self, also: &std::collections::HashSet<String>) -> Redactor {
+        let mut chosen: Vec<(&String, &Entry)> = self
+            .entries
+            .iter()
+            .filter(|(l, e)| e.value.chars().count() >= 4 && (e.sensitive || also.contains(*l)))
+            .collect();
+        chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
+        let steps = chosen
+            .into_iter()
+            .map(|(label, e)| {
+                let marker = format!("[private:{label}]");
+                let digits: String = e.value.chars().filter(char::is_ascii_digit).collect();
+                let mostly_digits =
+                    digits.len() >= 8 && e.value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'));
+                let chars: Vec<(usize, char)> = e.value.char_indices().collect();
+                let cuts = if chars.len() < 8 {
+                    Vec::new()
+                } else {
+                    (6..chars.len())
+                        .rev()
+                        .map(|keep| (format!("{}...", &e.value[..chars[keep].0]), format!("{marker}...")))
+                        .collect()
+                };
+                Step { forms: variants(&e.value), digits: mostly_digits.then_some(digits), cuts, marker }
+            })
+            .collect();
+        Redactor { steps }
+    }
+
     /// Import `{"label": "value"}` or `{"label": {"value":..,"sites":[..],"sensitive":..}}` (JSON), `LABEL=value` lines (.env), or
     /// `label,value,site;site` rows (CSV, with `"quoted, fields"`). `default_sites` apply to entries that name none. All or
     /// nothing: if any row is bad, nothing is added. Errors give a line number, never the line (it may be a secret). Returns how
@@ -421,6 +461,89 @@ impl Vault {
         }
         Ok(staged.len())
     }
+}
+
+/// What one saved value looks like on a page, ready to be searched for.
+struct Step {
+    marker: String,
+    /// The value as typed, percent-encoded, form-encoded and HTML-escaped, longest first.
+    forms: Vec<String>,
+    /// The digits of a number that may be written with other separators.
+    digits: Option<String>,
+    /// `(prefix + "...", marker + "...")` for a long value the distiller may have cut off.
+    cuts: Vec<(String, String)>,
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        self.marker.zeroize();
+        self.forms.iter_mut().for_each(Zeroize::zeroize);
+        self.digits.iter_mut().for_each(Zeroize::zeroize);
+        self.cuts.iter_mut().for_each(|(a, b)| {
+            a.zeroize();
+            b.zeroize();
+        });
+    }
+}
+
+/// [`Vault::redact_scoped`] with its patterns prepared once, for a vault state and a set of labels. Gives the same text as
+/// `redact_scoped` (tested against it), without rebuilding every pattern for every line of the page. Holds copies of the values, so
+/// it zeroes them when dropped; keep it no longer than the run.
+pub struct Redactor {
+    steps: Vec<Step>,
+}
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redactor").field("entries", &self.steps.len()).finish_non_exhaustive()
+    }
+}
+
+impl Redactor {
+    pub fn apply(&self, text: &str) -> String {
+        use std::borrow::Cow;
+        let mut out: Cow<'_, str> = Cow::Borrowed(text);
+        // the most digits any run of digits, spaces and dashes holds: a number can only be hidden in text with a long enough run
+        let longest_run = digit_run_max(text);
+        let has_dots = text.contains("...");
+        for st in &self.steps {
+            for form in &st.forms {
+                if out.contains(form.as_str()) {
+                    out = Cow::Owned(out.replace(form.as_str(), &st.marker));
+                }
+            }
+            if let Some(digits) = &st.digits
+                && longest_run >= digits.len()
+            {
+                out = Cow::Owned(redact_digit_runs_of(&out, digits, &st.marker));
+            }
+            // every cut-off form ends in `...`
+            if has_dots {
+                for (cut, repl) in &st.cuts {
+                    if out.contains(cut.as_str()) {
+                        out = Cow::Owned(out.replace(cut.as_str(), repl));
+                    }
+                }
+            }
+        }
+        out.into_owned()
+    }
+}
+
+/// The most digits in one run of digits, spaces and dashes.
+fn digit_run_max(text: &str) -> usize {
+    let (mut best, mut now) = (0, 0);
+    for b in text.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                now += 1;
+                best = best.max(now);
+            }
+            b' ' | b'-' => {}
+            _ => now = 0,
+        }
+    }
+    best
 }
 
 struct Row {
@@ -520,6 +643,11 @@ fn redact_digit_runs(text: &str, value: &str, marker: &str) -> String {
     if !mostly_digits {
         return text.to_owned();
     }
+    redact_digit_runs_of(text, &digits, marker)
+}
+
+/// [`redact_digit_runs`] for a value already known to be a long number, given by its digits.
+fn redact_digit_runs_of(text: &str, digits: &str, marker: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let (mut out, mut i) = (String::new(), 0);
     while i < chars.len() {
@@ -921,5 +1049,105 @@ mod tests {
         assert!(out.contains("order 424242 stays"), "{out}");
         let cut = v.redact_scoped("token: tok-ABCDEFGHIJKLMNOPQR...", &none);
         assert!(!cut.contains("ABCDEF") && cut.contains("[private:api_token]..."), "{cut}");
+    }
+
+    fn oracle_vault(d: &Path) -> Vault {
+        let mut v = fresh(d);
+        v.set("bank.password", "S3cr3t-CANARY-4471", &["bank.example"], true).unwrap();
+        v.set("card", "4242 4242 4242 4242", &["bank.example"], true).unwrap();
+        v.set("home", "12 Canary Lane & Co", &["*"], false).unwrap();
+        v.set("city", "Springfield", &["*"], false).unwrap();
+        v.set("long_token", "abcdefghijklmnopqrstuvwxyz0123", &["bank.example"], true).unwrap();
+        v
+    }
+
+    #[test]
+    fn a_prepared_redactor_gives_the_same_text_as_redact_scoped() {
+        let d = tempfile::tempdir().unwrap();
+        let v = oracle_vault(d.path());
+        let used: std::collections::HashSet<String> = ["home".to_owned()].into();
+        let r = v.redactor(&used);
+        for text in [
+            "plain text with nothing",
+            "pw S3cr3t-CANARY-4471 and again S3cr3t-CANARY-4471",
+            "card 4242-4242-4242-4242 or 4242424242424242 or 4242 4242 4242 4242 end",
+            "url ?a=12%20Canary%20Lane%20%26%20Co&b=12+Canary+Lane+%26+Co",
+            "html 12 Canary Lane &amp; Co and S3cr3t-CANARY-4471",
+            "cut abcdefghijklmnop... and abcdefghij... and abcdef... and abcde...",
+            "Springfield stays, home 12 Canary Lane & Co goes",
+            "digits 12345 4242 4242 4242 424 and 4242 4242 4242 4242 4242",
+        ] {
+            assert_eq!(r.apply(text), v.redact_scoped(text, &used), "{text}");
+        }
+        // the labels used decide what is redacted
+        let none = std::collections::HashSet::new();
+        assert_eq!(v.redactor(&none).apply("Springfield 12 Canary Lane & Co"), "Springfield 12 Canary Lane & Co");
+    }
+
+    #[test]
+    fn the_edit_counter_changes_when_the_vault_does() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        let a = v.edits();
+        v.set("x_label", "value-1234", &["bank.example"], true).unwrap();
+        let b = v.edits();
+        assert!(v.remove("x_label"));
+        assert!(a < b && b < v.edits());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(200))]
+        #[test]
+        fn old_and_new_redaction_agree_on_any_text(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just("S3cr3t-CANARY-4471".to_owned()),
+                    proptest::strategy::Just("S3cr3t%2DCANARY-4471".to_owned()),
+                    proptest::strategy::Just("4242 4242 4242 4242".to_owned()),
+                    proptest::strategy::Just("4242-4242-4242-4242".to_owned()),
+                    proptest::strategy::Just("12 Canary Lane & Co".to_owned()),
+                    proptest::strategy::Just("12+Canary+Lane+%26+Co".to_owned()),
+                    proptest::strategy::Just("12 Canary Lane &amp; Co".to_owned()),
+                    proptest::strategy::Just("abcdefghijklm...".to_owned()),
+                    proptest::strategy::Just("abcdef...".to_owned()),
+                    proptest::strategy::Just("Springfield".to_owned()),
+                    "[ -~]{0,12}",
+                ],
+                0..8,
+            ),
+            use_home in proptest::bool::ANY,
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let v = oracle_vault(d.path());
+            let used: std::collections::HashSet<String> =
+                if use_home { ["home".to_owned()].into() } else { std::collections::HashSet::new() };
+            let text = parts.join(" ");
+            proptest::prop_assert_eq!(v.redactor(&used).apply(&text), v.redact_scoped(&text, &used));
+        }
+    }
+
+    /// 30 saved values and a page of 130 elements, redacted with the prepared patterns: at most 1 ms in an optimised build.
+    #[test]
+    fn redacting_a_page_of_130_elements_with_30_values_is_fast() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        for i in 0..30 {
+            let value =
+                if i % 3 == 0 { format!("4111 1111 1111 {i:04}") } else { format!("value-{i}-CANARY-abcdefgh") };
+            v.set(&format!("entry_{i}"), &value, &["bank.example"], true).unwrap();
+        }
+        let r = v.redactor(&std::collections::HashSet::new());
+        let page: Vec<String> =
+            (0..130).map(|i| format!("link {i} Order #{i}00 total {i}.99 EUR shipped to somewhere in town")).collect();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for text in &page {
+            n += r.apply(text).len();
+        }
+        let took = t.elapsed();
+        assert!(n > 0);
+        eprintln!("redaction of 130 elements with 30 values: {took:?}");
+        #[cfg(not(debug_assertions))]
+        assert!(took < std::time::Duration::from_millis(1), "{took:?}");
     }
 }

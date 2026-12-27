@@ -149,9 +149,9 @@ impl Conn {
         });
         let mut reader = tokio::io::BufReader::with_capacity(1 << 16, read);
         let reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
             loop {
-                buf.clear();
+                // a fresh buffer each time: the message is handed on as it is (moved, not copied)
+                let mut buf = Vec::new();
                 match reader.read_until(0, &mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
@@ -161,7 +161,9 @@ impl Conn {
                         if buf.len() > MAX_PIPE_MESSAGE {
                             continue; // an absurdly large message is dropped, not buffered forever
                         }
-                        if inbound_tx.send(String::from_utf8_lossy(&buf).into_owned()).await.is_err() {
+                        let text = String::from_utf8(buf)
+                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                        if inbound_tx.send(text).await.is_err() {
                             break;
                         }
                     }
