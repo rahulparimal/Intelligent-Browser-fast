@@ -56,7 +56,8 @@ pub(crate) fn fewest(value: &str, text: &Text) -> Option<usize> {
     let mut found: Vec<(usize, usize)> = Vec::new();
     for (words, whole) in &text.0 {
         for (first, word) in words.iter().enumerate() {
-            for (start, _) in value.match_indices(word.as_str()) {
+            // every place, also where two overlap (`match_indices` skips those)
+            for start in value.char_indices().map(|(i, _)| i).filter(|&i| value[i..].starts_with(word.as_str())) {
                 let mut end = start;
                 for (last, w) in words.iter().enumerate().skip(first) {
                     if !value[end..].starts_with(w.as_str()) {
@@ -119,6 +120,11 @@ mod tests {
         assert_eq!(n(PW, &[text, "S", "C", "4"]), None);
         let digits: Vec<String> = (0..10).map(|d| d.to_string()).collect();
         assert_eq!(n("5555341244441111", &digits.iter().map(String::as_str).collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn a_piece_is_tried_at_every_place_it_fits_also_where_two_overlap() {
+        assert_eq!(n("#Kq7#eee&", &["ee&", "Need help?", "#Kq7#e"]), Some(2));
     }
 
     proptest::proptest! {
