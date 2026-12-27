@@ -1,7 +1,8 @@
 //! A tab: navigation, observation, and actions addressed by backend node id.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::value::RawValue;
@@ -21,31 +22,48 @@ pub struct Viewport {
 
 /// What an element is, as far as can be told from outside, and what it sits with: see [`Page::identity_of`] and
 /// [`NodeIdentity::compare`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NodeIdentity {
     pub role: String,
     pub name: String,
     pub disabled: bool,
-    /// The words (2 letters or more, lower case, no numbers) of the text around the element: its row, card or label, without the
-    /// element itself and without live regions, times and counters. What tells one row of a list from another.
-    pub text: std::collections::BTreeSet<String>,
+    /// The element is one of several of its kind that sit side by side (a list, a table, cards, a form), so that `row` is what tells it
+    /// from the others, and must be the same to the letter.
+    pub listed: bool,
+    /// The exact text of the row (of the surroundings, if it is not `listed`) and of the element itself, in document order, word by
+    /// word, nothing left out: one letter, a symbol, a `<time>`, a picture's address. The first character of a word that is no page
+    /// text says what it is: see [`FIELD`], [`TYPED`] and [`ADDRESS`].
+    pub row: Vec<String>,
+    /// The words (2 letters or more, lower case, no numbers) of a wider part of the page around the element, without the element itself
+    /// and without live regions, times and counters: the heading over a group of rows.
+    pub text: BTreeSet<String>,
     /// The same for the values of the text fields around it.
-    pub values: std::collections::BTreeSet<String>,
-    /// The numbers in the text around it. A number that changes is not another row (a counter, a clock), so [`compare`](Self::compare)
-    /// does not look at them; a row that has the numbers another row had is (see [`took_the_place_of`](Self::took_the_place_of)).
-    pub numbers: std::collections::BTreeSet<String>,
+    pub values: BTreeSet<String>,
+    /// The numbers in the text around it.
+    pub numbers: BTreeSet<String>,
     /// How often its document had changed when this was taken (see [`RawObservation::changes`]); -1 if that is not known.
     pub changes: i64,
+    /// When it was taken: a clock may have moved on by as much since.
+    pub taken: Instant,
 }
+
+/// First character of a word of [`NodeIdentity::row`] that is the value of a field.
+pub const FIELD: char = '\u{2}';
+/// The same, and it is what [`Page::type_text`] or [`Page::select_option`] put there: the caller's own doing, not a change of the row.
+pub const TYPED: char = '\u{3}';
+/// First character of a word of [`NodeIdentity::row`] that is the address of a link or a picture.
+pub const ADDRESS: char = '\u{4}';
 
 /// How an element now compares with what it was when it was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sameness {
-    /// The same element, as far as can be told. Benign changes (a counter, a message that appears, a field that was typed in) do
-    /// not make it another.
+    /// The same element, as far as can be told.
     Same,
-    /// The same element under another name (`Next` is now `Place order`). The caller must judge the new name.
-    Renamed { was: String, now: String },
+    /// Nothing but numbers changed, in its name or its row: a clock, a counter, or the row of another ticket.
+    /// [`NodeIdentity::drift_is_harmless`] says which.
+    Drifted,
+    /// Another name (`Next` is now `Place order`).
+    Renamed,
     /// Another element, or one that cannot be used now; the reason says why.
     Different(String),
 }
@@ -54,14 +72,70 @@ fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+fn has_digit(w: &str) -> bool {
+    w.chars().any(char::is_numeric)
+}
+
+/// Do two words differ in their digits only?
+fn same_but_digits(a: &str, b: &str) -> bool {
+    let shape = |w: &str| {
+        let mut out = String::new();
+        for c in w.chars().map(|c| if c.is_numeric() { '#' } else { c }) {
+            if !(c == '#' && out.ends_with('#')) {
+                out.push(c);
+            }
+        }
+        out
+    };
+    has_digit(a) && has_digit(b) && shape(a) == shape(b)
+}
+
+/// Is a word of a row the same as before? A field that now holds what the caller typed is.
+fn same_word(then: &str, now: &str) -> bool {
+    then == now || (then.starts_with([FIELD, TYPED]) && now.starts_with(TYPED))
+}
+
+/// Can `then` have become `now` by the time that has passed: a clock or a countdown (`0:12`, `10:04:59`, `12s`, `12 seconds`) that
+/// moved by about as much, or an age (`1 min ago`) that is one more or one less? `unit` is the word after it.
+fn ticked(then: &str, now: &str, unit: Option<&str>, elapsed: Duration) -> bool {
+    let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let (then, now) = (trim(then), trim(now));
+    let most = elapsed.as_secs() + 2;
+    let clock = |w: &str| -> Option<u64> {
+        let parts: Vec<&str> = w.split(':').collect();
+        (2..=3).contains(&parts.len()).then_some(())?;
+        parts.iter().try_fold(0_u64, |t, p| Some(t * 60 + p.parse::<u64>().ok().filter(|v| *v < 100)?))
+    };
+    if let (Some(a), Some(b)) = (clock(&then), clock(&now)) {
+        return a.abs_diff(b) <= most;
+    }
+    let split = |w: &str| {
+        let at = w.find(|c: char| !c.is_ascii_digit()).unwrap_or(w.len());
+        Some((w[..at].parse::<u64>().ok()?, w[at..].to_owned()))
+    };
+    let (Some((a, ua)), Some((b, ub))) = (split(&then), split(&now)) else { return false };
+    if ua != ub {
+        return false;
+    }
+    let unit = if ua.is_empty() { unit.map(trim).unwrap_or_default() } else { ua };
+    match unit.as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => a.abs_diff(b) <= most,
+        "m" | "min" | "mins" | "minute" | "minutes" | "h" | "hr" | "hrs" | "hour" | "hours" | "d" | "day" | "days" => {
+            a.abs_diff(b) <= 1
+        }
+        _ => false,
+    }
+}
+
 impl NodeIdentity {
     /// Compare this identity, taken when the element was chosen, with `now`. One function for every action, the first of a reply
     /// as much as a queued one.
     ///
-    /// The role must be the same and the element must not have become disabled. A changed name is [`Sameness::Renamed`]. The words
-    /// around the element must not have been *replaced*: some words gone and others new means the row was rewritten (a re-sort
-    /// that recycles rows), while words that only appear or only go (a validation message, a hint) or numbers that change (a
-    /// counter, a clock) are not a different row.
+    /// The role and the name must be the same and the element must not have become disabled. If it is one of several of its kind (in a
+    /// list), its row must be the same **to the letter**: a page that re-sorts a list often keeps the elements and writes the text of
+    /// other rows into them, and what tells two rows apart can be one letter, a symbol or a time. Guessing which changes are harmless
+    /// from a summary of the row is what went wrong three times (C91, C129, C137). If it stands alone, what is around it must not have
+    /// been *replaced*: words that only appear or only go (a validation message, a hint) are fine.
     #[must_use]
     pub fn compare(&self, now: &Self) -> Sameness {
         if self.role != now.role {
@@ -70,22 +144,100 @@ impl NodeIdentity {
         if now.disabled && !self.disabled {
             return Sameness::Different("it is disabled now".into());
         }
-        let replaced = |then: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>| {
+        let mut drifted = false;
+        let (was, is): (Vec<&str>, Vec<&str>) =
+            (self.name.split_whitespace().collect(), now.name.split_whitespace().collect());
+        if was != is {
+            if was.len() != is.len() || !was.iter().zip(&is).all(|(a, b)| a == b || same_but_digits(a, b)) {
+                return Sameness::Renamed;
+            }
+            drifted = true;
+        }
+        let replaced = |then: &BTreeSet<String>, now: &BTreeSet<String>| {
             then.difference(now).next().is_some() && now.difference(then).next().is_some()
         };
-        let no_text = self.text.is_empty() && now.text.is_empty();
-        if replaced(&self.text, &now.text) || (no_text && replaced(&self.values, &now.values)) {
-            return Sameness::Different("the row around it was rewritten".into());
+        let rewritten = || Sameness::Different("the row around it was rewritten".into());
+        if replaced(&self.text, &now.text) {
+            return rewritten();
         }
-        if norm(&self.name) != norm(&now.name) {
-            return Sameness::Renamed { was: self.name.clone(), now: now.name.clone() };
+        if self.listed || now.listed {
+            if self.listed != now.listed || self.row.len() != now.row.len() {
+                return rewritten();
+            }
+            for (a, b) in self.row.iter().zip(&now.row).filter(|(a, b)| !same_word(a, b)) {
+                if a.starts_with([FIELD, TYPED, ADDRESS]) || !same_but_digits(a, b) {
+                    return rewritten();
+                }
+                drifted = true;
+            }
+        } else {
+            let part = |of: &Self, digits: bool| -> BTreeSet<String> {
+                let words = of.row.iter().filter(|w| !w.starts_with([FIELD, TYPED, ADDRESS]));
+                words.filter(|w| has_digit(w) == digits).cloned().collect()
+            };
+            let no_text = self.text.is_empty() && now.text.is_empty();
+            if replaced(&part(self, false), &part(now, false)) || (no_text && !self.fields_kept(now)) {
+                return rewritten();
+            }
+            drifted |= replaced(&part(self, true), &part(now, true));
         }
-        Sameness::Same
+        if drifted { Sameness::Drifted } else { Sameness::Same }
+    }
+
+    /// Are the values of the fields around it what they were, or what the caller typed?
+    fn fields_kept(&self, now: &Self) -> bool {
+        let fields =
+            |of: &Self| -> Vec<String> { of.row.iter().filter(|w| w.starts_with([FIELD, TYPED])).cloned().collect() };
+        let (a, b) = (fields(self), fields(now));
+        a.len() != b.len() || a.iter().zip(&b).all(|(a, b)| same_word(a, b))
+    }
+
+    /// `now` is [`Sameness::Drifted`] from this: only numbers changed. Is that a clock or a counter of the same row, not another row?
+    /// `others` are the other elements that were recorded at the same time; `again`: the same action was refused for such a change
+    /// already, and was asked for again after another look at the page.
+    ///
+    /// A clock that moved by as much as the time that has passed is harmless, any other change only the second time. In a list the row
+    /// must also be recognised by something that did not change and that no other recorded row has at that place (for the second time: a
+    /// word with a letter, since a number that stays can be the rank, `3. Ticket 112`), and the new number must not be one that
+    /// another row had there.
+    #[must_use]
+    pub fn drift_is_harmless<'a>(
+        &self,
+        now: &Self,
+        others: impl Iterator<Item = &'a Self> + Clone,
+        again: bool,
+    ) -> bool {
+        let elapsed = now.taken.saturating_duration_since(self.taken);
+        let words = |of: &Self| -> Vec<String> {
+            of.name.split_whitespace().map(str::to_owned).chain(of.row.iter().cloned()).collect()
+        };
+        let (a, b) = (words(self), words(now));
+        let changed: Vec<usize> =
+            if a.len() == b.len() { (0..a.len()).filter(|&i| !same_word(&a[i], &b[i])).collect() } else { Vec::new() };
+        let clocks = !changed.is_empty()
+            && changed.iter().all(|&i| {
+                let unit = a.get(i + 1).filter(|u| b.get(i + 1) == Some(u));
+                ticked(&a[i], &b[i], unit.map(String::as_str), elapsed)
+            });
+        if !(clocks || again) {
+            return false;
+        }
+        if !self.listed {
+            return true;
+        }
+        let peers: Vec<Vec<String>> =
+            others.filter(|o| o.role == self.role).map(words).filter(|o| o.len() == a.len()).collect();
+        if changed.iter().any(|&i| peers.iter().any(|o| o[i] == b[i])) {
+            return false;
+        }
+        (0..a.len()).filter(|i| !changed.contains(i)).any(|i| {
+            peers.iter().all(|o| o[i] != a[i])
+                && (clocks || (!peers.is_empty() && a[i].chars().filter(|c| c.is_alphabetic()).count() > 1))
+        })
     }
 
     /// Whether an element that was `then` and is `self` now stands where `other`, an element of the same page, stood then: it has
-    /// the name `other` had, or (of two elements with one name, the buttons of a list) the numbers of `other`'s row. A list whose
-    /// rows differ in their numbers only (`Ticket 112 [Close]`) and that is re-sorted looks like this, and a counter or a clock does not.
+    /// the name `other` had, or (of two elements with one name, the buttons of a list) the numbers of `other`'s row.
     #[must_use]
     pub fn took_the_place_of(&self, then: &Self, other: &Self) -> bool {
         if other.role != then.role {
@@ -612,30 +764,132 @@ impl Page {
             };
             // the nearest ancestor that has words besides the element's own, and up to two more levels (stopping at a row or a
             // list item); not so far up that it holds the page
-            let best = null, levels = 0, a = up(el);
+            let best = null, bestAt = null, levels = 0, a = up(el);
             for (let depth = 0; a && depth < 10; depth++, a = up(a)) {
                 if (a === document.body || a === document.documentElement) break;
                 const c = collect(a, el);
                 if (c.t.size + c.v.size > 150) break;
                 if (!best && c.t.size + c.v.size === 0) continue;
                 best = c;
+                bestAt = a;
                 levels++;
                 if (levels >= 3 || a.matches(ROW)) break;
             }
+            // ---- the exact text of the row ----
+            const typed = window.__ibosTyped;
+            const field = (n, v) => (typed && typed.get(n) === v ? '\u0003' : '\u0002') + v;
+            // every word under `root` as it is, in document order; a value, not of the element itself, is one word
+            const exact = (root, quietOnly) => {
+                const out = [];
+                let budget = 2500;
+                const put = s => { for (const w of String(s || '').split(/\s+/)) if (w) out.push(w); };
+                const walk = n => {
+                    if (budget-- <= 0) return;
+                    if (n.nodeType === 3) { put(n.data); return; }
+                    if (n.nodeType !== 1 || SKIP.test(n.tagName)) return;
+                    if (quietOnly && n.tagName !== 'TIME' && n.matches(LIVE)) return;
+                    for (const a of ['alt', 'aria-label', 'title', 'placeholder']) put(n.getAttribute(a));
+                    const tag = n.tagName;
+                    if (tag === 'IMG' && n.getAttribute('src')) out.push('\u0004' + n.getAttribute('src').slice(0, 300));
+                    if (tag === 'A' && n.getAttribute('href')) out.push('\u0004' + n.getAttribute('href'));
+                    if (tag === 'METER') out.push(String(n.value));
+                    if (tag === 'INPUT') {
+                        if (/^(button|submit|reset)$/.test(n.type)) put(n.value);
+                        else if (n !== el && !/^(checkbox|radio|hidden|file|image|password)$/.test(n.type)) out.push(field(n, n.value));
+                        return;
+                    }
+                    if (tag === 'TEXTAREA') { if (n !== el) out.push(field(n, n.value)); return; }
+                    if (tag === 'SELECT') { const o = n.selectedOptions && n.selectedOptions[0]; if (o && n !== el) out.push(field(n, o.text)); return; }
+                    if (n.isContentEditable) { if (n !== el) out.push(field(n, n.textContent)); return; }
+                    for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+                    if (n.shadowRoot) for (let c = n.shadowRoot.firstChild; c; c = c.nextSibling) walk(c);
+                };
+                walk(root);
+                return out;
+            };
+            const kind = n => n.tagName + (n.tagName === 'INPUT' ? ':' + n.type : '') + '|' + (n.getAttribute('role') || '');
+            // what an element is called, without numbers and single letters: `Select row 3` and `Select row 4` are called the same
+            const called = n => {
+                const own = /^(INPUT|SELECT|TEXTAREA)$/.test(n.tagName);
+                const s = n.getAttribute('aria-label') || (own ? (n.labels && n.labels[0] && n.labels[0].textContent) || (/^(button|submit|reset)$/.test(n.type) ? n.value : n.placeholder || n.name) : n.textContent) || n.title || '';
+                return s.slice(0, 200).toLowerCase().replace(/\d+/g, '#').replace(/[^\p{L}\p{M}#]+/gu, ' ').replace(/(^| )\p{L}(?= |$)/gu, '$1#').trim();
+            };
+            const myKind = kind(el), myCall = called(el);
+            // does `s`, a neighbour of `a` (which is or holds the element), hold an element like it? `same`: that is called the same, too
+            const mate = (s, a, same) => {
+                if (s.nodeType !== 1) return false;
+                if (s.tagName === a.tagName && a.tagName.includes('-')) return true; // a custom element, closed to us
+                const like = n => kind(n) === myKind && (!same || called(n) === myCall);
+                if (like(s)) return true;
+                const all = s.getElementsByTagName(el.tagName);
+                for (let i = 0; i < all.length && i < 40; i++) if (like(all[i])) return true;
+                return false;
+            };
+            const hasMate = (a, same) => {
+                for (const dir of ['previousElementSibling', 'nextElementSibling'])
+                    for (let s = a[dir], i = 0; s && i < 12; s = s[dir], i++) if (mate(s, a, same)) return true;
+                return false;
+            };
+            // what stands beside `a` up to the next one like it, on both sides: rows that no element holds together (a heading and a button)
+            const beside = (a, same, quietOnly) => {
+                const out = [];
+                for (const dir of ['previousSibling', 'nextSibling']) {
+                    const found = [];
+                    for (let s = a[dir], i = 0; s && i < 12 && found.length < 2; s = s[dir], i++) {
+                        if (mate(s, a, same)) break;
+                        const t = s.nodeType === 1 || s.nodeType === 3 ? exact(s, quietOnly) : [];
+                        if (t.length) found.push(t);
+                    }
+                    if (dir === 'previousSibling') found.reverse();
+                    out.push(...found.flat());
+                }
+                return out;
+            };
+            // The row: the widest part of the page (of a bounded size) that has a neighbour with an element of the same name, else the
+            // narrowest that has text and a neighbour with an element of the same kind, and the list item or table row around that; not
+            // a whole section of the page.
+            const own = exact(el).length;
+            let group = null, near = null, nearBeside = [];
+            for (let a = el, d = 0; a && d < 14 && a !== document.body && a !== document.documentElement; d++, a = up(a)) {
+                if (a.nodeType !== 1) continue;
+                if (hasMate(a, true) && (!group || a.textContent.length <= 4000)) group = a;
+                if (group || (near && (near.matches(ROW) || !a.matches(ROW))) || !hasMate(a, false)) continue;
+                if (a.textContent.length > 1500 || a.getElementsByTagName(el.tagName).length > 8) continue;
+                const text = exact(a).length > own, side = text ? [] : beside(a, false);
+                if (text || side.length) { near = a; nearBeside = side; }
+            }
+            let row;
+            if (group) row = exact(group).concat(beside(group, true));
+            else if (near) row = exact(near).concat(nearBeside);
+            else row = bestAt ? exact(bestAt, true) : exact(el, true).concat(beside(el, false, true));
             // changes inside a shadow tree, or of a document in a frame, are not in the count of the page
             const q = window.__ibosQuiet, c = q && window === window.top && el.getRootNode() === document ? q.n : -1;
-            return JSON.stringify({ t: best ? [...best.t] : [], v: best ? [...best.v] : [], n: best ? [...best.n] : [], c });
+            return JSON.stringify({ t: best ? [...best.t] : [], v: best ? [...best.v] : [], n: best ? [...best.n] : [], c, r: row, l: !!(group || near) });
         }";
         let Some((role, name, disabled)) = self.partial_ax(backend_id).await? else { return Ok(None) };
-        let around = self.call_on(backend_id, WHERE, json!([])).await.unwrap_or_default();
-        let around: Value = serde_json::from_str(&around).unwrap_or(Value::Null);
-        let set = |k: &str| -> std::collections::BTreeSet<String> {
+        // without what is around it there is no identity: two of them would compare equal, whatever the page did
+        let around = self.call_on(backend_id, WHERE, json!([])).await?;
+        let around: Value =
+            serde_json::from_str(&around).map_err(|e| fmt_err("Runtime.callFunctionOn", e.to_string()))?;
+        let words = |k: &str| -> Vec<String> {
             around[k]
                 .as_array()
                 .map_or_else(Default::default, |a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
         };
+        let set = |k: &str| -> BTreeSet<String> { words(k).into_iter().collect() };
         let changes = around["c"].as_i64().unwrap_or(-1);
-        Ok(Some(NodeIdentity { role, name, disabled, text: set("t"), values: set("v"), numbers: set("n"), changes }))
+        Ok(Some(NodeIdentity {
+            role,
+            name,
+            disabled,
+            listed: around["l"] == true,
+            row: words("r"),
+            text: set("t"),
+            values: set("v"),
+            numbers: set("n"),
+            changes,
+            taken: Instant::now(),
+        }))
     }
 
     /// [`identity_of`](Self::identity_of) for many elements at once (their calls overlap), as the page is now. Elements that are
@@ -811,12 +1065,14 @@ impl Page {
                 set.call(el, clear ? text : el.value + text);
                 el.dispatchEvent(new Event('input', {bubbles: true}));
                 el.dispatchEvent(new Event('change', {bubbles: true}));
+                (window.__ibosTyped = window.__ibosTyped || new WeakMap()).set(el, el.value);
                 return 'ok';
             }
             el.focus();
             if (document.activeElement !== el && !el.contains(document.activeElement)) return 'Could not focus this field.';
             if (clear) { const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
             document.execCommand('insertText', false, text);
+            (window.__ibosTyped = window.__ibosTyped || new WeakMap()).set(el, el.textContent);
             return 'ok';
         }";
         let verdict = self.call_on(backend_id, JS, json!([{"value": text}, {"value": clear}])).await?;
@@ -838,6 +1094,8 @@ impl Page {
             el.value = o.value;
             el.dispatchEvent(new Event('input', {bubbles: true}));
             el.dispatchEvent(new Event('change', {bubbles: true}));
+            const now = el.selectedOptions[0];
+            (window.__ibosTyped = window.__ibosTyped || new WeakMap()).set(el, now ? now.text : '');
             return 'ok:' + o.text.trim();
         }"#;
         let verdict = self.call_on(backend_id, JS, json!([{"value": wanted}])).await?;

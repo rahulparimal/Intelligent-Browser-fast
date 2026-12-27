@@ -256,7 +256,8 @@ async fn c105_a_saved_pin_does_not_empty_the_page_numbers() {
 
 // ---- identity of the target, first action and queued ones (C90, C91) ------------------------------------------------------------
 
-/// C90: a button renamed to "Place order" while the model thinks is judged by its new name, for the first action of a reply too.
+/// C90, C137: a button renamed to "Place order" while the model thinks is not clicked, for the first action of a reply too; if the
+/// model asks for it again after another look, it is judged by its new name.
 #[tokio::test(flavor = "multi_thread")]
 async fn c90_the_first_action_is_checked_against_what_the_target_is_now() {
     let Some((_b, p)) = browser().await else { return };
@@ -273,6 +274,7 @@ async fn c90_the_first_action_is_checked_against_what_the_target_is_now() {
             move |r: &ChatRequest, n| match n {
                 0 => go(&u),
                 1 => click(h(r, "btn", "Next")),
+                2 => click(h(r, "btn", "Place order")),
                 _ => done(),
             },
         ));
@@ -292,8 +294,10 @@ async fn c90_the_first_action_is_checked_against_what_the_target_is_now() {
         .await;
         let text = p.evaluate("document.getElementById('r').textContent").await.unwrap();
         assert_eq!(text, "", "{}: the renamed button was clicked: {:?}", m.0, steps(&report));
-        assert!(
-            !asked.lock().unwrap().is_empty(),
+        assert!(steps(&report)[1].contains("it has another name now"), "{}: {:?}", m.0, steps(&report));
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            1,
             "{}: the guard was not asked about 'Place order': {:?}",
             m.0,
             steps(&report)

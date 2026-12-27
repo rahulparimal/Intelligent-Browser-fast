@@ -37,6 +37,9 @@ const MORE_MAX: usize = 200;
 /// once, and the element is then the first whose identity is taken.
 const MAX_BASELINE: usize = 200;
 
+/// A target that was checked longer ago than this is checked again right before the action.
+const RECHECK_AFTER: Duration = Duration::from_millis(20);
+
 /// The words (2 letters or more, lower case) and the numbers of a text of the page view, without its state (`[checked]`), the value
 /// of a field, a marker of a withheld value and a last word that was cut.
 fn words_of(text: &str) -> BTreeSet<String> {
@@ -80,6 +83,32 @@ fn needs_record(action: &Action, shown: Option<&str>) -> bool {
     shown.is_some_and(|s| matches!(action, Action::Click { .. }) || !passive(s))
 }
 
+/// Every word of a text of the page view, to the letter: letters, digits and symbols are words of their own. Without its state
+/// (`[checked]`) and the value of a field, like [`words_of`].
+fn exact_words(text: &str, into: &mut HashSet<String>) {
+    let text = &text[..text.find(" = \"").unwrap_or(text.len())];
+    let mut word = String::new();
+    let mut kind = 0;
+    for c in text.chars().chain([' ']) {
+        let k = if c.is_whitespace() {
+            0
+        } else if c.is_numeric() {
+            1
+        } else if c.is_alphabetic() {
+            2
+        } else {
+            3
+        };
+        if k != kind && !word.is_empty() {
+            into.insert(std::mem::take(&mut word));
+        }
+        kind = k;
+        if k != 0 {
+            word.push(c);
+        }
+    }
+}
+
 /// What the prompt said about the elements the model may act on: enough to tell whether an identity that was taken a little later
 /// still describes the same thing.
 #[derive(Default)]
@@ -89,12 +118,15 @@ struct Shown {
     /// The words of each element, and those of the row (the block) it was shown in.
     own: HashMap<u32, BTreeSet<String>>,
     rows: HashMap<u32, BTreeSet<String>>,
+    /// The block of each element, and every word of each block, to the letter.
+    block: HashMap<u32, u32>,
+    exact: HashMap<u32, HashSet<String>>,
 }
 
 impl Shown {
-    /// Does `id` describe what was shown under `h`? Yes if the document has not changed in between; else if every word that was
-    /// shown for the element is in its name, and no word of its row is missing now. A number that is missing in the row may be a
-    /// clock or a counter: it counts only if the row has the numbers of another row that was shown (the rows were re-sorted).
+    /// Does `id` describe what was shown under `h`? Yes if the document has not changed in between. Else every word that was shown for
+    /// the element must be in its name and every word of its row (numbers aside) around it; and if it is one of a list, its row must
+    /// have no word, letter, number or symbol that was not shown.
     fn agrees(&self, h: u32, id: &NodeIdentity) -> bool {
         if id.changes >= 0 && id.changes == self.changes {
             return true;
@@ -103,19 +135,28 @@ impl Shown {
         if self.own.get(&h).is_some_and(|own| !own.is_subset(&name)) {
             return false;
         }
-        let Some(row) = self.rows.get(&h) else { return true };
-        let there =
-            |w: &String| name.contains(w) || id.text.contains(w) || id.numbers.contains(w) || id.values.contains(w);
-        let number = |w: &&String| w.bytes().all(|b| b.is_ascii_digit());
-        if row.iter().any(|w| !number(&w) && !there(w)) {
-            return false;
+        if id.listed {
+            let Some(shown) = self.block.get(&h).and_then(|b| self.exact.get(b)) else { return false };
+            let mut now = HashSet::new();
+            for w in id.row.iter().filter(|w| !w.starts_with([ibos_cdp::FIELD, ibos_cdp::TYPED, ibos_cdp::ADDRESS])) {
+                exact_words(w, &mut now);
+            }
+            if !now.is_subset(shown) {
+                return false;
+            }
         }
-        row.iter().filter(number).all(there)
-            || !self.rows.values().any(|other| {
-                let mut theirs = other.difference(row).filter(number).peekable();
-                theirs.peek().is_some() && theirs.all(there)
-            })
+        let Some(row) = self.rows.get(&h) else { return true };
+        row.iter()
+            .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
+            .all(|w| name.contains(w) || id.text.contains(w) || id.values.contains(w))
     }
+}
+
+/// Why an action does not run on its target.
+struct Refusal {
+    why: String,
+    /// Only numbers changed: if the action is asked for again, a counter does not stop it for good.
+    drift: bool,
 }
 
 #[derive(Clone)]
@@ -583,38 +624,46 @@ impl Agent {
 
     /// Is `action`'s target still the element the model chose? Compares what it is now with what it was when the page was
     /// observed (`baseline`), by the one identity function ([`NodeIdentity::compare`]). `Ok(Some(name))` is the name it has now
-    /// when that differs from the one that was seen (the guard must judge it); `Err` says why the action must not run.
+    /// when that differs from the one that was seen (the guard must judge it); `Err` says why the action must not run. A target that
+    /// is not what it was is never acted on: the model looks at the page again and decides again (C137). `again`: it was refused
+    /// before because of a number that changed.
     async fn check_target(
         &self,
         action: &Action,
         baseline: &HashMap<u32, NodeIdentity>,
         shown: Option<&str>,
-    ) -> Result<Option<String>, String> {
+        again: bool,
+    ) -> Result<Option<String>, Refusal> {
         let Some(h) = &target_of(action) else { return Ok(None) };
         let then = baseline.get(h);
         let now = self
             .page
             .identity_of(i64::from(*h))
             .await
-            .map_err(|e| format!("error: the target could not be checked: {e}"))?;
-        let refuse = |why: &str| {
-            format!(
+            .map_err(|e| Refusal { why: format!("error: the target could not be checked: {e}"), drift: false })?;
+        let refuse = |why: &str| Refusal {
+            why: format!(
                 "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone): {why}; nothing was done. Look at the page again",
                 action.describe()
-            )
+            ),
+            drift: false,
         };
         match (then, now) {
             (Some(_), None) => Err(refuse("it is gone")),
             // C129: nothing says that it is still what the prompt showed (past MAX_BASELINE, too slow, or changed before it could be
             // recorded). What it is now is no answer: the page may have been re-sorted while the model was thinking. It is recorded
             // first beside the next reply. (A handle that is on no page is refused by the guard.)
-            (None, None) if needs_record(action, shown) => {
-                Err(format!("error: element {h} is not on the page any more. Look at the page again"))
-            }
-            (None, Some(_)) if needs_record(action, shown) => Err(format!(
-                "`{}` was not run: it was not yet recorded what that element is, so it could have become another one since; it is recorded now. Look at the page again, and repeat the action if it is still right",
-                action.describe()
-            )),
+            (None, None) if needs_record(action, shown) => Err(Refusal {
+                why: format!("error: element {h} is not on the page any more. Look at the page again"),
+                drift: false,
+            }),
+            (None, Some(_)) if needs_record(action, shown) => Err(Refusal {
+                why: format!(
+                    "`{}` was not run: it was not yet recorded what that element is, so it could have become another one since; it is recorded now. Look at the page again, and repeat the action if it is still right",
+                    action.describe()
+                ),
+                drift: false,
+            }),
             (None, now) => Ok(now.map(|n| format!("{} {}", n.role, n.name))),
             (Some(then), Some(now))
                 if baseline.iter().any(|(o, other)| o != h && now.took_the_place_of(then, other)) =>
@@ -627,7 +676,15 @@ impl Agent {
                 Sameness::Same => Ok(shown
                     .is_some_and(|s| !words_of(&now.name).is_subset(&words_of(s)))
                     .then(|| format!("{} {}", now.role, now.name))),
-                Sameness::Renamed { .. } => Ok(Some(format!("{} {}", now.role, now.name))),
+                Sameness::Drifted => {
+                    let others = baseline.iter().filter(|(o, _)| *o != h).map(|(_, i)| i);
+                    if then.drift_is_harmless(&now, others, again) {
+                        Ok(Some(format!("{} {}", now.role, now.name)))
+                    } else {
+                        Err(Refusal { drift: true, ..refuse("a number in it or beside it changed") })
+                    }
+                }
+                Sameness::Renamed => Err(refuse("it has another name now")),
                 Sameness::Different(why) => Err(refuse(&why)),
             },
         }
@@ -681,11 +738,11 @@ impl Agent {
         // one of them could not be recorded, so that its list cannot be watched
         let mut listed_by_more: HashMap<u32, NodeIdentity> = HashMap::new();
         let mut unwatched_list = false;
-        // targets that were refused because nothing was recorded of them: the first to be recorded beside the next reply; and those
-        // that were refused because the record did not agree with what was shown (once, so that a page whose text cannot be compared
-        // does not block an action for good)
+        // targets that were refused because nothing was recorded of them, or because the record did not agree with what was shown: the
+        // first to be recorded beside the next reply
         let mut record_first: Vec<u32> = Vec::new();
-        let mut doubted: HashSet<u32> = HashSet::new();
+        // targets that were refused because a number changed
+        let mut drifted: HashSet<u32> = HashSet::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -869,7 +926,7 @@ impl Agent {
                 if fresh.url != last_url {
                     shown.clear();
                     record_first.clear();
-                    doubted.clear();
+                    drifted.clear();
                     last_url.clone_from(&fresh.url);
                 }
                 // The name the guard judges: for a line of plain text that got a handle because the page responds to a click on its
@@ -932,8 +989,10 @@ impl Agent {
                     .collect();
                 let mut told = Shown { changes: fresh.changes, ..Shown::default() };
                 let mut blocks: HashMap<u32, BTreeSet<String>> = HashMap::new();
-                for (_, e) in elems.iter().filter(|(_, e)| !matches!(e.role.as_str(), "option" | "+")) {
+                for (h, e) in elems.iter().filter(|(_, e)| !matches!(e.role.as_str(), "option" | "+")) {
                     blocks.entry(e.block).or_default().extend(words_of(&e.text));
+                    told.block.insert(h, e.block);
+                    exact_words(&e.text, told.exact.entry(e.block).or_default());
                 }
                 told.own.extend(elems.iter().filter(|(_, e)| acts(e)).map(|(h, e)| (h, words_of(&e.text))));
                 told.rows.extend(
@@ -958,7 +1017,14 @@ impl Agent {
                     let now = self.page.identities(&ids).await;
                     let stale = unwatched_list
                         || listed_by_more.iter().any(|(h, then)| {
-                            now.get(&i64::from(*h)).is_none_or(|n| !matches!(then.compare(n), Sameness::Same))
+                            now.get(&i64::from(*h)).is_none_or(|n| match then.compare(n) {
+                                Sameness::Same => false,
+                                Sameness::Drifted => {
+                                    let others = listed_by_more.iter().filter(|(o, _)| *o != h).map(|(_, i)| i);
+                                    !then.drift_is_harmless(n, others, false)
+                                }
+                                Sameness::Renamed | Sameness::Different(_) => true,
+                            })
                         });
                     if stale {
                         ctx.restart_log();
@@ -998,7 +1064,10 @@ impl Agent {
                 };
                 // the model thinks, and while it does the identity of every element it may act on is taken
                 let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
-                baseline = seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect();
+                let before = std::mem::replace(
+                    &mut baseline,
+                    seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect(),
+                );
                 // C128: what this list said each row was, when the model read it. The lists before it are still in the log, and are
                 // watched for as long as they are; what a row was when it was first listed is what the oldest list says.
                 for h in note_handles.iter().filter(|_| log_on) {
@@ -1044,8 +1113,23 @@ impl Agent {
                         // C118, C129: a target is compared with what it was when the page was shown, and with nothing else. One of
                         // which that was not recorded, or whose record is of something else than what was shown (the page changed
                         // between the two), is refused, now or when its turn comes, and is the first to be recorded next time.
+                        // A record that is the same as the one beside the reply before is right whatever the page view made of it:
+                        // the page was read between the two.
+                        let others: Vec<NodeIdentity> = baseline.values().cloned().collect();
+                        let wrong = |h: u32, i: &NodeIdentity| {
+                            !told.agrees(h, i)
+                                && !before.get(&h).is_some_and(|b| match b.compare(i) {
+                                    Sameness::Same => true,
+                                    Sameness::Drifted => b.drift_is_harmless(
+                                        i,
+                                        others.iter().filter(|o| o.row != i.row),
+                                        drifted.contains(&h),
+                                    ),
+                                    Sameness::Renamed | Sameness::Different(_) => false,
+                                })
+                        };
                         for h in std::iter::once(&first).chain(list.iter()).filter_map(target_of) {
-                            if baseline.get(&h).is_some_and(|i| !told.agrees(h, i)) && doubted.insert(h) {
+                            if baseline.get(&h).is_some_and(|i| wrong(h, i)) {
                                 baseline.remove(&h);
                             }
                             if !baseline.contains_key(&h) && !record_first.contains(&h) {
@@ -1127,7 +1211,8 @@ impl Agent {
             // model was shown, by the same rules and the same approval: a button that was renamed while the model thought is
             // judged by its new name, and a row that was rewritten (a re-sort) is not acted on.
             let mut refused: Option<String> = None;
-            match self.check_target(&action, &baseline, element.as_deref()).await {
+            let again = target_of(&action).is_some_and(|h| drifted.contains(&h));
+            match self.check_target(&action, &baseline, element.as_deref(), again).await {
                 Ok(Some(now)) => {
                     let now = self.redact(Layer::TargetName, &now, &used_labels);
                     if let Some(e) = element.as_mut()
@@ -1138,9 +1223,15 @@ impl Agent {
                     }
                 }
                 Ok(None) => {}
-                Err(why) => refused = Some(why),
+                Err(r) => {
+                    if let Some(h) = target_of(&action).filter(|_| r.drift) {
+                        drifted.insert(h);
+                    }
+                    refused = Some(r.why);
+                }
             }
-            let was_refused = refused.is_some();
+            let checked = std::time::Instant::now();
+            let mut was_refused = refused.is_some();
             let verdict = if was_refused { None } else { Some(self.guard.check_action(&action, element.as_deref())) };
             let mut dialog_shown = false;
             let outcome = match verdict {
@@ -1164,6 +1255,19 @@ impl Agent {
                             break 'allow reason;
                         }
                     };
+                    // The user took their time to say yes (to the action, or to the value it types): what they said yes to is the target
+                    // as it was then.
+                    if checked.elapsed() > RECHECK_AFTER
+                        && let Err(r) = self.check_target(&action, &baseline, element.as_deref(), again).await
+                    {
+                        let why = self.redact(Layer::Refused, &r.why, &used_labels);
+                        self.audit(n, &json!({"action": log.action, "decision": "refused", "reason": why}));
+                        was_refused = true;
+                        break 'allow why;
+                    }
+                    if let Some(h) = target_of(&action) {
+                        drifted.remove(&h);
+                    }
                     let t_act = std::time::Instant::now();
                     let outcome = self.execute(&prepared.action, obs_ref, &mut note, &arena, &used_labels).await;
                     if matches!(action, Action::More { .. }) {

@@ -218,13 +218,6 @@ alone! {
     a_looked_up_name: Lookup, scene(&rows(PW_HTML, "Delete"), hidden_row, WHOLE), &[Sink::Questions];
     a_looked_up_name_over_elements: LookupAcross,
         scene(&rows("S3cr3t&amp;Ca", "nary 4471"), hidden_row, WHOLE), &[Sink::Questions];
-    a_name_that_changed: TargetName,
-        Scene {
-            meanwhile: (1, "document.querySelector('button').textContent='Delete S3cr3t&Canary 4471'"),
-            ..scene("<button>Go on</button>", click_then_done, WHOLE)
-        },
-        &[Sink::Questions];
-
     // what is logged
     // 4 and 4 characters of a value of 8: neither half is looked for on its own, only the two messages together show it
     dialogs_together: Dialogs,
@@ -247,6 +240,33 @@ alone! {
             if n == 0 { go(&format!("{base}/p?t=tokCanary4471XYZ")) } else { done() }
         }, &["tokCanary4471XYZ"]),
         &[Sink::Audit, Sink::Steps];
+}
+
+/// A button that was scrolled out of view gets another name; the model clicks it by the handle it remembers. The stateless views do not
+/// show it any more, so only the name it has now, which the guard is told, holds the value. (The log goes on listing it, and its line
+/// is cleaned with the page.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_changed_out_of_view() {
+    static HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    use std::sync::atomic::Ordering::SeqCst;
+    let body = format!("<button>Go on</button>{}", "<p style=\"height:300px\">a line of text</p>".repeat(12));
+    let s = Scene {
+        meanwhile: (1, "document.querySelector('button').textContent='Delete S3cr3t&Canary 4471'"),
+        ..scene(
+            &body,
+            |r, n, base| match n {
+                0 => go(&format!("{base}/p")),
+                1 => {
+                    HANDLE.store(h(r, "btn", "Go on"), SeqCst);
+                    r#"{"a":"scroll","d":"down"}"#.into()
+                }
+                2 | 3 => click(HANDLE.load(SeqCst)),
+                _ => done(),
+            },
+            WHOLE,
+        )
+    };
+    together(&[Layer::TargetName, Layer::Page], s, &[Sink::Questions]).await;
 }
 
 /// The browser errors that end a run while an action is carried out hold no page text today, so this one is asked directly.
