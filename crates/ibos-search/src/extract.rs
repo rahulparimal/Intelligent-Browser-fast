@@ -24,7 +24,7 @@ const MAX_DOCX_XML: u64 = 64 * 1024 * 1024;
 
 /// `(title, pages)`. Plain formats are a single page.
 pub fn extract(path: &Path) -> Result<(String, Vec<String>), ExtractError> {
-    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).unwrap_or_default();
+    let ext = path.extension().and_then(|e| e.to_str()).map_or_else(String::new, str::to_lowercase);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
     match ext.as_str() {
         "html" | "htm" => {

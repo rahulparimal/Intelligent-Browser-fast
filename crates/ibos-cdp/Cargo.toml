@@ -12,7 +12,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ibos-mem.workspace = true
 base64 = "0.22"
 command-group = { version = "5", features = ["with-tokio"] }
 futures-util = "0.3"

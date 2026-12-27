@@ -1258,7 +1258,6 @@ dependencies = [
  "command-fds",
  "command-group",
  "futures-util",
- "ibos-mem",
  "proptest",
  "serde",
  "serde_json",
@@ -1304,7 +1303,6 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror",
  "tiktoken-rs",
 ]
 

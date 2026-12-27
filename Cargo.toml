@@ -56,6 +56,8 @@ cast_precision_loss = "allow"
 cast_sign_loss = "allow"
 similar_names = "allow"
 too_many_lines = "allow"
+# newer clippy: wants assert_eq!(x, []) for emptiness checks, which reads worse in these tests
+assert_is_empty = "allow"
 
 [profile.release]
 opt-level = 3

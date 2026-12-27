@@ -34,7 +34,7 @@ impl ProcessMemory {
 
     /// Resident bytes of the current process.
     pub fn own_rss(&mut self) -> u64 {
-        self.tree_rss(std::process::id()).map_or(0, |bytes| bytes)
+        self.tree_rss(std::process::id()).unwrap_or(0)
     }
 }
 

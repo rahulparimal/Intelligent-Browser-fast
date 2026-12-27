@@ -236,7 +236,7 @@ impl LiteStore {
                 p(n + 1, files.len());
             }
             let ext =
-                f.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e.to_lowercase())).unwrap_or_default();
+                f.extension().and_then(|e| e.to_str()).map_or_else(String::new, |e| format!(".{}", e.to_lowercase()));
             let too_big = std::fs::metadata(f).map_or(true, |m| m.len() > max_bytes);
             if !cfg.extensions.contains(&ext) || too_big {
                 stats.skipped += 1;
