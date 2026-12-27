@@ -335,7 +335,16 @@ pub fn distill(
                             }
                             let skipped = &list[j + opts.keep_repeat..j + run_len];
                             let anchor = first_backend(skipped[0], &kids, nodes, &kind).unwrap_or(-1);
-                            let visible = !have_layout || rects.get(&anchor).is_none_or(|r| in_view(r, viewport));
+                            // The marker is shown if any hidden item is on screen, not only the first: scrolled into the middle of
+                            // a long list, the first hidden item is far above, and without the marker the page would look empty and
+                            // the model could not ask for the rows it is looking at.
+                            let positions: Vec<Option<&Rect>> = skipped
+                                .iter()
+                                .map(|&s| first_backend(s, &kids, nodes, &kind).and_then(|b| rects.get(&b)))
+                                .collect();
+                            let visible = !have_layout
+                                || positions.iter().all(Option::is_none)
+                                || positions.iter().flatten().any(|r| in_view(r, viewport));
                             plan.push(Frame::Marker { backend: anchor, items: skipped.len(), visible });
                             for &s in skipped {
                                 mark_visited(s, &kids, &mut visited);

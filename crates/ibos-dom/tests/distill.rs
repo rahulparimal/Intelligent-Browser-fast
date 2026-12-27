@@ -197,6 +197,29 @@ fn repeated_structures_collapse_after_keep_repeat() {
 }
 
 #[test]
+fn scrolled_into_a_long_collapsed_list_the_model_still_gets_the_marker() {
+    // 40 rows, one every 40px; the first 6 are kept, the rest collapsed behind one marker anchored at row 6 (y = 240).
+    let mut tree = vec![root(&[1]), n(1, "list", "", &(2..42).collect::<Vec<_>>())];
+    let mut rects = Vec::new();
+    for i in 0..40 {
+        let id = 2 + i;
+        tree.push(n(id, "listitem", "", &[100 + id]));
+        tree.push(n(100 + id, "link", &format!("Item {i}"), &[]));
+        rects.push((100 + id, 0.0, f64::from(i as u32) * 40.0, 200.0, 20.0));
+    }
+    // scrolled 800px: rows 20 to 39 are on screen, and the marker's anchor (row 6) and the kept rows are far above
+    let d = run(&ax(&tree), Some(&dom(&rects, 800.0)), &DistillOptions::default());
+    let l = lines(&d);
+    assert!(
+        l.iter().any(|x| x.contains("<+>") && x.contains("34 more similar items omitted")),
+        "an empty page would leave the model stuck; it must be told where the hidden rows are: {l:?}"
+    );
+    // and when none of the collapsed rows is in view (scrolled well past them), the marker is not shown
+    let far = run(&ax(&tree), Some(&dom(&rects, 5000.0)), &DistillOptions::default());
+    assert!(!lines(&far).iter().any(|x| x.contains("<+>")), "{:?}", lines(&far));
+}
+
+#[test]
 fn different_items_are_not_collapsed_even_if_numerous() {
     let mut tree = vec![root(&[1]), n(1, "list", "", &(2..22).collect::<Vec<_>>())];
     for i in 0..20 {

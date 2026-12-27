@@ -75,6 +75,53 @@ impl Action {
     }
 }
 
+/// Most actions accepted in one reply.
+pub(crate) const MAX_BATCH: usize = 6;
+
+/// One action, or a JSON array of up to [`MAX_BATCH`] actions (for several steps that need no new look at the page, such as
+/// filling the fields of a form). An array with any invalid member is invalid as a whole, so a half-understood batch never runs.
+pub(crate) fn parse_actions(reply: &str) -> Result<Vec<Action>, String> {
+    let (first_obj, first_arr) = (reply.find('{'), reply.find('['));
+    if let (Some(open), true) = (first_arr, first_arr < first_obj || first_obj.is_none()) {
+        let bytes = reply.as_bytes();
+        let (mut depth, mut in_str, mut esc, mut end) = (0usize, false, false, None);
+        for (i, &b) in bytes.iter().enumerate().skip(open) {
+            if in_str {
+                match (esc, b) {
+                    (true, _) => esc = false,
+                    (false, b'\\') => esc = true,
+                    (false, b'"') => in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            let list: Vec<Action> = serde_json::from_str(&reply[open..end]).map_err(|e| {
+                format!("invalid action list: {e}; reply with one JSON action, or an array of at most {MAX_BATCH}")
+            })?;
+            return match list.len() {
+                0 => Err("the action list is empty".into()),
+                n if n > MAX_BATCH => Err(format!("too many actions in one reply ({n}); send at most {MAX_BATCH}")),
+                _ => Ok(list),
+            };
+        }
+    }
+    parse_action(reply).map(|a| vec![a])
+}
+
 /// The first balanced `{...}` in `text`, respecting strings and escapes, that parses as an [`Action`]. Models often wrap the
 /// object in prose or a code fence; that is tolerated, a missing or invalid object is not.
 pub fn parse_action(reply: &str) -> Result<Action, String> {
@@ -194,5 +241,23 @@ mod tests {
         assert_eq!(a.describe(), "type 3 [14 chars]");
         assert!(!a.describe().contains("hunter2"));
         assert_eq!(Action::Scroll { d: Dir::Down }.describe(), "scroll down");
+    }
+
+    #[test]
+    fn a_reply_may_be_one_action_or_a_short_list() {
+        use super::parse_actions;
+        assert_eq!(parse_actions(r#"{"a":"back"}"#).unwrap(), vec![Action::Back]);
+        let list =
+            parse_actions(r#"Sure: [{"a":"type","h":1,"t":"a"},{"a":"type","h":2,"t":"b]"},{"a":"click","h":3}] done"#)
+                .unwrap();
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert!(matches!(&list[1], Action::Type { t, .. } if t == "b]"), "brackets inside strings do not end the list");
+        assert!(parse_actions("[]").is_err());
+        assert!(parse_actions(r#"[{"a":"back"},{"a":"nonsense"}]"#).is_err(), "one bad member rejects the whole list");
+        let seven = format!("[{}]", [r#"{"a":"back"}"#; 7].join(","));
+        assert!(parse_actions(&seven).unwrap_err().contains("too many"));
+        assert_eq!(parse_actions(&format!("[{}]", [r#"{"a":"back"}"#; 6].join(","))).unwrap().len(), 6);
+        // an object that happens to contain an array is still one action
+        assert_eq!(parse_actions(r#"{"a":"done","t":"[1,2]","ok":true}"#).unwrap().len(), 1);
     }
 }

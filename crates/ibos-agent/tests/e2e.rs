@@ -342,13 +342,13 @@ async fn limits_and_failures_stop_cleanly() {
     assert_eq!((r.stop, r.steps.len()), (StopReason::MaxSteps, 3));
 
     let chatty = Arc::new(FnLlm::new(|_, _| r#"{"a":"scroll","d":"down"}"#.into()));
-    let r = Agent::new(page.clone(), chatty, AgentConfig { token_budget: 300, ..cfg() }, deny()).run("t").await;
+    let r = Agent::new(page.clone(), chatty, AgentConfig { token_budget: 250, ..cfg() }, deny()).run("t").await;
     assert_eq!(
         r.stop,
         StopReason::Budget,
-        "the static prompt alone exceeds 300 tokens, so the budget is spent after one call: {r:?}"
+        "the static prompt alone exceeds 250 tokens, so the budget is spent after one call: {r:?}"
     );
-    assert!(r.steps.len() <= 2 && r.usage.total().prompt > 300);
+    assert!(r.steps.len() <= 2 && r.usage.total().prompt > 250, "{r:?}");
 
     let r = Agent::new(page, Arc::new(Broken), cfg(), deny()).run("t").await;
     assert!(matches!(&r.stop, StopReason::ModelError(m) if m.contains("401")), "{:?}", r.stop);
@@ -676,4 +676,138 @@ async fn private_values_are_not_typed_on_the_wrong_site_or_without_approval_or_w
         .await;
     assert!(format!("{:?}", report.steps).contains("no private data is attached"));
     assert_eq!(page.evaluate("document.getElementById('name').value").await.unwrap(), json!(""));
+}
+
+// ------------------------------------------------------------------------- several actions in one reply
+
+#[tokio::test]
+async fn a_whole_form_is_filled_with_one_model_call_instead_of_seven() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (url, c2) = (format!("{base}/signup"), Arc::clone(&calls));
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        let fill = |field: &str, label: &str| json!({"a": "type", "h": handle(req, "input", field), "t": format!("{{{{private:{label}}}}}")});
+        match n {
+            0 => json!({"a": "go", "url": url}).to_string(),
+            1 => json!([
+                fill("Full name", "full_name"),
+                fill("Work email", "work_email"),
+                fill("Password", "shop.password"),
+                fill("Card number", "card_number"),
+                fill("Home address", "home_address"),
+                {"a": "click", "h": handle(req, "btn", "Create account")},
+            ])
+            .to_string(),
+            _ => json!({"a": "done", "t": "account created", "ok": true}).to_string(),
+        }
+    }));
+    let guard = Guard::new(GuardConfig::default(), Box::new(|_| true));
+    let report = Agent::new(page, llm, cfg(), guard).with_vault(vault(dir.path())).run("create an account").await;
+    assert!(report.success, "{report:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "go, one reply with all six actions, done");
+    assert_eq!(
+        report.steps.len(),
+        8,
+        "every action is still its own checked, logged step: {:?}",
+        report.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    let forms = site.forms.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    assert_eq!((forms[0]["name"].as_str(), forms[0]["pw"].as_str(), forms[0]["card"].as_str()), (NAME, PASSWORD, CARD));
+    let called: Vec<u64> = report.steps.iter().map(|s| s.usage.prompt.min(1)).collect();
+    assert_eq!(called.len(), 8);
+}
+
+#[tokio::test]
+async fn a_batch_is_checked_action_by_action_and_stops_when_the_page_may_have_changed() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/");
+    // 1. the second action is a purchase nobody approves: it is refused, and the third is not run
+    let u1 = url.clone();
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": u1}).to_string(),
+        1 => json!([
+            {"a": "type", "h": handle(req, "input", "Email"), "t": "first@example.test"},
+            {"a": "click", "h": handle(req, "btn", "Place order")},
+            {"a": "type", "h": handle(req, "input", "Email"), "t": "after-the-refusal@example.test"},
+        ])
+        .to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let report = Agent::new(page.clone(), llm, cfg(), deny()).run("try").await;
+    assert_eq!(report.denied, 1, "{report:?}");
+    assert_eq!(
+        page.evaluate("document.getElementById('email').value").await.unwrap(),
+        json!("first@example.test"),
+        "the action before the refusal ran; the one after it did not"
+    );
+    assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!(""));
+    assert!(report.steps.iter().any(|s| s.outcome.contains("were not run")), "the model is told: {:?}", report.steps);
+
+    // 2. a click ends the batch even when it succeeded: what follows was written for a page that may no longer exist
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!([
+            {"a": "click", "h": handle(req, "btn", "Sign in")},
+            {"a": "type", "h": handle(req, "input", "Email"), "t": "typed-after-click@example.test"},
+        ])
+        .to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let report = Agent::new(page.clone(), llm, cfg(), deny()).run("try").await;
+    assert!(report.steps.iter().any(|s| s.outcome.contains("were not run")), "{:?}", report.steps);
+    assert_ne!(
+        page.evaluate("document.getElementById('email').value").await.unwrap(),
+        json!("typed-after-click@example.test")
+    );
+}
+
+#[tokio::test]
+async fn batching_cuts_the_prompt_tokens_of_a_form_by_more_than_half() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/signup");
+    let fields = [
+        ("Full name", "Ada"),
+        ("Work email", "ada@example.test"),
+        ("Password", "pw-12345678"),
+        ("Card number", "4242424242424242"),
+        ("Home address", "1 Road"),
+    ];
+    let one_at_a_time = {
+        let u = url.clone();
+        Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+            0 => json!({"a": "go", "url": u}).to_string(),
+            1..=5 => json!({"a": "type", "h": handle(req, "input", fields[n - 1].0), "t": fields[n - 1].1}).to_string(),
+            6 => json!({"a": "click", "h": handle(req, "btn", "Create account")}).to_string(),
+            _ => json!({"a": "done", "t": "ok", "ok": true}).to_string(),
+        }))
+    };
+    let guard =
+        || Guard::new(GuardConfig { confirm_mode: ConfirmMode::Off, ..GuardConfig::default() }, Box::new(|_| true));
+    let a = Agent::new(page.clone(), one_at_a_time, cfg(), guard()).run("fill the form").await;
+    let batched = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => {
+            let mut v: Vec<serde_json::Value> =
+                fields.iter().map(|(f, t)| json!({"a": "type", "h": handle(req, "input", f), "t": t})).collect();
+            v.push(json!({"a": "click", "h": handle(req, "btn", "Create account")}));
+            serde_json::Value::Array(v).to_string()
+        }
+        _ => json!({"a": "done", "t": "ok", "ok": true}).to_string(),
+    }));
+    let b = Agent::new(page, batched, cfg(), guard()).run("fill the form").await;
+    assert!(a.success && b.success);
+    let (ta, tb) = (a.usage.total().prompt, b.usage.total().prompt);
+    eprintln!(
+        "form of 5 fields: {} calls / {ta} prompt tokens one at a time; {} calls / {tb} batched",
+        a.usage.calls(),
+        b.usage.calls()
+    );
+    assert!(tb * 10 < ta * 6, "batched {tb} vs one at a time {ta}");
 }

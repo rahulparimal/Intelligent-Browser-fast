@@ -12,7 +12,7 @@ use ibos_llm::{ChatRequest, Llm};
 use ibos_mem::StepArena;
 use serde_json::json;
 
-use crate::action::{Action, Dir, parse_action};
+use crate::action::{Action, Dir, parse_actions};
 use crate::guard::{Guard, GuardConfig, Verdict};
 use crate::prompt::SYSTEM_PROMPT;
 
@@ -210,6 +210,9 @@ impl Agent {
         let mut arena = StepArena::with_capacity(64 * 1024);
         let mut shown: HashMap<u32, String> = HashMap::new();
         let mut last_url = String::new();
+        // actions from a multi-action reply that still wait their turn, and the page they were meant for
+        let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
+        let mut pending_url = String::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -268,60 +271,80 @@ impl Agent {
             if built.plan.stop {
                 return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
             }
-            let req = ChatRequest {
-                model: self.cfg.model.clone(),
-                prompt: built.prompt.clone(),
-                max_tokens: self.cfg.max_output_tokens,
-                temperature: 0.0,
-            };
-            let resp = match self.llm.chat(&req).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return report(
-                        steps,
-                        ctx.usage().clone(),
-                        &self.guard,
-                        StopReason::ModelError(e.to_string()),
-                        "",
-                        false,
-                    );
-                }
-            };
-            ctx.record_usage(resp.usage);
-            let mut log = StepLog {
-                n,
-                action: String::new(),
-                outcome: String::new(),
-                prompt_tokens: built.total_tokens(),
-                prefix_tokens: built.prefix_tokens,
-                tail_tokens: built.tail_tokens,
-                observation_was_delta: built.observation_was_delta,
-                usage: resp.usage,
-            };
-
-            let action = match parse_action(&resp.text) {
-                Ok(a) => {
-                    invalid = 0;
-                    a
-                }
-                Err(e) => {
-                    invalid += 1;
-                    log.action = "(invalid reply)".into();
-                    log.outcome = e;
-                    ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
-                    self.push_step(&mut steps, log);
-                    if invalid >= self.cfg.max_invalid_replies {
+            // The rest of an earlier multi-action reply runs without asking the model again, as long as the page is the one it
+            // was written for.
+            if !pending.is_empty() && obs.url != pending_url {
+                pending.clear();
+            }
+            let queued = pending.pop_front();
+            let (action, usage, prompt_tokens) = if let Some(a) = queued {
+                (a, ibos_ctx::usage::Usage::default(), 0)
+            } else {
+                let req = ChatRequest {
+                    model: self.cfg.model.clone(),
+                    prompt: built.prompt.clone(),
+                    max_tokens: self.cfg.max_output_tokens,
+                    temperature: 0.0,
+                };
+                let resp = match self.llm.chat(&req).await {
+                    Ok(r) => r,
+                    Err(e) => {
                         return report(
                             steps,
                             ctx.usage().clone(),
                             &self.guard,
-                            StopReason::TooManyInvalidReplies,
+                            StopReason::ModelError(e.to_string()),
                             "",
                             false,
                         );
                     }
-                    continue;
+                };
+                ctx.record_usage(resp.usage);
+                match parse_actions(&resp.text) {
+                    Ok(mut list) => {
+                        invalid = 0;
+                        let first = list.remove(0);
+                        pending = list.into();
+                        pending_url.clone_from(&obs.url);
+                        (first, resp.usage, built.total_tokens())
+                    }
+                    Err(e) => {
+                        invalid += 1;
+                        let log = StepLog {
+                            n,
+                            action: "(invalid reply)".into(),
+                            outcome: e,
+                            prompt_tokens: built.total_tokens(),
+                            prefix_tokens: built.prefix_tokens,
+                            tail_tokens: built.tail_tokens,
+                            observation_was_delta: built.observation_was_delta,
+                            usage: resp.usage,
+                        };
+                        ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
+                        self.push_step(&mut steps, log);
+                        if invalid >= self.cfg.max_invalid_replies {
+                            return report(
+                                steps,
+                                ctx.usage().clone(),
+                                &self.guard,
+                                StopReason::TooManyInvalidReplies,
+                                "",
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                 }
+            };
+            let mut log = StepLog {
+                n,
+                action: String::new(),
+                outcome: String::new(),
+                prompt_tokens,
+                prefix_tokens: built.prefix_tokens,
+                tail_tokens: built.tail_tokens,
+                observation_was_delta: built.observation_was_delta,
+                usage,
             };
             log.action = action.describe();
 
@@ -381,6 +404,20 @@ impl Agent {
                     }
                 }
             };
+            let mut outcome = outcome;
+            // A click, a navigation, a refusal or an error ends a batch: what comes next must be decided from the new page.
+            let ends_batch =
+                matches!(action, Action::Click { .. } | Action::Go { .. } | Action::Back | Action::Done { .. })
+                    || outcome.starts_with("Blocked")
+                    || outcome.starts_with("error");
+            if ends_batch && !pending.is_empty() {
+                let _ = write!(
+                    outcome,
+                    " (the {} actions queued after it were not run; look at the page again)",
+                    pending.len()
+                );
+                pending.clear();
+            }
             log.outcome = outcome.chars().take(300).collect();
             ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
             self.push_step(&mut steps, log);
