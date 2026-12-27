@@ -86,7 +86,8 @@ All text bound for the model, the audit log, the step log, the progress output o
   as `\uXXXX`, in full-width letters, as base64 (alone, with a `user:` in front, standard or URL-safe), as hexadecimal;
 - a card number with spaces, dashes or dots; a date in the usual orders, with a two-digit year, with English, German, French,
   Spanish, Italian or Dutch month names; a two-word name the other way round (`Canaryson, Ada`);
-- in pieces: over neighbouring elements, over several dialogs of one run, and (for a sensitive value of 10 or more characters)
+- in pieces: over neighbouring elements, over several dialogs of one run **when each dialog shows its piece alone** (not with words
+  before it: see below, C149), and (for a sensitive value of 10 or more characters)
   as either half, which finds a value that a page splits over a title and a heading, two fields, or two paragraphs with a button
   between them. A number of fewer than 8 digits is found only as typed, so a saved PIN does not empty the page numbers `1 2 3 4 5 6`.
 
@@ -96,7 +97,9 @@ All text bound for the model, the audit log, the step log, the progress output o
   value (or only in more pieces), the log starts again. A piece counts if it is 3 characters or longer and made of whole words, or a
   whole line of any length, or 6 characters or longer anywhere; the pieces of a number must have 3 digits on average.
 
-What this does **not** cover: pieces of 1 or 2 characters with words on the same line (`Part 1: S3`); pieces of 3 to 5 characters inside
+What this does **not** cover: pieces shown one per dialog **with words before each piece** (`alert('Part 1: S3cr3t')`, `alert('Part 2: &Canar')`):
+the dialog history keeps every dialog, so one prompt (and a restarted log) holds all pieces; the search for pieces over the history is not
+run on the dialog lines (round 6, C149, found with a probe; open); pieces of 1 or 2 characters with words on the same line (`Part 1: S3`); pieces of 3 to 5 characters inside
 a word; pieces in another encoding or reversed, unless they follow each other directly; the pieces of a number of fewer than 8 digits;
 an incomplete value (the log may hold all pieces but one). It only keeps the log from being worse than separate prompts: every piece
 still reaches the model, one per request, in all views, and a page that shows all pieces at once with other text between them shows them
