@@ -159,6 +159,29 @@ fn aad(kdf: KdfParams, salt: &str) -> Vec<u8> {
     format!("ibos-vault|1|{}|{}|{}|{salt}", kdf.m_kib, kdf.t, kdf.p).into_bytes()
 }
 
+/// The file as it is on disk, if it is one of ours and does not ask for absurd work.
+fn parse(raw: &[u8]) -> Result<File, VaultError> {
+    let f: File = serde_json::from_slice(raw).map_err(|_| VaultError::Format)?;
+    if f.v != 1 || f.kdf.m_kib > 1 << 20 || f.kdf.t > 20 || f.kdf.p > 16 {
+        return Err(VaultError::Format);
+    }
+    Ok(f)
+}
+
+fn decrypt(f: &File, key: &Zeroizing<[u8; 32]>) -> Result<BTreeMap<String, Entry>, VaultError> {
+    let nonce = hex::decode(&f.nonce).map_err(|_| VaultError::Format)?;
+    let ct = hex::decode(&f.ct).map_err(|_| VaultError::Format)?;
+    if nonce.len() != 24 {
+        return Err(VaultError::Format);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| VaultError::Format)?;
+    let xnonce = XNonce::try_from(nonce.as_slice()).map_err(|_| VaultError::Format)?;
+    let plain = Zeroizing::new(
+        cipher.decrypt(&xnonce, Payload { msg: &ct, aad: &aad(f.kdf, &f.salt) }).map_err(|_| VaultError::Unlock)?,
+    );
+    serde_json::from_slice(&plain).map_err(|_| VaultError::Format)
+}
+
 fn random<const N: usize>() -> [u8; N] {
     let mut b = [0_u8; N];
     getrandom::fill(&mut b).expect("the operating system could not provide random bytes");
@@ -236,24 +259,11 @@ impl Vault {
         let raw = std::fs::read(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound { VaultError::Missing(path.to_path_buf()) } else { e.into() }
         })?;
-        let f: File = serde_json::from_slice(&raw).map_err(|_| VaultError::Format)?;
-        if f.v != 1 {
-            return Err(VaultError::Format);
-        }
+        let f = parse(&raw)?;
         let salt_bytes = hex::decode(&f.salt).map_err(|_| VaultError::Format)?;
         let salt: [u8; 16] = salt_bytes.as_slice().try_into().map_err(|_| VaultError::Format)?;
-        let nonce = hex::decode(&f.nonce).map_err(|_| VaultError::Format)?;
-        let ct = hex::decode(&f.ct).map_err(|_| VaultError::Format)?;
-        if nonce.len() != 24 || f.kdf.m_kib > 1 << 20 || f.kdf.t > 20 || f.kdf.p > 16 {
-            return Err(VaultError::Format); // also refuses a file that asks for absurd work
-        }
         let key = derive(passphrase, &salt, f.kdf)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| VaultError::Format)?;
-        let xnonce = XNonce::try_from(nonce.as_slice()).map_err(|_| VaultError::Format)?;
-        let plain = Zeroizing::new(
-            cipher.decrypt(&xnonce, Payload { msg: &ct, aad: &aad(f.kdf, &f.salt) }).map_err(|_| VaultError::Unlock)?,
-        );
-        let entries: BTreeMap<String, Entry> = serde_json::from_slice(&plain).map_err(|_| VaultError::Format)?;
+        let entries = decrypt(&f, &key)?;
         Ok(Self {
             path: path.to_path_buf(),
             key,
@@ -264,6 +274,42 @@ impl Vault {
             edits: 0,
             retired: Vec::new(),
         })
+    }
+
+    /// Take over what another program (the command line in another terminal, the web page) saved in the file since it was last read or
+    /// written here. `true` if there was something. The file is read each time, not only its time stamp, which can stay the same; it is
+    /// decrypted, with the key in memory, only if its bytes are not the ones known. Values that were replaced or removed there are
+    /// looked for from then on like those replaced here (see [`redactor`](Self::redactor)), and so is a value set here and not
+    /// saved that the file has another one for.
+    ///
+    /// An error means that what the file holds is not known (it cannot be read, or was made anew with another passphrase): the caller
+    /// must not go on as if nothing had changed. A file that is gone holds nothing new; the values known here are kept.
+    pub fn refresh(&mut self) -> Result<bool, VaultError> {
+        let raw = match std::fs::read(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let disk = fingerprint(&raw);
+        if disk == self.disk {
+            return Ok(false);
+        }
+        let f = parse(&raw)?;
+        if f.salt != hex::encode(self.salt) || f.kdf != self.kdf {
+            return Err(VaultError::Unlock);
+        }
+        let mut entries = decrypt(&f, &self.key)?;
+        std::mem::swap(&mut self.entries, &mut entries);
+        for (label, old) in entries {
+            let kept =
+                self.entries.get(&label).is_some_and(|e| e.value == old.value && (e.sensitive || !old.sensitive));
+            if !kept {
+                self.retire(&label, old);
+            }
+        }
+        self.disk = disk;
+        self.edits += 1;
+        Ok(true)
     }
 
     /// Encrypt and write atomically (temporary file, then rename), readable only by the owner.
@@ -1146,6 +1192,36 @@ mod tests {
         let mut second = reopened;
         second.set("from_second", "two-2222", &["*"], false).unwrap();
         second.save().unwrap();
+    }
+
+    #[test]
+    fn what_another_program_saved_is_taken_over_and_what_it_replaced_is_still_looked_for() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = fresh(d.path());
+        a.set("password", "old-Canary-value", &["127.0.0.1"], true).unwrap();
+        a.save().unwrap();
+        let path = a.path.clone();
+        assert!(!a.refresh().unwrap(), "nothing new");
+        let mut b = Vault::open(&path, "correct horse").unwrap();
+        b.set("password", "new-Canary-value", &["127.0.0.1"], true).unwrap();
+        b.set("recovery", "RC-Canary-77812", &["127.0.0.1"], true).unwrap();
+        b.save().unwrap();
+        let edits = a.edits();
+        assert!(a.refresh().unwrap());
+        assert!(a.edits() > edits, "prepared redactors are out of date");
+        let text =
+            a.redactor(&std::collections::HashSet::new()).apply("old-Canary-value new-Canary-value RC-Canary-77812");
+        assert_eq!(text, "[private:password] [private:password] [private:recovery]");
+        assert!(!a.refresh().unwrap(), "read once");
+        a.save().unwrap(); // the change is known now, so nothing is overwritten
+        // gone: nothing new; damaged, or another vault: not known
+        std::fs::remove_file(&path).unwrap();
+        assert!(!a.refresh().unwrap());
+        std::fs::write(&path, "{").unwrap();
+        assert!(matches!(a.refresh(), Err(VaultError::Format)));
+        std::fs::remove_file(&path).unwrap();
+        Vault::create(&path, "another one", KdfParams::light()).unwrap();
+        assert!(matches!(a.refresh(), Err(VaultError::Unlock)));
     }
 
     #[test]

@@ -249,6 +249,8 @@ pub enum StopReason {
     TooManyInvalidReplies,
     ModelError(String),
     BrowserError(String),
+    /// The store of private values changed during the run and cannot be read any more: what must be hidden is not known.
+    PrivateData(String),
 }
 
 /// Time spent in each part of a step, in microseconds. Durations only: nothing about the page or the model's text.
@@ -583,6 +585,15 @@ impl Agent {
         steps.push(log);
     }
 
+    /// Take over what another program saved in the private store since the last look (C138), so that the text made next is cleaned of
+    /// it too. Called before every prompt is made, right before it is sent, and when the reply is there. If the store cannot be read
+    /// any more, the run ends: it is not known what must not be sent.
+    fn refresh_vault(&self) -> Result<(), StopReason> {
+        let Some(v) = &self.vault else { return Ok(()) };
+        let r = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refresh();
+        r.map(|_| ()).map_err(|e| StopReason::PrivateData(e.to_string()))
+    }
+
     async fn settle(&self) {
         self.settle_with(self.cfg.settle_grace, self.cfg.settle_cap).await;
     }
@@ -831,6 +842,10 @@ impl Agent {
             // that were written before: in the history, in the blocks of the log (which are sent again with every request),
             // in the note waiting for the next prompt and in the names the guard remembers. They are rewritten now, the log starts
             // again, and nothing of it goes out in the next prompt.
+            // C138: also one that was saved by another program (another terminal, the web page).
+            if let Err(why) = self.refresh_vault() {
+                return report(steps, ctx.usage().clone(), &self.guard, why, "", false);
+            }
             let edits = vault_edits();
             if edits != seen_edits {
                 seen_edits = edits;
@@ -1041,6 +1056,9 @@ impl Agent {
                 );
                 // The vault changed while the page was read: the task, the history and the log were cleaned before that. Nothing of
                 // this prompt is sent; the step starts again and cleans them.
+                if let Err(why) = self.refresh_vault() {
+                    return report(steps, ctx.usage().clone(), &self.guard, why, "", false);
+                }
                 if vault_edits() != seen_edits {
                     note = kept_note;
                     again = true;
@@ -1077,6 +1095,10 @@ impl Agent {
                         }
                         None => unwatched_list = true,
                     }
+                }
+                // what is written of this step (the logs, the history) is cleaned of what was saved while the model was thinking
+                if let Err(why) = self.refresh_vault() {
+                    return report(steps, ctx.usage().clone(), &self.guard, why, "", false);
                 }
                 let resp = match reply {
                     Ok(r) => r,

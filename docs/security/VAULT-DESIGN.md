@@ -107,6 +107,10 @@ vault is closed (C132): a page can go on showing the old password after the new 
 When the vault changes during a run, the task, the history and the pending note are cleaned again and the prompt log starts again
 (C119, C131); a prompt that was being made at that moment is given up and made again. What was sent before the value was saved, or
 within about a millisecond of it, has been sent.
+The change may come from another program: `intelli-rust private add` in another terminal, or the web page. The agent reads the file
+before it makes a prompt, right before it sends it, and when the reply is there, and takes over what is new with the key it has in memory
+(C138). If the file cannot be read any more (damaged, or a new store with another passphrase), the run ends: it is not known what must
+not be sent. If the file is deleted, the values known so far stay in use until the run ends.
 
 Not found, by design or for lack of a cheap rule: a value shown reversed; the first 12 digits of a card followed by `****`, or
 its last 4 digits alone; a date in three separate drop-downs; a value that a page spells one character per element when the

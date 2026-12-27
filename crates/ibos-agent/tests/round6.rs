@@ -311,3 +311,82 @@ async fn c151_a_resort_in_the_middle_of_recording_the_clicked_row_is_noticed() {
         assert_eq!(hits(&p).await, "", "{}: {:?}", m.0, steps(&r));
     }
 }
+
+const CODE: &str = "RC-Canary-77812-XQ";
+
+/// What `intelli-rust private add` in another terminal does: open the store on its own, save a value.
+fn save_elsewhere(file: &std::path::Path, value: &str) {
+    let mut other = ibos_vault::Vault::open(file, "x").unwrap();
+    other.set("recovery", value, &["127.0.0.1"], true).unwrap();
+    other.save().unwrap();
+}
+
+/// C138: a value that another program saves in the store while the model thinks is in no later prompt, also when the task and the
+/// history hold it, and not in what is logged of that step.
+#[tokio::test(flavor = "multi_thread")]
+async fn c138_a_value_saved_by_another_program_during_the_run_is_in_no_later_prompt() {
+    let Some((_b, p)) = browser().await else { return };
+    let body = format!(
+        "{}<button onclick=\"alert('it is {CODE}')\">Go on</button><button>Say {CODE}</button><p>code {CODE}</p>",
+        filler(12)
+    );
+    let (base, _) = serve(vec![("/p", page(&format!("T {CODE}"), &body))]).await;
+    for m in MODES {
+        p.navigate("about:blank").await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let v = vault(d.path());
+        v.lock().unwrap().save().unwrap();
+        let file = d.path().join("p.vault");
+        assert!(file.exists());
+        let (u, audit) = (format!("{base}/p"), d.path().join("a.jsonl"));
+        let llm = Arc::new(ibos_llm::FnLlm::new(move |r: &ChatRequest, n| match n {
+            0 => go(&u),
+            1 => {
+                save_elsewhere(&file, CODE);
+                click(h(r, "btn", "Go on"))
+            }
+            2 | 3 => click(h(r, "btn", "Go on")),
+            _ => done(),
+        }));
+        let g = Guard::new(GuardConfig { audit_path: Some(audit.clone()), ..Default::default() }, Box::new(|_| true));
+        let r = Agent::new(p.clone(), llm.clone(), cfg(m), g).with_vault(v).run(&format!("t, use {CODE}")).await;
+        let q: Vec<String> = llm.requests().iter().map(|r| r.prompt.flatten()).collect();
+        assert_eq!(q.len(), 5, "{}: {:?}", m.0, steps(&r));
+        assert!(q[1].contains("77812"), "{}: it is shown before it is saved", m.0);
+        for (i, q) in q.iter().enumerate().skip(2) {
+            assert!(!q.contains("77812"), "{}: request {i} holds the value:\n{q}", m.0);
+            assert!(q.contains("[private:recovery]"), "{}: request {i} shows the page", m.0);
+        }
+        // the dialog of the click that was asked for when the value was saved
+        let log = std::fs::read_to_string(&audit).unwrap();
+        let late: Vec<&str> = log.lines().filter(|l| l.contains("it is ")).collect();
+        assert!(!late.is_empty() && late.iter().all(|l| !l.contains("77812")), "{}: {late:?}", m.0);
+    }
+}
+
+/// C138: what cannot be read any more (another store under the same name) ends the run: no prompt goes out that may hold a value.
+#[tokio::test(flavor = "multi_thread")]
+async fn c138_a_store_that_cannot_be_read_any_more_ends_the_run() {
+    let Some((_b, p)) = browser().await else { return };
+    let (base, _) = serve(vec![("/p", page("T", "<button>Go on</button>"))]).await;
+    for m in MODES {
+        p.navigate("about:blank").await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let v = vault(d.path());
+        v.lock().unwrap().save().unwrap();
+        let (u, file) = (format!("{base}/p"), d.path().join("p.vault"));
+        let llm = Arc::new(ibos_llm::FnLlm::new(move |r: &ChatRequest, n| match n {
+            0 => go(&u),
+            1 => {
+                std::fs::remove_file(&file).unwrap();
+                ibos_vault::Vault::create(&file, "y", ibos_vault::KdfParams::light()).unwrap();
+                click(h(r, "btn", "Go on"))
+            }
+            _ => done(),
+        }));
+        let g = Guard::new(GuardConfig::default(), Box::new(|_| true));
+        let r = Agent::new(p.clone(), llm.clone(), cfg(m), g).with_vault(v).run("t").await;
+        assert!(matches!(r.stop, ibos_agent::StopReason::PrivateData(_)), "{}: {:?}", m.0, r.stop);
+        assert_eq!(llm.requests().len(), 2, "{}", m.0);
+    }
+}

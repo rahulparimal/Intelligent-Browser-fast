@@ -187,6 +187,7 @@ fn print_report(r: &RunReport) {
         }
         StopReason::ModelError(e) => println!("(stopped: the model call failed: {e})"),
         StopReason::BrowserError(e) => println!("(stopped: the browser failed: {e})"),
+        StopReason::PrivateData(e) => println!("(stopped: the private data store changed during the run: {e})"),
     }
     let u = r.usage.total();
     eprintln!(
