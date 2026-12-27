@@ -3,7 +3,8 @@
 #   1. check      version, doctor, model status
 #   2. no-model   index + search a sample folder, model download refused without consent, confidential run refused for hosted models
 #   3. browser    (if Chrome/Chromium is found) distill a page and run the benchmark tasks with the scripted stand-in model
-#   4. model      (only with --with-model) install the local model, serve it on 127.0.0.1, run a confidential task
+#   4. model      (only with --with-model, and only once the default model is published) install the local model, serve it on
+#                 127.0.0.1, run a confidential task
 # Nothing is written outside $HARNESS_DIR (default ~/intelli-harness); your real config and documents are not touched.
 #
 #   scripts/local-harness.sh                     build from source, then run 1-3
@@ -34,7 +35,11 @@ step() { echo; echo "== $1"; }
 
 mkdir -p "$HARNESS_DIR/bin" "$HARNESS_DIR/home" "$HARNESS_DIR/docs"
 export INTELLI_HOME="$HARNESS_DIR/home"
-unset INTELLI_LOG ANTHROPIC_API_KEY OPENAI_API_KEY
+unset INTELLI_LOG
+# Dummy keys, so that a hosted provider would be usable: a refusal below must come from the confidentiality guard, not from "no key"
+export ANTHROPIC_API_KEY="sk-harness-dummy-not-a-key" OPENAI_API_KEY="sk-harness-dummy-not-a-key"
+# is the default model's checksum pinned? (only the default entry: another entry may be pinned while it is not)
+default_pinned() { "$IR" model status --json | grep -A12 '"default": true' | grep -m1 '"pinned"' | grep -q true; }
 
 step "install into $HARNESS_DIR"
 if [ -z "$BIN" ]; then
@@ -64,9 +69,13 @@ All laptops must use disk encryption. Multi-factor authentication is mandatory f
 DOC
 "$IR" index "$HARNESS_DIR/docs" >/dev/null 2>&1 && ok "indexed sample documents" || bad "index"
 "$IR" search "annual leave days" 2>&1 | grep -qi "leave" && ok "search finds the leave policy" || bad "search"
-if "$IR" model install </dev/null >/dev/null 2>&1; then bad "model install ran without consent"; else ok "model install refuses without consent (or while unpublished)"; fi
-if "$IR" run "x" --confidential --model anthropic --headless >/dev/null 2>&1; then bad "confidential run accepted a hosted model"; else ok "confidential task refuses a hosted model"; fi
-if "$IR" run "x" --confidential --headless >/dev/null 2>&1; then bad "confidential run started without a local model"; else ok "confidential task without a local model fails closed"; fi
+if default_pinned; then
+	out="$("$IR" model install </dev/null 2>&1)" && bad "model install ran without consent" || { echo "$out" | grep -q "needs your consent" && ok "model install refuses without consent" || bad "model install refused for another reason: $out"; }
+else
+	skp "consent for model install: not testable while the default model has no pinned checksum (the refusal seen is 'no pinned checksum')"
+fi
+out="$("$IR" run "x" --confidential --model anthropic --headless 2>&1)" && bad "confidential run accepted a hosted model" || { echo "$out" | grep -q "would send the task off this machine" && ok "confidential task refuses a hosted model (with an API key set)" || bad "refused for another reason: $out"; }
+out="$("$IR" run "x" --confidential --headless 2>&1)" && bad "confidential run started without a local model" || { echo "$out" | grep -q "is not installed" && ok "confidential task without a local model fails closed (and does not use the key)" || bad "failed for another reason: $out"; }
 
 step "3. browser (needs Chrome, Chromium or Edge)"
 if echo "$doctor" | grep -q "\[ok  \] browser"; then
@@ -90,8 +99,8 @@ if [ "$WITH_MODEL" = 0 ]; then
 else
 	if ! command -v llama-server >/dev/null && [ -z "${IBOS_LLAMA_SERVER:-}" ]; then
 		skp "llama-server not found: install llama.cpp (brew install llama.cpp) or set IBOS_LLAMA_SERVER"
-	elif "$IR" model status --json | grep -q '"pinned": false'; then
-		skp "the model is not published yet (no pinned checksum in this build), so it cannot be installed. See docs/MODEL-TRAINING.md"
+	elif ! default_pinned; then
+		skp "the default model is not published yet (no pinned checksum in this build), so it cannot be installed. See docs/MODEL-TRAINING.md"
 	else
 		"$IR" model install && ok "model installed and verified" || bad "model install"
 		"$IR" model serve > "$HARNESS_DIR/serve.log" 2>&1 & srv=$!
@@ -101,7 +110,13 @@ else
 			ok "model server is up on $url (loopback only)"
 			curl -s --noproxy '*' "${url%/v1}/health" | grep -qi ok && ok "health answers" || bad "health"
 		else bad "model server did not start (see $HARNESS_DIR/serve.log)"; fi
-		kill $srv 2>/dev/null
+		kill $srv 2>/dev/null; wait $srv 2>/dev/null
+		# a confidential task, with the model started by the run itself: it must say it is local only and must not be refused
+		page="$REPO/fixtures/pages/login.html"
+		if [ -f "$page" ] && echo "$doctor" | grep -q "\[ok  \] browser"; then
+			out="$(timeout 600 "$IR" run "open file://$page and say what the page title is" --confidential --headless --max-steps 5 2>&1)"
+			echo "$out" | grep -q "confidential task: local model only" && ok "confidential task ran with the local model (whether it solved the task is not judged here)" || bad "confidential run with the model: $out"
+		else skp "confidential run with the model: needs a browser and the fixture page"; fi
 	fi
 fi
 

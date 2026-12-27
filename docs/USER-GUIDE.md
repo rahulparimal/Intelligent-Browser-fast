@@ -132,7 +132,7 @@ passing shows the browser agent works, **not** that any language model can do th
 * Unit and integration tests: downloader against a fake HTTP server (consent, checksum mismatch, resume, atomic install, placeholder
   refusal), runner against a fake `llama-server` (loopback-only binding, random ports, early exit, timeout, cleanup), routing
   (confidential never reaches a hosted model), the `model` and `--confidential` commands, the training scripts' privacy scrub.
-* `scripts/local-harness.sh` ran end to end: 11 passed, 0 failed, 1 skipped (the model step).
+* `scripts/local-harness.sh` ran end to end: 10 passed, 0 failed, 2 skipped (the model install consent check and the model step, both because no model is published). Its confidentiality checks fail on a build with the two guards removed (checked), and it sets a dummy API key so a refusal cannot be "no key". `--with-model` with a published model was never run.
 
 **Not verified**
 * **No real model was downloaded, trained, run or evaluated.** The default entry's checksum is a placeholder; the browser-use
