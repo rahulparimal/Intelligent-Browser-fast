@@ -328,7 +328,9 @@ impl Vault {
             .collect();
         chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
         for (label, e) in chosen {
-            out = out.replace(&e.value, &format!("[private:{label}]"));
+            for form in variants(&e.value) {
+                out = out.replace(&form, &format!("[private:{label}]"));
+            }
         }
         out
     }
@@ -396,6 +398,35 @@ impl Vault {
         }
         Ok(added)
     }
+}
+
+/// The forms a value takes when a page or a browser repeats it: as typed, percent-encoded (an address after a form is submitted
+/// with GET), form-encoded (`+` for spaces) and HTML-escaped. Redaction removes all of them.
+fn variants(value: &str) -> Vec<String> {
+    use std::fmt::Write as _;
+    let enc = |space_plus: bool| {
+        let mut out = String::new();
+        for b in value.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+                b' ' if space_plus => out.push('+'),
+                _ => {
+                    let _ = write!(out, "%{b:02X}");
+                }
+            }
+        }
+        out
+    };
+    let html = value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
+    let mut v = vec![value.to_owned(), enc(false), enc(true), html];
+    v.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    v.dedup();
+    v
 }
 
 /// A label that suggests a secret (so the entry defaults to `sensitive`).
@@ -596,5 +627,20 @@ mod tests {
             "an import cannot put a sensitive value on the wildcard site"
         );
         assert!(v.import("not valid", &["*"]).is_err());
+    }
+
+    #[test]
+    fn a_value_repeated_in_an_address_or_as_html_is_redacted_too() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        v.set("full_name", "Ada Canary & Co <x>", &["*"], false).unwrap();
+        v.set("card", "4242 4242 4242 4242", &["shop.example"], true).unwrap();
+        let used: std::collections::HashSet<String> = ["full_name".to_owned()].into();
+        let text = "https://shop.example/done?name=Ada%20Canary%20%26%20Co%20%3Cx%3E&n2=Ada+Canary+%26+Co+%3Cx%3E&card=4242+4242+4242+4242&c2=4242%204242%204242%204242 and <b>Ada Canary &amp; Co &lt;x&gt;</b>";
+        let out = v.redact_scoped(text, &used);
+        for leaked in ["Canary", "4242", "%20Co"] {
+            assert!(!out.contains(leaked), "{leaked} survived: {out}");
+        }
+        assert!(out.contains("[private:full_name]") && out.contains("[private:card]"));
     }
 }

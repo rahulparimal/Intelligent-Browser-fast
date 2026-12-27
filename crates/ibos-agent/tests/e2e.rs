@@ -65,6 +65,8 @@ async fn serve_site() -> (Arc<Site>, String) {
             }
             Html(format!("<html><head><title>Many</title></head><body><h1>Items</h1><ul>{rows}</ul><div id=\"result\"></div></body></html>"))
         }))
+        .route("/getform", get(|| async { Html(r#"<!doctype html><html><head><title>Contact</title></head><body><h1>Contact us</h1><form action="/getform-result" method="get"><label>Full name <input name="name" type="text"></label><label>Work email <input name="email" type="text"></label><button type="submit">Continue</button></form></body></html>"#) }))
+        .route("/getform-result", get(|| async { Html("<!doctype html><html><head><title>Sent</title></head><body><h1>Message received</h1></body></html>") }))
         .route("/signup", get(|| async { Html(SIGNUP) }))
         .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.forms.lock().unwrap().push(q);
@@ -810,4 +812,39 @@ async fn batching_cuts_the_prompt_tokens_of_a_form_by_more_than_half() {
         b.usage.calls()
     );
     assert!(tb * 10 < ta * 6, "batched {tb} vs one at a time {ta}");
+}
+
+#[tokio::test]
+async fn values_that_a_get_form_puts_in_the_address_are_not_shown_to_the_model() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let seen: Seen = Arc::default();
+    let (url, s2) = (format!("{base}/getform"), Arc::clone(&seen));
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+        s2.lock().unwrap().push(format!("{}\n{}", req.prompt.task_block, req.prompt.tail));
+        match n {
+            0 => json!({"a": "go", "url": url}).to_string(),
+            1 => json!([
+                {"a": "type", "h": handle(req, "input", "Full name"), "t": "{{private:full_name}}"},
+                {"a": "type", "h": handle(req, "input", "Work email"), "t": "{{private:work_email}}"},
+                {"a": "click", "h": handle(req, "btn", "Continue")},
+            ])
+            .to_string(),
+            _ => json!({"a": "done", "t": "sent", "ok": true}).to_string(),
+        }
+    }));
+    let report = Agent::new(page.clone(), llm, cfg(), deny()).with_vault(vault(dir.path())).run("contact them").await;
+    assert!(report.success, "{report:?}");
+    let url_now = page.url().await.unwrap();
+    assert!(
+        url_now.contains("getform-result?name=") && url_now.contains("Canary"),
+        "the browser really did put the values in the address: {url_now}"
+    );
+    let everything = seen.lock().unwrap().join("\n===\n");
+    assert!(everything.contains("Message received"), "the model saw the result page");
+    for part in ["Canary", "Lovelace", "ada.canary", "%40", "%20"] {
+        assert!(!everything.contains(part), "{part} reached the model through the address: {everything}");
+    }
 }

@@ -251,6 +251,8 @@ impl Agent {
             if let Some(v) = &self.vault {
                 let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 d.snapshot.title = v.redact_scoped(&d.snapshot.title, &used_labels);
+                // a form submitted with GET puts what was typed into the address
+                d.snapshot.url = v.redact_scoped(&d.snapshot.url, &used_labels);
                 let keys: Vec<u32> = d.snapshot.elems.keys().collect();
                 for k in keys {
                     if let Some(e) = d.snapshot.elems.get_mut(&k) {
