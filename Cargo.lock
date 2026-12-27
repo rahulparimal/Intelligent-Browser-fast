@@ -1321,6 +1321,7 @@ dependencies = [
  "ibos-llm",
  "ibos-mem",
  "ibos-vault",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

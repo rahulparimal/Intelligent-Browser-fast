@@ -49,7 +49,7 @@ impl A {
             Self::Type(h, t) => format!("type {h} {t}"),
             Self::Scroll => "scroll down".into(),
             Self::ScrollUp => "scroll up".into(),
-            Self::More(h, q, n) => format!("more {h} q={q} n={n}"),
+            Self::More(h, q, _) => format!("more {h} {q}"),
             Self::Done(t) => format!("done ok {t}"),
         }
     }

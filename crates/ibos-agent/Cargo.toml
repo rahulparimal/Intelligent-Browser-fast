@@ -40,3 +40,4 @@ url = "2"
 axum = "0.8"
 tempfile = "3"
 async-trait = "0.1"
+proptest.workspace = true

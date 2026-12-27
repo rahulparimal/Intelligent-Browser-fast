@@ -379,7 +379,13 @@ fn report(res: &[TaskResult], args: &Args, machine: &str, browser: &str, launch_
         args.syntax,
         args.runs
     );
-    let _ = writeln!(o, "### Tokens\n");
+    let tok = OpenAiTokenizer::o200k().expect("tokenizer");
+    let _ = writeln!(
+        o,
+        "### Tokens\n\nA click reply costs {} output tokens as a line (`click 12`) and {} as JSON.\n",
+        tok.count("click 12"),
+        tok.count(r#"{\"a\":\"click\",\"h\":12}"#)
+    );
     let _ = writeln!(
         o,
         "| Task | Model calls | Steps | Tail/call median | Tail/call max | Page tokens | Input tokens | Stable across runs (same calls, tokens within 0.5%) |"

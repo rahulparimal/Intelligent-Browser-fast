@@ -38,11 +38,11 @@
     },
     "shop": {
       "calls": 10,
-      "input_tokens": 18251
+      "input_tokens": 18254
     }
   },
   "total": {
     "calls": 59,
-    "input_tokens": 71701
+    "input_tokens": 71704
   }
 }

@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::action::{Action, Dir, parse_actions};
 use crate::guard::{Guard, GuardConfig, Verdict};
-use crate::prompt::SYSTEM_PROMPT;
+use crate::prompt::{SYSTEM_PROMPT, SYSTEM_PROMPT_SHORT};
 
 /// What a `more` action asks for.
 #[derive(Debug, Clone, Copy)]
@@ -215,12 +215,7 @@ impl Agent {
 
     /// The system prompt, plus the list of private labels (names and sites only) when a vault is attached.
     fn system_prompt(&self) -> String {
-        let mut s = SYSTEM_PROMPT.to_owned();
-        if self.cfg.compact_view {
-            s = s
-                .replace("lines like [12]<btn> Sign in : [handle]<role> text.", "lines like `12 btn Sign in`: handle, role, text. Lines without a handle are plain text, `# ` is a heading, `~` repeats a name shown earlier in the row.")
-                .replace("a [40]<+> marker", "a `+` line");
-        }
+        let mut s = if self.cfg.compact_view { SYSTEM_PROMPT_SHORT } else { SYSTEM_PROMPT }.to_owned();
         if self
             .vault
             .as_ref()

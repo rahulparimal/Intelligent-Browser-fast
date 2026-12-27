@@ -2,47 +2,47 @@
   "tasks": {
     "article": {
       "calls": 4,
-      "input_tokens": 3230
+      "input_tokens": 2610
     },
     "dash": {
       "calls": 4,
-      "input_tokens": 2908
+      "input_tokens": 2288
     },
     "form_batch": {
       "calls": 2,
-      "input_tokens": 1009
+      "input_tokens": 699
     },
     "form_single": {
       "calls": 2,
-      "input_tokens": 1009
+      "input_tokens": 699
     },
     "inbox": {
       "calls": 3,
-      "input_tokens": 4490
+      "input_tokens": 4025
     },
     "login": {
       "calls": 2,
-      "input_tokens": 895
+      "input_tokens": 585
     },
     "news": {
       "calls": 7,
-      "input_tokens": 5333
+      "input_tokens": 4248
     },
     "products": {
       "calls": 2,
-      "input_tokens": 1322
+      "input_tokens": 1012
     },
     "rustdoc": {
       "calls": 5,
-      "input_tokens": 3818
+      "input_tokens": 3043
     },
     "shop": {
       "calls": 9,
-      "input_tokens": 10155
+      "input_tokens": 8760
     }
   },
   "total": {
     "calls": 40,
-    "input_tokens": 34169
+    "input_tokens": 27969
   }
 }
