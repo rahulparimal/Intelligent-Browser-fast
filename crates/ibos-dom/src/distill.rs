@@ -514,3 +514,16 @@ fn sensitive_field(label: &str, value: &str) -> bool {
         .sum();
     sum.is_multiple_of(10)
 }
+
+/// `(role, full name)` of the accessibility nodes with the given backend ids, as the browser reported them in `ax_json` (the
+/// names are not shortened). Used to check, before a queued action, that its target is still what the model chose.
+pub fn node_identities(ax_json: &str, wanted: &[i64]) -> HashMap<i64, (String, String)> {
+    let Ok(ax) = serde_json::from_str::<AxResult<'_>>(ax_json) else { return HashMap::new() };
+    ax.nodes
+        .iter()
+        .filter_map(|n| {
+            let b = n.backend?;
+            (wanted.contains(&b) && !n.ignored).then(|| (b, (n.role().to_owned(), n.name().to_owned())))
+        })
+        .collect()
+}

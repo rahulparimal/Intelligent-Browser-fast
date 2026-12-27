@@ -8,7 +8,7 @@
 //!
 //! Options: `--runs N` (default 5), `--script single|batch` (one action per reply, or batched replies), `--direct` (the task text
 //! contains the address, so the agent opens it without a model call), `--only NAME`, `--check FILE.json` (fail above a stored
-//! baseline), `--label TEXT` (names the run in the report).
+//! baseline), `--label TEXT` (names the run in the report), `--section NAME` (which section of the report to replace; default `agent`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines, clippy::print_stdout, clippy::print_stderr)]
 #![allow(unreachable_pub, missing_docs)]
 
@@ -117,6 +117,7 @@ struct Args {
     only: Option<String>,
     check: Option<String>,
     label: String,
+    section: String,
 }
 
 fn parse_args() -> Args {
@@ -129,6 +130,7 @@ fn parse_args() -> Args {
         only: None,
         check: None,
         label: String::new(),
+        section: "agent".into(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -141,6 +143,7 @@ fn parse_args() -> Args {
             "--only" => a.only = it.next(),
             "--check" => a.check = it.next(),
             "--label" => a.label = it.next().unwrap_or_default(),
+            "--section" => a.section = it.next().unwrap_or_default(),
             _ => {}
         }
     }
@@ -229,8 +232,8 @@ async fn main() {
     println!("{out}");
     let json = baseline_json(&results);
     if let Some(path) = &args.write {
-        write_section(path, "perf:agent", &out);
-        std::fs::write(path.replace(".md", ".agent.json"), &json).unwrap();
+        write_section(path, &format!("perf:{}", args.section), &out);
+        std::fs::write(path.replace(".md", &format!(".{}.json", args.section)), &json).unwrap();
         println!("wrote {path}");
     }
     if let Some(path) = &args.check {

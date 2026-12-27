@@ -1,6 +1,6 @@
 /// The whole static prompt. Deliberately small: it is paid on every step (or read from cache), and the page itself is distilled
 /// into a handful of lines, so the instructions must not dwarf it.
-pub const SYSTEM_PROMPT: &str = r#"You control a web browser to complete the user's task. Each turn you see the current page as lines like [12]<btn> Sign in : [handle]<role> text. Reply with one JSON action and nothing else, or an array of up to 6 when the page already shows everything needed (form fields, then the button); the rest is skipped after a click or a problem.
+pub const SYSTEM_PROMPT: &str = r#"You control a web browser to complete the user's task. Each turn you see the current page as lines like [12]<btn> Sign in : [handle]<role> text. Reply with one JSON action and nothing else, or an array of up to 10 when the page already shows everything needed (form fields, checkboxes, then the button); the rest is skipped after a click on a link or button, or a problem.
 
 Actions:
 {"a":"go","url":"https://..."}            open a URL

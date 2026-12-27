@@ -234,6 +234,28 @@ impl Page {
         Ok(d["node"]["backendNodeId"].as_i64())
     }
 
+    /// `(role, name)` of one element as the accessibility tree reports it now, or `None` if it is gone (or hidden from the tree).
+    /// One small call; it does not read the page.
+    pub async fn describe_node(&self, backend_id: i64) -> Result<Option<(String, String)>, CdpError> {
+        let r = match self
+            .call("Accessibility.getPartialAXTree", json!({"backendNodeId": backend_id, "fetchRelatives": false}))
+            .await
+        {
+            Ok(r) => r,
+            Err(CdpError::Protocol { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let node = r["nodes"].as_array().and_then(|a| a.first());
+        Ok(node.filter(|n| n["ignored"] != true).map(|n| {
+            let text = |k: &str| match &n[k]["value"] {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            (text("role"), text("name"))
+        }))
+    }
+
     async fn center_of(&self, backend_id: i64) -> Result<(f64, f64), CdpError> {
         let _ = self.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend_id})).await;
         let m = self.call("DOM.getBoxModel", json!({"backendNodeId": backend_id})).await?;

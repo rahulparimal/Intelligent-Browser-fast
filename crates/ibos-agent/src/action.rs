@@ -82,7 +82,7 @@ impl Action {
 }
 
 /// Most actions accepted in one reply.
-pub(crate) const MAX_BATCH: usize = 6;
+pub(crate) const MAX_BATCH: usize = 10;
 
 /// One action, or a JSON array of up to [`MAX_BATCH`] actions (for several steps that need no new look at the page, such as
 /// filling the fields of a form). An array with any invalid member is invalid as a whole, so a half-understood batch never runs.
@@ -260,9 +260,9 @@ mod tests {
         assert!(matches!(&list[1], Action::Type { t, .. } if t == "b]"), "brackets inside strings do not end the list");
         assert!(parse_actions("[]").is_err());
         assert!(parse_actions(r#"[{"a":"back"},{"a":"nonsense"}]"#).is_err(), "one bad member rejects the whole list");
-        let seven = format!("[{}]", [r#"{"a":"back"}"#; 7].join(","));
-        assert!(parse_actions(&seven).unwrap_err().contains("too many"));
-        assert_eq!(parse_actions(&format!("[{}]", [r#"{"a":"back"}"#; 6].join(","))).unwrap().len(), 6);
+        let eleven = format!("[{}]", [r#"{"a":"back"}"#; 11].join(","));
+        assert!(parse_actions(&eleven).unwrap_err().contains("too many"));
+        assert_eq!(parse_actions(&format!("[{}]", [r#"{"a":"back"}"#; 10].join(","))).unwrap().len(), 10);
         // an object that happens to contain an array is still one action
         assert_eq!(parse_actions(r#"{"a":"done","t":"[1,2]","ok":true}"#).unwrap().len(), 1);
     }

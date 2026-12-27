@@ -82,6 +82,18 @@ async fn serve_site() -> (Arc<Site>, String) {
 <progress value="3" max="9"></progress>
 <button id="boom" onclick="alert('Saved!'); document.getElementById('result').textContent='after the alert'">Alert me</button>
 <div id="result"></div></body></html>"#) }))
+        .route("/archive8", get(|| async {
+            let mut rows = String::new();
+            for i in 1..=8 {
+                let extra = if i % 2 == 0 { format!("<a href=\"#\">view {i}</a>") } else { String::new() };
+                let _ = write!(rows, "<label><input type=\"checkbox\"> Mail {i}</label> {extra} ");
+            }
+            Html(format!("<!doctype html><html><head><title>Mail</title></head><body><h1>Mail</h1>{rows}<button onclick=\"document.getElementById('result').textContent='archived '+document.querySelectorAll('input:checked').length\">Archive</button> <button onclick=\"document.getElementById('result').textContent='deleted'\">Delete all</button><div id=\"result\"></div></body></html>"))
+        }))
+        .route("/swap", get(|| async { Html(r#"<!doctype html><html><head><title>Swap</title></head><body><h1>Pick</h1>
+<label><input type="checkbox" id="a" onclick="document.getElementById('lb').textContent='Choose another'"> Pick A</label>
+<label><input type="checkbox" id="b" onclick="document.getElementById('result').textContent='B clicked'"> <span id="lb">Pick B</span></label>
+<div id="result"></div></body></html>"#) }))
         .route("/signup", get(|| async { Html(SIGNUP) }))
         .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.forms.lock().unwrap().push(q);
@@ -1005,4 +1017,109 @@ async fn a_reply_cut_off_by_the_output_limit_is_never_executed_even_if_it_parses
     assert!(!report.success && report.answer.is_empty(), "{report:?}");
     assert!(matches!(report.stop, StopReason::ModelError(ref m) if m.contains("cut off")), "{:?}", report.stop);
     assert!(report.steps.is_empty(), "nothing ran");
+}
+
+#[tokio::test]
+async fn more_followed_by_another_action_in_one_reply_still_shows_its_result_in_the_next_prompt() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/products");
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen2 = Arc::clone(&seen);
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+        match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!([{"a": "more", "h": handle(req, "+", "more similar items"), "q": "model 50"}, {"a": "scroll", "d": "down"}])
+            .to_string(),
+        _ => {
+            seen2.lock().unwrap().push(req.prompt.tail.contains("hidden items for ["));
+            json!({"a": "done", "t": "x", "ok": true}).to_string()
+        }
+    }
+    }));
+    let r = Agent::new(page, llm, cfg(), deny()).run("look").await;
+    assert!(r.success, "{r:?}");
+    assert_eq!(*seen.lock().unwrap(), [true], "the note of `more` survived the queued scroll and reached the model");
+}
+
+#[tokio::test]
+async fn eight_checkboxes_and_archive_run_from_one_reply_without_reading_the_page_in_between() {
+    let Some((b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/archive8");
+    b.conn().set_profiling(true);
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => {
+            let mut acts: Vec<serde_json::Value> =
+                (1..=8).map(|i| json!({"a": "click", "h": handle(req, "chk", &format!("Mail {i}"))})).collect();
+            acts.push(json!({"a": "click", "h": handle(req, "btn", "Archive")}));
+            serde_json::Value::Array(acts).to_string()
+        }
+        _ => {
+            assert!(
+                req.prompt.tail.contains("[checked]") || req.prompt.tail.contains("archived 8"),
+                "{}",
+                req.prompt.tail
+            );
+            json!({"a": "done", "t": "archived", "ok": true}).to_string()
+        }
+    }));
+    let r = Agent::new(page.clone(), llm.clone(), cfg(), deny()).run("archive all").await;
+    assert!(
+        r.success && r.steps.len() == 11,
+        "{:?}",
+        r.steps.iter().map(|s| (&s.action, &s.outcome)).collect::<Vec<_>>()
+    );
+    assert_eq!(llm.requests().len(), 3, "go, one reply with nine actions, done");
+    assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!("archived 8"));
+    let stats = b.conn().take_stats();
+    let ax = stats.get("Accessibility.getFullAXTree").map_or(0, |s| s.calls);
+    assert_eq!(ax, 3, "one accessibility-tree read per prompt, none for the eight queued steps");
+}
+
+#[tokio::test]
+async fn a_page_that_swaps_the_next_target_after_a_click_stops_the_batch() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/swap");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!([
+            {"a": "click", "h": handle(req, "chk", "Pick A")},
+            {"a": "click", "h": handle(req, "chk", "Pick B")},
+        ])
+        .to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let r = Agent::new(page.clone(), llm, cfg(), deny()).run("pick").await;
+    assert!(
+        r.steps.iter().any(|s| s.outcome.contains("not what it was when you chose it")),
+        "{:?}",
+        r.steps.iter().map(|s| (&s.action, &s.outcome)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        page.evaluate("document.getElementById('result').textContent").await.unwrap(),
+        json!(""),
+        "the swapped target was not clicked"
+    );
+}
+
+#[tokio::test]
+async fn a_risky_action_inside_a_batch_still_asks_and_is_refused_without_an_approver() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/archive8");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!([
+            {"a": "click", "h": handle(req, "chk", "Mail 1")},
+            {"a": "click", "h": handle(req, "btn", "Delete all")},
+        ])
+        .to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let r = Agent::new(page.clone(), llm, cfg(), deny()).run("clean up").await;
+    assert_eq!(r.denied, 1, "{r:?}");
+    assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!(""));
 }

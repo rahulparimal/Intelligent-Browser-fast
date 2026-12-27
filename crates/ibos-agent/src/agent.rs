@@ -215,6 +215,40 @@ impl Agent {
         self.wait_us.fetch_add(micros(t0), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The next action of a batch, if it may still run. A batch is the rest of one reply: it runs without asking the model again,
+    /// and without reading the page again, only while the page is the one the reply was written for. Before every action the
+    /// address is read, and the target must still be the element the model saw (same role, same full name); otherwise the rest
+    /// of the batch is dropped and the reason is returned.
+    async fn next_queued(
+        &self,
+        pending: &mut std::collections::VecDeque<Action>,
+        pending_url: &str,
+        expected: &HashMap<u32, (String, String)>,
+    ) -> Result<Action, String> {
+        let left = pending.len();
+        let now = self.page.url().await.unwrap_or_default();
+        if now != pending_url {
+            pending.clear();
+            return Err(format!(
+                "the page moved on; the {left} queued actions were not run. Look at the page again and decide again"
+            ));
+        }
+        let Some(action) = pending.pop_front() else { return Err("no queued action".into()) };
+        if let Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } = &action {
+            let now = self.page.describe_node(i64::from(*h)).await.ok().flatten();
+            if expected.get(h) != now.as_ref() {
+                let skipped = left;
+                pending.clear();
+                return Err(format!(
+                    "the target of `{}` is not what it was when you chose it (changed or gone); it and the {} actions after it were not run. Look at the page again",
+                    action.describe(),
+                    skipped - 1
+                ));
+            }
+        }
+        Ok(action)
+    }
+
     /// Run `task` to completion, a stop condition, or the step limit.
     pub async fn run(&mut self, task: &str) -> RunReport {
         let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(ApproxTokenizer));
@@ -229,13 +263,18 @@ impl Agent {
         let mut arena = StepArena::with_capacity(64 * 1024);
         let mut shown: HashMap<u32, String> = HashMap::new();
         let mut last_url = String::new();
-        // actions from a multi-action reply that still wait their turn, and the page they were meant for
+        // the last page the model was shown; queued actions run against it without reading the page again
+        let mut obs: Option<RawObservation> = None;
+        // actions from a multi-action reply that still wait their turn, the page they were meant for, and what each target was
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
+        let mut expected: HashMap<u32, (String, String)> = HashMap::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // a one-off note for the next prompt that is really sent, and the address of the page it describes
         let mut note: Option<String> = None;
+        let mut note_url = String::new();
         let (mut invalid, mut steps) = (0u32, Vec::new());
         // With site rules set, every request the page makes (images, scripts, fetch), not only the agent's own navigation, is checked.
         // If that cannot be switched on, stop rather than browse unprotected.
@@ -247,85 +286,107 @@ impl Agent {
         }
 
         for n in 1..=self.cfg.max_steps {
-            arena.reset();
             let mut phases = Phases::default();
             self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
-            let t = std::time::Instant::now();
-            let obs = match self.page.observe_raw().await {
-                Ok(o) => o,
-                Err(e) => {
-                    return report(
-                        steps,
-                        ctx.usage().clone(),
-                        &self.guard,
-                        StopReason::BrowserError(e.to_string()),
-                        "",
-                        false,
-                    );
-                }
-            };
-            phases.observe_us = micros(t);
-            let t = std::time::Instant::now();
-            let mut d = match Self::distil(&obs, &arena, &self.cfg.distill) {
-                Ok(d) => d,
-                Err(e) => {
-                    return report(steps, ctx.usage().clone(), &self.guard, StopReason::BrowserError(e), "", false);
-                }
-            };
-            phases.distil_us = micros(t);
-            let t = std::time::Instant::now();
-            if let Some(v) = &self.vault {
-                let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                d.snapshot.title = v.redact_scoped(&d.snapshot.title, &used_labels);
-                // a form submitted with GET puts what was typed into the address
-                d.snapshot.url = v.redact_scoped(&d.snapshot.url, &used_labels);
-                let keys: Vec<u32> = d.snapshot.elems.keys().collect();
-                for k in keys {
-                    if let Some(e) = d.snapshot.elems.get_mut(&k) {
-                        if private_handles.contains(&k) {
-                            e.text = hide_value(&e.text);
-                        }
-                        e.text = v.redact_scoped(&e.text, &used_labels);
+            let mut queued: Option<Action> = None;
+            if !pending.is_empty() {
+                match self.next_queued(&mut pending, &pending_url, &expected).await {
+                    Ok(a) => queued = Some(a),
+                    Err(why) => {
+                        expected.clear();
+                        let log = StepLog {
+                            n,
+                            action: "(queued actions)".into(),
+                            outcome: why,
+                            prompt_tokens: 0,
+                            prefix_tokens: 0,
+                            tail_tokens: 0,
+                            observation_was_delta: false,
+                            usage: Usage::default(),
+                            phases,
+                        };
+                        ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
+                        self.push_step(&mut steps, log);
+                        continue;
                     }
                 }
             }
-            phases.redact_us = micros(t);
-            if obs.url != last_url {
-                shown.clear();
-                last_url.clone_from(&obs.url);
-            }
-            shown.extend(d.snapshot.elems.iter().map(|(h, e)| (h, format!("{} {}", e.role, e.text))));
-
-            // names (never values) of the private entries that may be used on this very page
-            let site_note = self.vault.as_ref().and_then(|v| {
-                let names: Vec<String> = v
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .labels_for(&obs.url)
-                    .iter()
-                    .map(|l| format!("{{{{private:{}}}}}", l.label))
-                    .collect();
-                (!names.is_empty()).then(|| format!("private values you can type here: {}", names.join(", ")))
-            });
-            let note_now = match (site_note, note.take()) {
-                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-                (a, b) => a.or(b),
-            };
-            let t = std::time::Instant::now();
-            let built = ctx.next(StepInputs { task, snapshot: d.snapshot, note: note_now });
-            phases.prompt_us = micros(t);
-            if built.plan.stop {
-                return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
-            }
-            // The rest of an earlier multi-action reply runs without asking the model again, as long as the page is the one it
-            // was written for.
-            if !pending.is_empty() && obs.url != pending_url {
-                pending.clear();
-            }
-            let queued = pending.pop_front();
-            let (action, usage, prompt_tokens) = if let Some(a) = queued {
-                (a, ibos_ctx::usage::Usage::default(), 0)
+            let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
+            if let Some(a) = queued {
+                // no observation, no distilling, no prompt: nothing is asked of the model
+                (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
+                    (a, Usage::default(), 0, 0, 0, false);
             } else {
+                arena.reset();
+                let t0 = std::time::Instant::now();
+                let fresh = match self.page.observe_raw().await {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        return report(
+                            steps,
+                            ctx.usage().clone(),
+                            &self.guard,
+                            StopReason::BrowserError(e.to_string()),
+                            "",
+                            false,
+                        );
+                    }
+                };
+                phases.observe_us = micros(t0);
+                let t0 = std::time::Instant::now();
+                let mut dist = match Self::distil(&fresh, &arena, &self.cfg.distill) {
+                    Ok(dist) => dist,
+                    Err(e) => {
+                        return report(steps, ctx.usage().clone(), &self.guard, StopReason::BrowserError(e), "", false);
+                    }
+                };
+                phases.distil_us = micros(t0);
+                let t0 = std::time::Instant::now();
+                if let Some(v) = &self.vault {
+                    let v = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    dist.snapshot.title = v.redact_scoped(&dist.snapshot.title, &used_labels);
+                    // a form submitted with GET puts what was typed into the address
+                    dist.snapshot.url = v.redact_scoped(&dist.snapshot.url, &used_labels);
+                    let keys: Vec<u32> = dist.snapshot.elems.keys().collect();
+                    for k in keys {
+                        if let Some(e) = dist.snapshot.elems.get_mut(&k) {
+                            if private_handles.contains(&k) {
+                                e.text = hide_value(&e.text);
+                            }
+                            e.text = v.redact_scoped(&e.text, &used_labels);
+                        }
+                    }
+                }
+                phases.redact_us = micros(t0);
+                if fresh.url != last_url {
+                    shown.clear();
+                    last_url.clone_from(&fresh.url);
+                }
+                shown.extend(dist.snapshot.elems.iter().map(|(h, e)| (h, format!("{} {}", e.role, e.text))));
+
+                // names (never values) of the private entries that may be used on this very page
+                let site_note = self.vault.as_ref().and_then(|v| {
+                    let names: Vec<String> = v
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .labels_for(&fresh.url)
+                        .iter()
+                        .map(|l| format!("{{{{private:{}}}}}", l.label))
+                        .collect();
+                    (!names.is_empty()).then(|| format!("private values you can type here: {}", names.join(", ")))
+                });
+                // The note of `more` is consumed only here, when a prompt is really sent; a note about another page is dropped.
+                let pending_note = note.take().filter(|_| note_url == fresh.url);
+                let note_now = match (site_note, pending_note) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
+                let t0 = std::time::Instant::now();
+                let built = ctx.next(StepInputs { task, snapshot: dist.snapshot, note: note_now });
+                phases.prompt_us = micros(t0);
+                if built.plan.stop {
+                    return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
+                }
                 let req = ChatRequest {
                     model: self.cfg.model.clone(),
                     prompt: built.prompt.clone(),
@@ -364,9 +425,30 @@ impl Agent {
                     Ok(mut list) => {
                         invalid = 0;
                         let first = list.remove(0);
+                        // what each later target was on the page the model saw, to check before it runs
+                        let wanted: Vec<i64> = list
+                            .iter()
+                            .filter_map(|a| match a {
+                                Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => {
+                                    Some(i64::from(*h))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        expected = ibos_dom::node_identities(fresh.ax.get(), &wanted)
+                            .into_iter()
+                            .filter_map(|(b, v)| u32::try_from(b).ok().map(|b| (b, v)))
+                            .collect();
                         pending = list.into();
-                        pending_url.clone_from(&obs.url);
-                        (first, resp.usage, built.total_tokens())
+                        pending_url.clone_from(&fresh.url);
+                        (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) = (
+                            first,
+                            resp.usage,
+                            built.total_tokens(),
+                            built.prefix_tokens,
+                            built.tail_tokens,
+                            built.observation_was_delta,
+                        );
                     }
                     Err(e) => {
                         invalid += 1;
@@ -383,6 +465,7 @@ impl Agent {
                         };
                         ctx.record_step(StepRecord { n, action: log.action.clone(), outcome: log.outcome.clone() });
                         self.push_step(&mut steps, log);
+                        obs = Some(fresh);
                         if invalid >= self.cfg.max_invalid_replies {
                             return report(
                                 steps,
@@ -396,15 +479,17 @@ impl Agent {
                         continue;
                     }
                 }
-            };
+                obs = Some(fresh);
+            }
+            let Some(obs_ref) = obs.as_ref() else { continue };
             let mut log = StepLog {
                 n,
                 action: String::new(),
                 outcome: String::new(),
                 prompt_tokens,
-                prefix_tokens: built.prefix_tokens,
-                tail_tokens: built.tail_tokens,
-                observation_was_delta: built.observation_was_delta,
+                prefix_tokens,
+                tail_tokens,
+                observation_was_delta: was_delta,
                 usage,
                 phases,
             };
@@ -420,7 +505,7 @@ impl Agent {
             // full page. A handle that exists nowhere stays `None`, and the guard refuses it.
             let element: Option<String> = match &action {
                 Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => {
-                    shown.get(h).cloned().or_else(|| Self::lookup_full(&obs, *h, &arena))
+                    shown.get(h).cloned().or_else(|| Self::lookup_full(obs_ref, *h, &arena))
                 }
                 _ => None,
             };
@@ -431,7 +516,7 @@ impl Agent {
                     reason
                 }
                 Verdict::Allow { approved } => 'allow: {
-                    let mut prepared = match self.prepare(&action, &obs.url).await {
+                    let mut prepared = match self.prepare(&action, &obs_ref.url).await {
                         Ok(p) => p,
                         Err(reason) => {
                             self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
@@ -439,7 +524,10 @@ impl Agent {
                         }
                     };
                     let t_act = std::time::Instant::now();
-                    let outcome = self.execute(&prepared.action, &obs, &mut note, &arena).await;
+                    let outcome = self.execute(&prepared.action, obs_ref, &mut note, &arena).await;
+                    if matches!(action, Action::More { .. }) {
+                        note_url.clone_from(&obs_ref.url);
+                    }
                     log.phases.act_us = micros(t_act);
                     log.phases.wait_us = self.wait_us.load(std::sync::atomic::Ordering::Relaxed);
                     if let Action::Type { t, .. } | Action::Select { t, .. } = &mut prepared.action {
@@ -486,11 +574,15 @@ impl Agent {
                 }
             };
             let mut outcome = outcome;
-            // A click, a navigation, a refusal or an error ends a batch: what comes next must be decided from the new page.
-            let ends_batch =
-                matches!(action, Action::Click { .. } | Action::Go { .. } | Action::Back | Action::Done { .. })
-                    || outcome.starts_with("Blocked")
-                    || outcome.starts_with("error");
+            // Clicking a link or a button, a navigation, a refusal or an error ends a batch: what comes next must be decided from
+            // the new page. Ticking a checkbox, radio button or switch does not; the address and the next target are checked
+            // before every following action.
+            let soft_click = matches!(action, Action::Click { .. })
+                && element.as_deref().is_some_and(|e| ["chk ", "radio ", "switch "].iter().any(|r| e.starts_with(r)));
+            let ends_batch = (matches!(action, Action::Click { .. }) && !soft_click)
+                || matches!(action, Action::Go { .. } | Action::Back | Action::Done { .. })
+                || outcome.starts_with("Blocked")
+                || outcome.starts_with("error");
             if ends_batch && !pending.is_empty() {
                 let _ = write!(
                     outcome,

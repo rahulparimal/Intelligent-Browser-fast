@@ -11,4 +11,4 @@ mod distill;
 mod parse;
 mod roles;
 
-pub use distill::{DistillError, DistillOptions, Distilled, Stats, distill};
+pub use distill::{DistillError, DistillOptions, Distilled, Stats, distill, node_identities};
