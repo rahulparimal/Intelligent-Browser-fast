@@ -53,6 +53,55 @@ pub(crate) fn confidential_allows(spec: Option<&str>, base_url: Option<&str>) ->
     }
 }
 
+/// `--route`: `auto` switches per-step model routing on, `off` keeps one model for the whole task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum RouteMode {
+    Auto,
+    Off,
+}
+
+/// Whether the task uses per-step model routing: `--model openai:auto`, or `--route auto` with the `openai` provider. Routing exists
+/// only for the hosted `openai` provider and never for a confidential task; anything else that asks for it is an error, not a
+/// quiet fall back to one model.
+pub(crate) fn wants_routing(spec: Option<&str>, route: Option<RouteMode>, confidential: bool) -> Result<bool> {
+    let (provider, name) = spec.map_or(("", ""), |s| s.split_once(':').unwrap_or((s, "")));
+    let auto_name = name == "auto";
+    let asked = auto_name || route == Some(RouteMode::Auto);
+    if !asked {
+        return Ok(false);
+    }
+    if confidential {
+        bail!(
+            "--confidential: model routing sends the task to hosted OpenAI models, so it is not used for a confidential task. Use --model local."
+        );
+    }
+    if provider != "openai" {
+        bail!("model routing is only for the hosted OpenAI provider: use --model openai:auto");
+    }
+    if route == Some(RouteMode::Off) || (!name.is_empty() && !auto_name) {
+        bail!("--model openai:{name} names one model, which cannot be combined with routing; use --model openai:auto");
+    }
+    Ok(true)
+}
+
+/// The routing table: the defaults, then the JSON file (`INTELLI_ROUTE_FILE`, else `routing.json` in the config directory if it
+/// exists), then the `INTELLI_ROUTE_*` variables.
+pub(crate) fn routing_table(
+    env: &dyn Fn(&str) -> Option<String>,
+    config_dir: &std::path::Path,
+) -> Result<ibos_llm::route::RoutingTable> {
+    let mut t = ibos_llm::route::RoutingTable::default();
+    let file = match nonempty(env, "INTELLI_ROUTE_FILE") {
+        Some(p) => Some(std::path::PathBuf::from(p)),
+        None => Some(config_dir.join("routing.json")).filter(|p| p.exists()),
+    };
+    if let Some(p) = file {
+        let text = std::fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+        t = t.from_json(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+    }
+    t.from_env(env).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// `spec` is `provider`, `provider:model` or nothing (auto-detect from API keys). `env` looks up environment variables, so the
 /// logic is testable without touching the real environment.
 pub(crate) fn resolve(
@@ -185,6 +234,66 @@ mod tests {
         ] {
             assert!(confidential_allows(spec, base).is_err(), "{spec:?} {base:?}");
         }
+    }
+
+    #[test]
+    fn routing_is_only_for_openai_auto_and_never_for_confidential_tasks() {
+        use RouteMode::{Auto, Off};
+        assert!(wants_routing(Some("openai:auto"), None, false).unwrap());
+        assert!(wants_routing(Some("openai"), Some(Auto), false).unwrap());
+        assert!(wants_routing(Some("openai:auto"), Some(Auto), false).unwrap());
+        for (spec, route) in [
+            (None, None),
+            (Some("openai"), None),
+            (Some("openai:gpt-4o"), Some(Off)),
+            (Some("anthropic"), None),
+            (Some("openai"), Some(Off)),
+        ] {
+            assert!(!wants_routing(spec, route, false).unwrap(), "{spec:?} {route:?}");
+        }
+        for (spec, route) in [
+            (Some("anthropic"), Some(Auto)),
+            (Some("ollama:auto"), None),
+            (None, Some(Auto)),
+            (Some("openai:gpt-4o"), Some(Auto)),
+            (Some("openai:auto"), Some(Off)),
+        ] {
+            assert!(wants_routing(spec, route, false).is_err(), "{spec:?} {route:?}");
+        }
+    }
+
+    /// `--confidential` with `openai:auto` is refused twice over: by the rule that a confidential task uses only a model on this
+    /// machine, and by the routing rule. Either alone is enough.
+    #[test]
+    fn confidential_with_openai_auto_is_refused() {
+        for route in [None, Some(RouteMode::Auto)] {
+            for spec in [Some("openai:auto"), Some("openai"), None] {
+                if route.is_none() && spec != Some("openai:auto") {
+                    continue;
+                }
+                assert!(wants_routing(spec, route, true).is_err(), "{spec:?} {route:?}");
+            }
+        }
+        let e = confidential_allows(Some("openai:auto"), None).unwrap_err().to_string();
+        assert!(e.contains("would send the task off this machine"), "{e}");
+        assert!(confidential_allows(Some("openai:auto"), Some("http://127.0.0.1:1/v1")).is_err());
+    }
+
+    #[test]
+    fn the_routing_table_reads_defaults_then_file_then_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = env(&[]);
+        assert_eq!(routing_table(&none, dir.path()).unwrap(), ibos_llm::route::RoutingTable::default());
+        std::fs::write(dir.path().join("routing.json"), r#"{"default": "from-file:medium", "vision": "v-file"}"#)
+            .unwrap();
+        let t = routing_table(&env(&[("INTELLI_ROUTE_VISION", "v-env:high")]), dir.path()).unwrap();
+        assert_eq!((t.default.model.as_str(), t.vision.model.as_str()), ("from-file", "v-env"));
+        std::fs::write(dir.path().join("routing.json"), "{").unwrap();
+        assert!(routing_table(&none, dir.path()).unwrap_err().to_string().contains("routing.json"));
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, r#"{"escalated": "x:high"}"#).unwrap();
+        let t = routing_table(&env(&[("INTELLI_ROUTE_FILE", other.to_str().unwrap())]), dir.path()).unwrap();
+        assert_eq!(t.escalated.model, "x");
     }
 
     #[test]

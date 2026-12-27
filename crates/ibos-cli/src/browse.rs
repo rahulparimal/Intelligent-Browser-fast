@@ -54,6 +54,13 @@ pub(crate) struct RunArgs {
     /// Let the agent type your saved private data by name (it never sees the values); asks for your passphrase
     #[arg(long)]
     private: bool,
+    /// `auto`: choose the OpenAI model and reasoning effort for each step (same as `--model openai:auto`). `off`: one model for the
+    /// whole task (the default). Only for the hosted `openai` provider; never with `--confidential`
+    #[arg(long, value_enum)]
+    route: Option<crate::provider::RouteMode>,
+    /// With model routing: use the planning route (`gpt-6.2-sol`, medium) for every step
+    #[arg(long)]
+    plan: bool,
     /// The task is confidential: only a model on this machine may see it (`--model local`, the default here, or a loopback server).
     /// Never falls back to a hosted model
     #[arg(long)]
@@ -127,6 +134,10 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
             );
         }
     }
+    let routing = crate::provider::wants_routing(spec, a.route, a.confidential)?;
+    if a.plan && !routing {
+        anyhow::bail!("--plan needs model routing: use --model openai:auto");
+    }
     let mut resolved = if spec == Some("local") || (a.confidential && spec.is_none()) {
         let server = crate::model::start_local().await?;
         let llm: Arc<dyn ibos_llm::Llm> = Arc::new(server.llm()?);
@@ -134,6 +145,14 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         crate::provider::Resolved { llm, model: "local".into(), provider: "local" }
     } else {
         resolve(spec, a.base_url.as_deref(), &|k| std::env::var(k).ok())?
+    };
+    let table = if routing {
+        let t = crate::provider::routing_table(&|k| std::env::var(k).ok(), &config_dir())?;
+        // the default route's name stands for the task in the model profile and the start-up line
+        resolved.model.clone_from(&t.default.model);
+        Some(t)
+    } else {
+        None
     };
     if a.confidential {
         // the invariant lives in ibos-model: this task holds only the local model, so nothing it does can reach a hosted one
@@ -156,6 +175,9 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
     );
     let cfg = AgentConfig {
         model: resolved.model.clone(),
+        routing: table
+            .as_ref()
+            .map(|t| ibos_agent::AgentRouting { plan_first: a.plan, ..ibos_agent::AgentRouting::new(t.clone()) }),
         max_steps: a.max_steps,
         token_budget: a.budget,
         tokenizer: Some(tokenizer()),
@@ -171,7 +193,14 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         if resolved.provider == "anthropic" { ibos_llm::Provider::Anthropic } else { ibos_llm::Provider::OpenAiCompat },
         &resolved.model,
     ));
-    eprintln!("model: {}:{}", resolved.provider, resolved.model);
+    if let Some(t) = &table {
+        eprintln!(
+            "model: openai, routed per step (names are defaults you can override, not checked against OpenAI): {}",
+            t.describe()
+        );
+    } else {
+        eprintln!("model: {}:{}", resolved.provider, resolved.model);
+    }
     if a.private && matches!(a.confirm, Confirm::Off) {
         eprintln!("warning: --confirm off also switches off the question before passwords and cards are typed.");
     }
@@ -211,6 +240,12 @@ fn print_report(r: &RunReport) {
         r.usage.calls(),
         r.denied
     );
+    if r.routes().iter().any(|(_, e, _)| e.is_some()) {
+        for (model, effort, n) in r.routes() {
+            let calls = r.usage.by_model().get(&model).map_or(0, |m| m.calls);
+            eprintln!("route: {model} effort={} steps={n} (calls on this model: {calls})", effort.unwrap_or("-"));
+        }
+    }
 }
 
 fn target_url(target: &str) -> Result<String> {
