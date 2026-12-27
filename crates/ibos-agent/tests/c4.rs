@@ -62,3 +62,57 @@ async fn c117_a_row_listed_by_more_and_renamed_afterwards_is_not_clicked_by_its_
         }
     }
 }
+
+fn customer(i: usize) -> String {
+    let c = |n: usize| char::from(b'a' + (n % 26) as u8);
+    format!("Customer {}{}{}{}", c(i / 26 + 3).to_uppercase(), c(i), c(i * 7 + 1), c(i / 26))
+}
+
+/// C118: 330 rows `<customer> [Archive]`, a re-sorting tick queued before the click. The log lists more than 200 buttons, and only 200
+/// get an identity baseline when the prompt is built. A queued click on any listed row must still be checked against what that row was.
+#[tokio::test(flavor = "multi_thread")]
+async fn c118_a_queued_click_on_a_listed_row_past_the_baseline_cap_is_checked() {
+    let Some((_b, p)) = browser().await else { return };
+    let mid: String = (0..330)
+        .map(|i| {
+            let t = if i % 2 == 0 { "article" } else { "section" };
+            format!("<{t} role=listitem style=\"display:inline-block;margin:0;width:19%;height:36px\"><span class=r>{}</span> <button onclick=\"window.hit=this.parentNode.firstChild.textContent\">Archive</button></{t}>", customer(i))
+        })
+        .collect();
+    let body = format!(
+        "<div style=\"position:sticky;top:0;background:#fff\"><label><input type=checkbox onclick=\"const r=[...document.querySelectorAll('.r')],t=r.map(x=>x.textContent).reverse();r.forEach((x,i)=>x.textContent=t[i])\"> Tick me</label></div>{mid}"
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    for target in [20usize, 160, 180] {
+        for m in [MODES[1], MODES[2]] {
+            p.navigate("about:blank").await.unwrap();
+            let u = format!("{base}/p");
+            let name = customer(target);
+            let n2 = name.clone();
+            let (r, _, _) = plain(p.clone(), m, "t", true, move |r, n| match n {
+                0 => go(&u),
+                1..=3 => scroll("down"),
+                4 => {
+                    let all: Vec<&str> = r.prompt.tail.lines().collect();
+                    match all
+                        .iter()
+                        .position(|l| *l == n2)
+                        .and_then(|i| all.get(i + 1)?.split(' ').next()?.parse::<u32>().ok())
+                    {
+                        Some(b) => json!([{"a":"click","h":h(r, "chk", "Tick me")},{"a":"click","h":b}]).to_string(),
+                        None => done(),
+                    }
+                }
+                _ => done(),
+            })
+            .await;
+            let hit = p.evaluate("window.hit||''").await.unwrap().as_str().unwrap().to_owned();
+            assert!(
+                hit.is_empty() || hit == name,
+                "c118/{} wanted {name} (row {target}) and archived {hit:?}; steps {:?}",
+                m.0,
+                steps(&r)
+            );
+        }
+    }
+}

@@ -387,6 +387,14 @@ fn handles_in_note(note: &str) -> Vec<u32> {
     note.lines().filter_map(|l| l.strip_prefix('[')?.split_once("]<")?.0.parse().ok()).collect()
 }
 
+/// The element an action acts on.
+fn target_of(a: &Action) -> Option<u32> {
+    match a {
+        Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => Some(*h),
+        _ => None,
+    }
+}
+
 fn is_fatal(e: &CdpError) -> bool {
     matches!(e, CdpError::Closed | CdpError::Launch(_) | CdpError::Connect(_))
 }
@@ -491,6 +499,8 @@ impl Agent {
         &self,
         action: &Action,
         baseline: &HashMap<u32, NodeIdentity>,
+        late: &std::collections::HashSet<u32>,
+        queued: bool,
     ) -> Result<Option<String>, String> {
         let (Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. }) = action else { return Ok(None) };
         let then = baseline.get(h);
@@ -503,8 +513,13 @@ impl Agent {
         };
         match (then, now) {
             (Some(_), None) => Err(refuse("it is gone")),
+            // a queued action runs after others that may have changed the page: a target that had no identity before them cannot be
+            // told from another element now
+            (None, Some(_)) if queued => Err(refuse("nothing was recorded of what it was")),
             (None, now) => Ok(now.map(|n| format!("{} {}", n.role, n.name))),
             (Some(then), Some(now)) => match then.compare(&now) {
+                // an identity taken late says nothing about the name the model was shown: the guard judges the name it has now
+                Sameness::Same if late.contains(h) => Ok(Some(format!("{} {}", now.role, now.name))),
                 Sameness::Same => Ok(None),
                 Sameness::Renamed { .. } => Ok(Some(format!("{} {}", now.role, now.name))),
                 Sameness::Different(why) => Err(refuse(&why)),
@@ -558,6 +573,8 @@ impl Agent {
         let mut baseline: HashMap<u32, NodeIdentity> = HashMap::new();
         // the rows a `more` listed that the append-only log still holds, and what each was when it was listed
         let mut listed_by_more: HashMap<u32, NodeIdentity> = HashMap::new();
+        // the handles whose identity was taken after the reply came (see C118), not beside it
+        let mut late_taken: std::collections::HashSet<u32> = std::collections::HashSet::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -656,6 +673,7 @@ impl Agent {
                 }
             }
             let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
+            let was_queued = queued.is_some();
             if let Some(a) = queued {
                 // no observation, no distilling, no prompt: nothing is asked of the model
                 (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
@@ -841,6 +859,24 @@ impl Agent {
                     Ok(mut list) => {
                         invalid = 0;
                         let first = list.remove(0);
+                        // C118: only the first MAX_BASELINE elements have an identity from beside the reply. The target of any
+                        // action of this reply without one gets it now, before the first action runs: a queued action is compared
+                        // with what its target was *before* the actions that precede it.
+                        let missing: Vec<i64> = std::iter::once(&first)
+                            .chain(list.iter())
+                            .filter_map(target_of)
+                            .filter(|h| !baseline.contains_key(h))
+                            .map(i64::from)
+                            .collect();
+                        late_taken.clear();
+                        if !missing.is_empty() {
+                            for (h, i) in self.page.identities(&missing).await {
+                                if let Ok(h) = u32::try_from(h) {
+                                    late_taken.insert(h);
+                                    baseline.insert(h, i);
+                                }
+                            }
+                        }
                         pending = list.into();
                         pending_url.clone_from(&fresh.url);
                         (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) = (
@@ -915,7 +951,7 @@ impl Agent {
             // model was shown, by the same rules and the same approval: a button that was renamed while the model thought is
             // judged by its new name, and a row that was rewritten (a re-sort) is not acted on.
             let mut refused: Option<String> = None;
-            match self.check_target(&action, &baseline).await {
+            match self.check_target(&action, &baseline, &late_taken, was_queued).await {
                 Ok(Some(now)) => {
                     let now = self.redact(Layer::TargetName, &now, &used_labels);
                     if let Some(e) = element.as_mut()
