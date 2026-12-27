@@ -647,8 +647,26 @@ impl Agent {
         }
 
         // opening the address of the task is not one of the model's steps
+        let vault_edits =
+            || self.vault.as_ref().map_or(0, |v| v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).edits());
+        let mut seen_edits = vault_edits();
         for n in first_step..first_step + self.cfg.max_steps {
             let mut phases = Phases::default();
+            // C119: a value that entered the vault during the run (a new entry, or a new value under a label) may sit in lines
+            // that were written before: in the history, in the blocks of the log (which are sent again with every request),
+            // in the note waiting for the next prompt and in the names the guard remembers. They are rewritten now, the log starts
+            // again, and nothing of it goes out in the next prompt.
+            let edits = vault_edits();
+            if edits != seen_edits {
+                seen_edits = edits;
+                ctx.redact_history(&|t| self.redact(Layer::History, t, &used_labels));
+                if let Some(n) = note.as_mut() {
+                    *n = self.redact(Layer::Note, n, &used_labels);
+                }
+                for v in shown.values_mut() {
+                    *v = self.redact(Layer::History, v, &used_labels);
+                }
+            }
             self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
             let mut queued: Option<Action> = None;
             if !pending.is_empty() {

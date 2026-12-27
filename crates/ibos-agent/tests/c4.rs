@@ -1,6 +1,14 @@
 //! Regression tests of the fourth critic round (C117-C123, `docs/reviews/critic-findings.csv`; probes in
 //! `docs/reviews/probes/agent_c4.rs`). Each test fails without its fix and runs in the default, the compact and the append-log view.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines, clippy::format_collect)]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::format_collect,
+    clippy::many_single_char_names,
+    clippy::match_same_arms
+)]
 
 mod common;
 
@@ -114,5 +122,93 @@ async fn c118_a_queued_click_on_a_listed_row_past_the_baseline_cap_is_checked() 
                 steps(&r)
             );
         }
+    }
+}
+
+use std::sync::{Arc, Mutex};
+
+use ibos_agent::{Agent, Guard, GuardConfig};
+use ibos_llm::{ChatRequest, FnLlm};
+
+/// A run with a vault that the script can change while the model "thinks" (the vault is shared with whoever embeds the agent).
+async fn run_v(
+    p: &ibos_cdp::Page,
+    m: (&'static str, bool, bool),
+    f: impl Fn(&ChatRequest, usize, &Arc<Mutex<ibos_vault::Vault>>) -> String + Send + Sync + 'static,
+) -> Out {
+    p.navigate("about:blank").await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a.jsonl");
+    let asked = Arc::new(Mutex::new(String::new()));
+    let a2 = asked.clone();
+    let g = Guard::new(
+        GuardConfig { audit_path: Some(a.clone()), ..Default::default() },
+        Box::new(move |r| {
+            a2.lock().unwrap().push_str(r);
+            true
+        }),
+    );
+    let v = vault(d.path());
+    let v2 = v.clone();
+    let llm = Arc::new(FnLlm::new(move |r: &ChatRequest, n| f(r, n, &v2)));
+    let r = Agent::new(p.clone(), llm.clone(), cfg(m), g).with_vault(v).run("t").await;
+    let approvals = asked.lock().unwrap().clone();
+    Out {
+        prompts: llm.requests().iter().map(|r| r.prompt.flatten()).collect(),
+        audit: std::fs::read_to_string(&a).unwrap_or_default(),
+        steps: format!("{:?}", r.steps),
+        approvals,
+    }
+}
+
+/// C119: a sensitive value that is saved while the run goes on (a new entry; a new value for a label that was used) is in no request
+/// built after it was saved, though the log had written it into earlier blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn c119_a_value_that_enters_the_vault_mid_run_leaves_the_earlier_blocks() {
+    let Some((_b, p)) = browser().await else { return };
+    let body = format!(
+        "{}<button onclick=\"1\">Go on</button><p>recovery code RC-Canary-77812-XQ</p><button onclick=\"1\">Other</button><input aria-label=Code value=\"RC-Canary-77812-XQ\">",
+        filler(12)
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    for m in MODES {
+        let u = format!("{base}/p");
+        let o = run_v(&p, m, move |r, n, v| match n {
+            0 => go(&u),
+            1 => click(h(r, "btn", "Go on")),
+            2 => {
+                v.lock().unwrap().set("recovery", "RC-Canary-77812-XQ", &["127.0.0.1"], true).unwrap();
+                click(h(r, "btn", "Other"))
+            }
+            3..=5 => click(h(r, "btn", "Go on")),
+            _ => done(),
+        })
+        .await;
+        // saved while the model answered the third request (index 2): every request after it
+        no_leak("c119 new entry", m.0, &o, 3, &["RC-Canary-77812-XQ"]);
+        assert!(o.prompts.len() >= 6, "{}: the script ran ({} requests)", m.0, o.prompts.len());
+    }
+
+    let body = format!(
+        "{}<label>Full name <input></label><p>Agent is Grace Hopperson here</p><button onclick=\"1\">Go on</button>",
+        filler(12)
+    );
+    let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+    for m in MODES {
+        let u = format!("{base}/p");
+        let o = run_v(&p, m, move |r, n, v| match n {
+            0 => go(&u),
+            1 => typ(h(r, "input", "Full name"), "{{private:full_name}}"),
+            2 => click(h(r, "btn", "Go on")),
+            3 => {
+                v.lock().unwrap().set("full_name", "Grace Hopperson", &["127.0.0.1"], false).unwrap();
+                click(h(r, "btn", "Go on"))
+            }
+            4 | 5 => click(h(r, "btn", "Go on")),
+            _ => done(),
+        })
+        .await;
+        no_leak("c119 replaced value", m.0, &o, 4, &["Hopperson"]);
+        assert!(o.prompts.len() >= 6, "{}: the script ran ({} requests)", m.0, o.prompts.len());
     }
 }
