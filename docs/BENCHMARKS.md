@@ -852,3 +852,20 @@ cumulative page, in order, and the viewport it was told, over random steps (line
 and size), both mutations of the reader (ignore `@+`, ignore `@=`) fail it.
 Known flake, not from this change: `c48_c49_c50_c51_other_forms_of_a_value::default_view` looks for `4471` in the audit log, which
 holds timestamps (`ts":1798378584.4471483`); it failed once in 10 runs and passed when run again.
+
+### 7R-E: privacy and safety of the cumulative page
+No code of the prompt path changes; these are tests. They run in the default, the compact and the append-log configuration (`MODES`).
+
+| Test | What it shows |
+|---|---|
+| `layers::a_value_shown_in_the_first_block_then_scrolled_off_and_made_private_is_in_no_later_request` | a value in block 0, scrolled out of view, then made private: in no request, audit line, step or question after that (page and history layers together; with every layer off it leaks in all three configurations, so the scenario is real) |
+| `layers::an_off_screen_field_that_gains_a_private_value_is_cleaned_in_the_changed_lines_of_the_log` | an off-screen field that gets a private value by a page script comes back as an `@=` line (checked in the leaking run) and is clean with the page layer |
+| `cumulative::an_off_screen_button_renamed_from_next_to_buy_now_is_judged_as_buy_now` | the guard judges the name the line has now; in the log it never sees `Next` |
+| `cumulative::an_off_screen_element_that_is_removed_leaves_the_log_and_its_handle_clicks_nothing_else` | a removed line is gone from the rebuilt page; its handle gives an error and no other element is clicked |
+| `cumulative::a_queued_click_on_a_remembered_line_is_still_checked_against_what_it_was` | the `NodeIdentity` check of a queued action works against a line the log only remembers |
+
+Mutation check: with the page layer skipping off-screen lines (`if !e.off`), the `@=` test fails; the first test is also covered by
+the engine's own restart on a new private label, so it did not fail when only the `redact_history` call was removed (the restart
+alone keeps block 0 out of later requests). Existing canary tests are unchanged.
+Cost: distil plus redact, p95 on rustdoc, append: 2.32 ms (7R-C) to 1.81 ms (7R-E); no rise (limit +10%).
+Honest note: the live `cache_read_input_tokens` check was not done (no network or API key here).

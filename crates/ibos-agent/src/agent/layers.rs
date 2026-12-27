@@ -90,11 +90,16 @@ fn found(o: &Out, sink: Sink, needles: &[&str]) -> Vec<String> {
 
 /// `layer` alone keeps the value out of `sinks`, in every configuration; without any layer it is in each of them.
 async fn alone(layer: Layer, s: Scene, sinks: &[Sink]) {
+    together(&[layer], s, sinks).await;
+}
+
+/// The same for the places that clean together (a value that was shown before its label was used needs the page and the history).
+async fn together(layers: &[Layer], s: Scene, sinks: &[Sink]) {
     let Some((_b, p)) = browser().await else { return };
     let (base, _) = serve(s.pages.clone()).await;
     for m in MODES {
         let none = run(&p, &base, m, &s, &[]).await;
-        let one = run(&p, &base, m, &s, &[layer]).await;
+        let one = run(&p, &base, m, &s, layers).await;
         for sink in sinks {
             assert!(
                 !found(&none, *sink, s.needles).is_empty(),
@@ -105,13 +110,7 @@ async fn alone(layer: Layer, s: Scene, sinks: &[Sink]) {
                 none.prompts.last()
             );
             let left = found(&one, *sink, s.needles);
-            assert!(
-                left.is_empty(),
-                "{}: {layer:?} alone left {left:?} in {sink:?}:\n{}\n{}",
-                m.0,
-                one.steps,
-                one.audit
-            );
+            assert!(left.is_empty(), "{}: {layers:?} left {left:?} in {sink:?}:\n{}\n{}", m.0, one.steps, one.audit);
         }
     }
 }
@@ -261,4 +260,108 @@ async fn the_error_that_ends_a_run() {
     let e = ibos_cdp::CdpError::Connect("ws://x/?k=S3cr3t&Canary 4471".into());
     let text = agent.stop_text(&e, &std::collections::HashSet::new());
     assert!(text.contains("could not connect") && !text.contains("S3cr3t"), "{text}");
+}
+
+// ---- the cumulative page of the prompt log (7R-E) -----------------------------------------------------------------------
+
+const ADA: &[&str] = &["Ada Canaryson", "Canaryson"];
+
+fn scroll_json(dir: &str) -> String {
+    json!({"a":"scroll","d":dir}).to_string()
+}
+
+fn gap(px: u32) -> String {
+    format!("<div style=\"height:{px}px\"></div>")
+}
+
+/// Lines of text, alternating between two kinds of element (a run of equal siblings is collapsed into one line): a page long
+/// enough that a few changed lines are cheaper to write than the page, so that the log appends.
+fn filler(n: u32) -> String {
+    use std::fmt::Write as _;
+    (0..n).fold(String::new(), |mut out, i| {
+        let tag = if i % 2 == 0 { "p" } else { "h4" };
+        let _ = write!(out, "<{tag}>filler line {i} with a few more words to make it a line</{tag}>");
+        out
+    })
+}
+
+/// The page shows a value at the top, the model scrolls it out of the view, then types the label of that value (it is private from
+/// then on), then looks at the top again.
+fn shown_scrolled_off_then_private(r: &ChatRequest, n: usize, base: &str) -> String {
+    match n {
+        0 => go(&format!("{base}/p")),
+        1 => scroll_json("down"),
+        2 => typ(h(r, "input", "Full name"), "{{private:full_name}}"),
+        3 => scroll_json("up"),
+        _ => done(),
+    }
+}
+
+/// The first block shows the value (it is not a secret yet), the page is scrolled and the log keeps the line, the value becomes
+/// private: no request after that holds it, not in a block of the old log (which must be gone) and not in a line that the log
+/// remembers of the page when the model looks at the top again (the line is cleaned like every other).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_shown_in_the_first_block_then_scrolled_off_and_made_private_is_in_no_later_request() {
+    together(
+        &[Layer::Page, Layer::History],
+        scene(
+            &format!(
+                "<p>Welcome back, Ada Canaryson</p>{}{}<label>Full name <input id=n></label>",
+                filler(10),
+                gap(450)
+            ),
+            shown_scrolled_off_then_private,
+            ADA,
+        ),
+        &[Sink::Prompts(3)],
+    )
+    .await;
+}
+
+/// A field that is out of the view when the page puts a private value into it is cleaned when it comes back as a changed line
+/// (`@=`) of the log, and when it is on screen again in a stateless prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_off_screen_field_that_gains_a_private_value_is_cleaned_in_the_changed_lines_of_the_log() {
+    let Some((_b, p)) = browser().await else { return };
+    let body = format!(
+        "<label>Full name <input id=a></label><label>Confirm <input id=b></label>{}{}<button onclick=\"b.value=a.value\">Copy</button>",
+        filler(10),
+        gap(450)
+    );
+    let s = Scene {
+        pages: vec![("/p", page("T", &body))],
+        ..scene(
+            "",
+            |r, n, base| match n {
+                0 => go(&format!("{base}/p")),
+                1 => typ(h(r, "input", "Full name"), "{{private:full_name}}"),
+                2 => scroll_json("down"),
+                3 => click(h(r, "btn", "Copy")),
+                4 => scroll_json("up"),
+                _ => done(),
+            },
+            ADA,
+        )
+    };
+    let (base, _) = serve(s.pages.clone()).await;
+    for m in MODES {
+        let none = run(&p, &base, m, &s, &[]).await;
+        let hits = found(&none, Sink::Prompts(0), s.needles);
+        assert!(!hits.is_empty(), "{}: the scenario does not put the value in a prompt with every layer off", m.0);
+        if m.2 {
+            // in the log it is a changed line: the nearest line above the value that starts with `@` is `@=`
+            let flat = none
+                .prompts
+                .iter()
+                .find(|q| q.contains("Canaryson") && q.contains("@="))
+                .expect("a request with an @= block");
+            let lines: Vec<&str> = flat.lines().collect();
+            let at = lines.iter().rposition(|l| l.contains("Canaryson")).unwrap();
+            let marker = lines[..at].iter().rev().find(|l| l.starts_with('@')).copied();
+            assert_eq!(marker, Some("@="), "{}: the value came back as {marker:?}", m.0);
+        }
+        let one = run(&p, &base, m, &s, &[Layer::Page]).await;
+        let left = found(&one, Sink::Prompts(0), s.needles);
+        assert!(left.is_empty(), "{}: the page layer alone left {left:?}:\n{:?}", m.0, one.prompts.last());
+    }
 }
