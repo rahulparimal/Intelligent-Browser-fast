@@ -129,7 +129,9 @@ pub(crate) fn route(hits: &[Hit], cfg: &Settings) -> Route {
     let confidential = hits.iter().fold(Sensitivity::HostedAllowed, |acc, h| acc.strictest(h.sensitivity))
         == Sensitivity::Confidential;
     let local = ibos_llm::net::is_loopback_url(&cfg.llm_base_url);
-    match (confidential, local, cfg.confidential_local_vouched) {
+    // the vouch counts only for the endpoint it was given for
+    let vouched = cfg.confidential_local_vouched && cfg.confidential_vouched_for == cfg.llm_base_url;
+    match (confidential, local, vouched) {
         (false, true, _) | (true, true, true) => Route::Model { engine: "local" },
         (false, false, _) => Route::Model { engine: "hosted" },
         (true, _, _) => Route::Extractive,
@@ -287,7 +289,12 @@ mod tests {
     }
 
     fn cfg(url: &str, vouched: bool) -> Settings {
-        Settings { llm_base_url: url.into(), confidential_local_vouched: vouched, ..Settings::default() }
+        Settings {
+            llm_base_url: url.into(),
+            confidential_local_vouched: vouched,
+            confidential_vouched_for: if vouched { url.into() } else { String::new() },
+            ..Settings::default()
+        }
     }
 
     fn labelled(l: Sensitivity) -> Hit {

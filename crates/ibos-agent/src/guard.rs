@@ -257,7 +257,7 @@ impl Guard {
             return Verdict::Deny(format!("Blocked by guardrail: {reason}."));
         }
         // Fail closed: a click or typing target the agent never saw (an invented or stale handle) cannot be risk-checked.
-        if let Action::Click { h } | Action::Type { h, .. } = action
+        if let Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } = action
             && element_text.is_none()
         {
             self.denied.fetch_add(1, Ordering::Relaxed);

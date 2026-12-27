@@ -67,6 +67,21 @@ async fn serve_site() -> (Arc<Site>, String) {
         }))
         .route("/getform", get(|| async { Html(r#"<!doctype html><html><head><title>Contact</title></head><body><h1>Contact us</h1><form action="/getform-result" method="get"><label>Full name <input name="name" type="text"></label><label>Work email <input name="email" type="text"></label><button type="submit">Continue</button></form></body></html>"#) }))
         .route("/getform-result", get(|| async { Html("<!doctype html><html><head><title>Sent</title></head><body><h1>Message received</h1></body></html>") }))
+        .route("/leaky", get(|| async {
+            let mut rows = String::new();
+            for i in 1..=20 {
+                let _ = write!(rows, "<li><a href=\"#\">Order pw-CANARY-9f2e1d-{i}</a></li>");
+            }
+            Html(format!("<!doctype html><html><head><title>Welcome pw-CANARY-9f2e1d</title></head><body><h1>Your orders</h1><ul>{rows}</ul></body></html>"))
+        }))
+        .route("/widgets", get(|| async { Html(r#"<!doctype html><html><head><title>Widgets</title></head><body><h1>Preferences</h1>
+<label>Public comment <input id="comment" type="text"></label>
+<label>Country <select id="country"><option>France</option><option>Norway</option><option>Peru</option></select></label>
+<label>Quantity <input id="qty" type="number" value="3"></label>
+<label>Date <input id="when" type="date" value="2026-12-27"></label>
+<progress value="3" max="9"></progress>
+<button id="boom" onclick="alert('Saved!'); document.getElementById('result').textContent='after the alert'">Alert me</button>
+<div id="result"></div></body></html>"#) }))
         .route("/signup", get(|| async { Html(SIGNUP) }))
         .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.forms.lock().unwrap().push(q);
@@ -612,7 +627,7 @@ async fn a_form_is_filled_from_private_data_and_no_value_ever_reaches_the_model_
     }
     // what the model is told: the labels and where they work (so it can use them), and that fields were filled
     assert!(
-        everything.contains("{{private:label}}") && everything.contains("work_email (127.0.0.1)"),
+        everything.contains("{{private:label}}") && everything.contains("{{private:work_email}}"),
         "the label list is in the prompt"
     );
     assert!(everything.contains("[private]"), "filled fields are shown as filled, not with their value");
@@ -847,4 +862,124 @@ async fn values_that_a_get_form_puts_in_the_address_are_not_shown_to_the_model()
     for part in ["Canary", "Lovelace", "ada.canary", "%40", "%20"] {
         assert!(!everything.contains(part), "{part} reached the model through the address: {everything}");
     }
+}
+
+// ------------------------------------------------------------------------- fields that cannot take text, drop-downs, dialogs
+
+#[tokio::test]
+async fn typing_at_something_that_is_not_a_field_is_refused_instead_of_landing_elsewhere() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/widgets");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        // a password aimed at the heading, with focus last left in the comment box
+        1 => json!([
+            {"a": "type", "h": handle(req, "input", "Public comment"), "t": "hello"},
+            {"a": "type", "h": handle(req, "h1", "Preferences"), "t": "{{private:shop.password}}"},
+        ])
+        .to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let guard = Guard::new(GuardConfig::default(), Box::new(|_| true));
+    let report = Agent::new(page.clone(), llm, cfg(), guard).with_vault(vault(dir.path())).run("try").await;
+    let outcomes = format!("{:?}", report.steps.iter().map(|s| &s.outcome).collect::<Vec<_>>());
+    assert!(outcomes.contains("does not take typed text"), "the model is told why: {outcomes}");
+    assert_eq!(
+        page.evaluate("document.getElementById('comment').value").await.unwrap(),
+        json!("hello"),
+        "the password did not end up in the field that happened to have the focus"
+    );
+}
+
+#[tokio::test]
+async fn a_drop_down_is_set_with_select_and_odd_inputs_do_not_break_the_page() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/widgets");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+        match n {
+            0 => json!({"a": "go", "url": url}).to_string(),
+            1 => {
+                // number, date and progress elements are on the page: the model must still get a readable page
+                assert!(
+                    req.prompt.tail.contains("Quantity") && req.prompt.tail.contains("Country"),
+                    "{}",
+                    req.prompt.tail
+                );
+                json!({"a": "select", "h": handle(req, "select", "Country"), "t": "norway"}).to_string()
+            }
+            2 => json!({"a": "select", "h": handle(req, "select", "Country"), "t": "Atlantis"}).to_string(),
+            _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+        }
+    }));
+    let report = Agent::new(page.clone(), llm, cfg(), deny()).run("pick a country").await;
+    assert_eq!(page.evaluate("document.getElementById('country').value").await.unwrap(), json!("Norway"));
+    let outcomes: Vec<&str> = report.steps.iter().map(|s| s.outcome.as_str()).collect();
+    assert!(outcomes.iter().any(|o| o.contains("selected Norway")), "{outcomes:?}");
+    assert!(
+        outcomes.iter().any(|o| o.contains("No option matches") && o.contains("France")),
+        "a wrong choice lists the options: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_javascript_alert_does_not_freeze_the_run() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/widgets");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!({"a": "click", "h": handle(req, "btn", "Alert me")}).to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let started = std::time::Instant::now();
+    let report = Agent::new(page.clone(), llm, cfg(), deny()).run("click it").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "the alert stalled the run for {:?}",
+        started.elapsed()
+    );
+    assert!(report.success, "{report:?}");
+    assert!(
+        report.steps.iter().any(|s| s.outcome.contains("a dialog appeared") && s.outcome.contains("Saved!")),
+        "{:?}",
+        report.steps
+    );
+    assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!("after the alert"));
+}
+
+#[tokio::test]
+async fn titles_lists_and_other_step_output_do_not_carry_private_values_to_the_model() {
+    use private_forms::*;
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+    let seen: Seen = Arc::default();
+    let (url, s2) = (format!("{base}/leaky"), Arc::clone(&seen));
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| {
+        s2.lock().unwrap().push(format!("{}\n{}", req.prompt.task_block, req.prompt.tail));
+        match n {
+            0 => json!({"a": "go", "url": url}).to_string(),
+            1 => json!({"a": "more", "h": handle(req, "+", "more similar items"), "q": "Order"}).to_string(),
+            _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+        }
+    }));
+    let guard = Guard::deny_risky(GuardConfig { audit_path: Some(audit.clone()), ..GuardConfig::default() });
+    let report = Agent::new(page, llm, cfg(), guard).with_vault(vault(dir.path())).run("read my orders").await;
+    assert!(report.success, "{report:?}");
+    let everything = format!(
+        "{}\n{}\n{:?}",
+        seen.lock().unwrap().join("\n"),
+        std::fs::read_to_string(&audit).unwrap(),
+        report.steps
+    );
+    assert!(
+        !everything.contains("CANARY") && !everything.contains("9f2e1d"),
+        "a saved secret reached the model or the log: {everything}"
+    );
+    assert!(everything.contains("[private:shop.password]"), "{everything}");
 }

@@ -13,10 +13,35 @@ pub(crate) struct AxResult<'a> {
     pub nodes: Vec<AxNode<'a>>,
 }
 
-#[derive(Deserialize)]
+/// An accessibility string such as a name, role or value. Chrome sends the value of a number, date or range input, a progress bar
+/// or a meter as a JSON *number*, and some values as booleans, so any scalar is accepted and kept as its text. One odd node must
+/// not make the whole page unreadable.
 pub(crate) struct AxStr<'a> {
-    #[serde(borrow, default)]
     pub value: Option<Cow<'a, str>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for AxStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire<'a> {
+            #[serde(borrow, default)]
+            value: Option<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+        let wire = Wire::deserialize(d)?;
+        let value = wire.value.and_then(|raw| {
+            let text = raw.get().trim();
+            if text.starts_with('"') {
+                serde_json::from_str::<Text<'a>>(raw.get()).ok().map(|t| t.0)
+            } else if text == "null" || text.starts_with('{') || text.starts_with('[') {
+                None
+            } else {
+                Some(Cow::Borrowed(raw.get()))
+            }
+        });
+        Ok(Self { value })
+    }
 }
 
 #[derive(Deserialize)]

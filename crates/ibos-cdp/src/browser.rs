@@ -105,6 +105,19 @@ impl Browser {
                 "--hide-scrollbars",
             ])
             .arg(format!("--window-size={},{}", opts.window.0, opts.window.1));
+        // do not hand the browser (and every page it runs) our secrets, and keep it from phoning home on its own
+        for var in
+            ["INTELLI_VAULT_PASSPHRASE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "INTELLI_EMBED_KEY"]
+        {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            "--disable-component-update",
+            "--disable-domain-reliability",
+            "--no-pings",
+            "--disable-client-side-phishing-detection",
+            "--safebrowsing-disable-auto-update",
+        ]);
         if opts.headless {
             cmd.args(["--headless=new", "--disable-gpu"]);
         }

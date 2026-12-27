@@ -527,6 +527,9 @@ impl Retriever {
             }
             d
         };
+        if dense.is_some() && self.embedder.as_ref().is_some_and(|e| !e.is_local()) {
+            notes.push("Your question was sent to the embedding service to be compared with the documents.".to_owned());
+        }
         let (mode_used, ranked): (Mode, Vec<(i64, f32)>) = match (&dense, q.mode) {
             (Some(d), Mode::Hybrid) => (Mode::Hybrid, fusion::rrf(&[(&lexical, 1.0), (d, 1.0)])),
             (Some(d), Mode::Dense) => (Mode::Dense, fusion::rrf(&[(d, 1.0)])),

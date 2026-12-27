@@ -128,6 +128,9 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         ..AgentConfig::default()
     };
     eprintln!("model: {}:{}", resolved.provider, resolved.model);
+    if a.private && matches!(a.confirm, Confirm::Off) {
+        eprintln!("warning: --confirm off also switches off the question before passwords and cards are typed.");
+    }
     let mut agent = Agent::new(page, resolved.llm, cfg, guard);
     if a.private {
         agent = agent.with_vault(Arc::new(std::sync::Mutex::new(crate::private::open()?)));

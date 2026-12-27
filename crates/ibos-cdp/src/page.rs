@@ -38,6 +38,8 @@ pub struct Page {
     session: String,
     target: String,
     nav_timeout: Duration,
+    /// What JavaScript dialogs (alert, confirm, prompt) said since the last [`take_dialogs`](Page::take_dialogs).
+    dialogs: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for Page {
@@ -52,10 +54,11 @@ fn fmt_err(method: &str, detail: impl Into<String>) -> CdpError {
 
 impl Page {
     pub(crate) fn new(conn: Arc<Conn>, session: String, target: String) -> Self {
-        Self { conn, session, target, nav_timeout: Duration::from_secs(20) }
+        Self { conn, session, target, nav_timeout: Duration::from_secs(20), dialogs: Arc::default() }
     }
 
     pub(crate) async fn setup(&self, window: (u32, u32)) -> Result<(), CdpError> {
+        self.watch_dialogs();
         for m in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
             self.call(m, json!({})).await?;
         }
@@ -65,6 +68,37 @@ impl Page {
         )
         .await?;
         Ok(())
+    }
+
+    /// Answer JavaScript dialogs by themselves: an unanswered `alert()` freezes the page and every call after it. An alert or a
+    /// "leave this page?" prompt is accepted; a `confirm` or `prompt` is declined (the page asked for a decision that is not the
+    /// agent's to make). What the dialog said is kept for [`take_dialogs`](Self::take_dialogs).
+    fn watch_dialogs(&self) {
+        let mut events = self.conn.subscribe();
+        let (conn, session, log) = (Arc::clone(&self.conn), self.session.clone(), Arc::clone(&self.dialogs));
+        tokio::spawn(async move {
+            loop {
+                let ev = match events.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if ev.method != "Page.javascriptDialogOpening" || ev.session_id.as_deref() != Some(session.as_str()) {
+                    continue;
+                }
+                let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
+                let kind = p["type"].as_str().unwrap_or("alert").to_owned();
+                let accept = matches!(kind.as_str(), "alert" | "beforeunload");
+                let message: String = p["message"].as_str().unwrap_or("").chars().take(200).collect();
+                log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{kind}: {message}"));
+                let _ = conn.call("Page.handleJavaScriptDialog", json!({"accept": accept}), Some(&session)).await;
+            }
+        });
+    }
+
+    /// Dialogs that appeared since the last call, as `kind: message`.
+    pub fn take_dialogs(&self) -> Vec<String> {
+        std::mem::take(&mut *self.dialogs.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
@@ -224,19 +258,73 @@ impl Page {
         Ok(())
     }
 
-    /// Focus the element and type `text` (replacing the current value when `clear`).
+    /// Put `text` into a text field, checkbox-free: the field must be an input or text area that is not disabled, or a
+    /// content-editable element. For ordinary fields the value is set inside the page and the `input` and `change` events fire, so
+    /// no keystroke can land in another element or frame that happens to hold the focus. Anything else is refused with a reason
+    /// (typing "at" a heading used to go into whatever was focused before).
     pub async fn type_text(&self, backend_id: i64, text: &str, clear: bool) -> Result<(), CdpError> {
+        const JS: &str = r"function(text, clear) {
+            const el = this, tag = el.tagName;
+            const notText = ['checkbox','radio','button','submit','reset','file','image','color','range','hidden'];
+            const isInput = tag === 'INPUT' && !notText.includes((el.type || '').toLowerCase());
+            if (!(isInput || tag === 'TEXTAREA' || el.isContentEditable))
+                return 'This element does not take typed text (it is a ' + tag.toLowerCase() + '). Use select for a drop-down, click for a button, checkbox or link.';
+            if (el.disabled || el.readOnly) return 'This field is disabled or read-only.';
+            if (tag === 'INPUT' || tag === 'TEXTAREA') {
+                const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const set = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                el.focus();
+                set.call(el, clear ? text : el.value + text);
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+                return 'ok';
+            }
+            el.focus();
+            if (document.activeElement !== el && !el.contains(document.activeElement)) return 'Could not focus this field.';
+            if (clear) { const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+            document.execCommand('insertText', false, text);
+            return 'ok';
+        }";
+        let verdict = self.call_on(backend_id, JS, json!([{"value": text}, {"value": clear}])).await?;
+        if verdict == "ok" { Ok(()) } else { Err(CdpError::Refused(verdict)) }
+    }
+
+    /// Choose an option of a drop-down by its visible text (or value, or a part of the text) and fire `input` and `change`.
+    /// Returns the text of the option chosen.
+    pub async fn select_option(&self, backend_id: i64, wanted: &str) -> Result<String, CdpError> {
+        const JS: &str = r#"function(want) {
+            const el = this;
+            if (el.tagName !== 'SELECT') return 'This element is not a drop-down.';
+            if (el.disabled) return 'This drop-down is disabled.';
+            const w = want.trim().toLowerCase(), opts = Array.from(el.options);
+            const o = opts.find(o => o.text.trim().toLowerCase() === w) || opts.find(o => o.value.toLowerCase() === w)
+                || opts.find(o => o.text.trim().toLowerCase().includes(w));
+            if (!o) return 'No option matches "' + want + '". Options: ' + opts.map(o => o.text.trim()).slice(0, 12).join(', ');
+            if (o.disabled) return 'That option is disabled.';
+            el.value = o.value;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return 'ok:' + o.text.trim();
+        }"#;
+        let verdict = self.call_on(backend_id, JS, json!([{"value": wanted}])).await?;
+        verdict.strip_prefix("ok:").map(str::to_owned).ok_or(CdpError::Refused(verdict))
+    }
+
+    /// Run a function with the element as `this` and return its string result.
+    async fn call_on(&self, backend_id: i64, function: &str, arguments: Value) -> Result<String, CdpError> {
         let obj = self.call("DOM.resolveNode", json!({"backendNodeId": backend_id})).await?;
         let object_id =
             obj["object"]["objectId"].as_str().ok_or_else(|| fmt_err("DOM.resolveNode", "no objectId"))?.to_owned();
-        let js = if clear {
-            "function(){ this.focus(); if (typeof this.select === 'function') this.select(); }"
-        } else {
-            "function(){ this.focus(); }"
-        };
-        self.call("Runtime.callFunctionOn", json!({"objectId": object_id, "functionDeclaration": js})).await?;
-        self.call("Input.insertText", json!({"text": text})).await?;
-        Ok(())
+        let r = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({"objectId": object_id, "functionDeclaration": function, "arguments": arguments, "returnByValue": true}),
+            )
+            .await?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            return Err(fmt_err("Runtime.callFunctionOn", ex["text"].as_str().unwrap_or("exception")));
+        }
+        Ok(r["result"]["value"].as_str().unwrap_or_default().to_owned())
     }
 
     /// Scroll the page vertically by `dy` CSS pixels.

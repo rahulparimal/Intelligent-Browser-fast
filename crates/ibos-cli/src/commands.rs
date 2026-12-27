@@ -327,6 +327,9 @@ pub(crate) fn label(a: &LabelArgs) -> Result<ExitCode> {
             }
         }
         LabelCommand::Doc { path, label } => {
+            if path.is_dir() {
+                bail!("{} is a folder: use `intelli-rust label folder` to label everything in it", path.display());
+            }
             store.set_doc_label(&abs(path), label.value())?;
             println!("{}: {}", abs(path), label.value().map_or("label removed", Sensitivity::as_str));
         }

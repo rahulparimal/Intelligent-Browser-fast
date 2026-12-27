@@ -6,6 +6,7 @@ Actions:
 {"a":"go","url":"https://..."}            open a URL
 {"a":"click","h":12}                      click element 12
 {"a":"type","h":5,"t":"text"}             type into element 5, replacing its text
+{"a":"select","h":9,"t":"Norway"}          choose an option of a drop-down by its text
 {"a":"scroll","d":"down"}                 scroll "down" or "up"
 {"a":"more","h":40,"q":"text"}             list items hidden behind a [40]<+> marker; q filters them, "skip":N pages
 {"a":"back"}                              go back

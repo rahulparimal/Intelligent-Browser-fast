@@ -466,3 +466,19 @@ fn the_address_shown_to_the_model_drops_tracking_noise() {
     );
     assert!(show(&format!("https://x.example/{}", "a".repeat(400))).chars().count() <= 140);
 }
+
+#[test]
+fn numbers_and_booleans_as_values_do_not_make_the_page_unreadable() {
+    // Chrome reports the value of number, range and date inputs, <progress> and <meter> as JSON numbers
+    let ax = r#"{"nodes":[
+      {"nodeId":"1","role":{"type":"role","value":"RootWebArea"},"name":{"type":"x","value":"T"},"childIds":["2","3","4"],"backendDOMNodeId":1},
+      {"nodeId":"2","role":{"type":"role","value":"spinbutton"},"name":{"type":"x","value":"Quantity"},"value":{"type":"number","value":3},"childIds":[],"backendDOMNodeId":2},
+      {"nodeId":"3","role":{"type":"role","value":"slider"},"name":{"type":"x","value":"Volume"},"value":{"type":"number","value":0.5},"childIds":[],"backendDOMNodeId":3},
+      {"nodeId":"4","role":{"type":"role","value":"textbox"},"name":{"type":"x","value":"Odd"},"value":{"type":"boolean","value":true},"childIds":[],"backendDOMNodeId":4}]}"#;
+    let d = run(ax, None, &DistillOptions::default());
+    let text = render_full(&d.snapshot);
+    assert!(
+        text.contains("Quantity") && text.contains('3') && text.contains("Volume") && text.contains("0.5"),
+        "{text}"
+    );
+}

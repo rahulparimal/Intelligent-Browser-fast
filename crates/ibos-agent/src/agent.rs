@@ -172,14 +172,12 @@ impl Agent {
     /// The system prompt, plus the list of private labels (names and sites only) when a vault is attached.
     fn system_prompt(&self) -> String {
         let mut s = SYSTEM_PROMPT.to_owned();
-        if let Some(v) = &self.vault {
-            let labels = v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).labels();
-            if !labels.is_empty() {
-                s.push_str("\nPrivate values you can type without seeing them: write {{private:label}} as the text of a type action. Only on the listed sites. ");
-                let list: Vec<String> = labels.iter().map(|l| format!("{} ({})", l.label, l.sites.join("/"))).collect();
-                s.push_str(&list.join(", "));
-                s.push('.');
-            }
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|v| !v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).labels().is_empty())
+        {
+            s.push_str("\nPrivate values: when a note under the page lists {{private:label}} names, use one as the text of a type or select action; you never see the value.");
         }
         s
     }
@@ -269,7 +267,22 @@ impl Agent {
             }
             shown.extend(d.snapshot.elems.iter().map(|(h, e)| (h, format!("{} {}", e.role, e.text))));
 
-            let built = ctx.next(StepInputs { task, snapshot: d.snapshot, note: note.take() });
+            // names (never values) of the private entries that may be used on this very page
+            let site_note = self.vault.as_ref().and_then(|v| {
+                let names: Vec<String> = v
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .labels_for(&obs.url)
+                    .iter()
+                    .map(|l| format!("{{{{private:{}}}}}", l.label))
+                    .collect();
+                (!names.is_empty()).then(|| format!("private values you can type here: {}", names.join(", ")))
+            });
+            let note_now = match (site_note, note.take()) {
+                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                (a, b) => a.or(b),
+            };
+            let built = ctx.next(StepInputs { task, snapshot: d.snapshot, note: note_now });
             if built.plan.stop {
                 return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
             }
@@ -359,7 +372,7 @@ impl Agent {
             // Name the target from what was shown; if it was not shown (revealed through `more`, say), look it up in the
             // full page. A handle that exists nowhere stays `None`, and the guard refuses it.
             let element: Option<String> = match &action {
-                Action::Click { h } | Action::Type { h, .. } => {
+                Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. } => {
                     shown.get(h).cloned().or_else(|| Self::lookup_full(&obs, *h, &arena))
                 }
                 _ => None,
@@ -371,7 +384,7 @@ impl Agent {
                     reason
                 }
                 Verdict::Allow { approved } => 'allow: {
-                    let mut prepared = match self.prepare(&action, &obs.url) {
+                    let mut prepared = match self.prepare(&action, &obs.url).await {
                         Ok(p) => p,
                         Err(reason) => {
                             self.guard.audit(n, &json!({"action": log.action, "decision": "denied", "reason": reason}));
@@ -379,17 +392,33 @@ impl Agent {
                         }
                     };
                     let outcome = self.execute(&prepared.action, &obs, &mut note, &arena).await;
-                    if let Action::Type { t, .. } = &mut prepared.action {
+                    if let Action::Type { t, .. } | Action::Select { t, .. } = &mut prepared.action {
                         zeroize::Zeroize::zeroize(t); // the real value is wiped as soon as it has been typed
                     }
                     if outcome.is_ok() && !prepared.labels.is_empty() {
-                        if let Action::Type { h, .. } = &action {
+                        if let Action::Type { h, .. } | Action::Select { h, .. } = &action {
                             private_handles.insert(*h);
                         }
                         used_labels.extend(prepared.labels.iter().cloned());
                     }
-                    self.guard.audit(n, &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome.as_ref().map_or_else(ToString::to_string, Clone::clone)}));
-                    match outcome {
+                    // Whatever the step produced (the page title after a `go`, the list `more` returned, an error that quotes the
+                    // option asked for) passes through redaction before the audit log, the history or the next prompt can see it.
+                    let outcome = outcome.map(|o| self.redact(&o, &used_labels));
+                    if let Some(n) = note.as_mut() {
+                        *n = self.redact(n, &used_labels);
+                    }
+                    let mut dialogs = self.page.take_dialogs();
+                    let dialog_note = if dialogs.is_empty() {
+                        String::new()
+                    } else {
+                        dialogs.truncate(3);
+                        format!(
+                            " (a dialog appeared: {}; alerts are accepted, other dialogs declined)",
+                            dialogs.join(" | ")
+                        )
+                    };
+                    self.guard.audit(n, &json!({"action": log.action, "decision": if approved { "approved" } else { "allowed" }, "outcome": self.redact(&outcome.as_ref().map_or_else(|e| format!("error: {e}"), Clone::clone), &used_labels)}));
+                    match outcome.map(|o| format!("{o}{dialog_note}")) {
                         Ok(o) => o,
                         Err(e) if is_fatal(&e) => {
                             self.push_step(&mut steps, log);
@@ -402,7 +431,7 @@ impl Agent {
                                 false,
                             );
                         }
-                        Err(e) => format!("error: {e}"),
+                        Err(e) => self.redact(&format!("error: {e}"), &used_labels),
                     }
                 }
             };
@@ -427,10 +456,12 @@ impl Agent {
         report(steps, ctx.usage().clone(), &self.guard, StopReason::MaxSteps, "", false)
     }
 
-    /// Turn a `type` action that names private values into one that carries them. Any other action is returned unchanged. The
-    /// error text may name labels and sites, never values.
-    fn prepare(&self, action: &Action, url: &str) -> Result<Prepared, String> {
-        let Action::Type { h, t, clear } = action else {
+    /// Turn a `type` or `select` action that names private values into one that carries them. Any other action is returned
+    /// unchanged. The page's address is read again *now*, not taken from the start of the step: a page that moved to another site
+    /// while the model was thinking must not receive a value approved for the first one. The error text may name labels and
+    /// sites, never values.
+    async fn prepare(&self, action: &Action, url_at_observation: &str) -> Result<Prepared, String> {
+        let (Action::Type { t, .. } | Action::Select { t, .. }) = action else {
             return Ok(Prepared { action: action.clone(), labels: vec![] });
         };
         if !ibos_vault::has_placeholder(t) {
@@ -442,13 +473,17 @@ impl Agent {
                     .into(),
             );
         };
+        let url = match self.page.url().await {
+            Ok(u) if !u.is_empty() => u,
+            _ => url_at_observation.to_owned(),
+        };
         let resolved = vault
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resolve(t, url)
+            .resolve(t, &url)
             .map_err(|e| format!("Blocked by guardrail: {e}."))?;
         if resolved.sensitive {
-            let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
             let reason = format!("types private data ({}) into a form on {host}", resolved.labels.join(", "));
             if !self.guard.ask(&reason) {
                 return Err(format!(
@@ -456,10 +491,20 @@ impl Agent {
                 ));
             }
         }
-        Ok(Prepared {
-            action: Action::Type { h: *h, t: (*resolved.text).clone(), clear: *clear },
-            labels: resolved.labels,
-        })
+        let carried = match action {
+            Action::Select { h, .. } => Action::Select { h: *h, t: (*resolved.text).clone() },
+            Action::Type { h, clear, .. } => Action::Type { h: *h, t: (*resolved.text).clone(), clear: *clear },
+            other => other.clone(),
+        };
+        Ok(Prepared { action: carried, labels: resolved.labels })
+    }
+
+    /// `text` with the private values typed during this run, and every sensitive saved value, replaced by `[private:label]`.
+    fn redact(&self, text: &str, used: &std::collections::HashSet<String>) -> String {
+        match &self.vault {
+            Some(v) => v.lock().unwrap_or_else(std::sync::PoisonError::into_inner).redact_scoped(text, used),
+            None => text.to_owned(),
+        }
     }
 
     /// "role text" of element `h` in the full, uncollapsed page, if it exists.
@@ -528,7 +573,11 @@ impl Agent {
             }
             Action::Type { h, t, clear } => {
                 self.page.type_text(i64::from(*h), t, *clear).await?;
-                Ok(format!("typed {} chars", t.chars().count()))
+                Ok("typed".into()) // not the length: with private data it would tell the model how long the secret is
+            }
+            Action::Select { h, t } => {
+                let chosen = self.page.select_option(i64::from(*h), t).await?;
+                Ok(format!("selected {chosen}"))
             }
             Action::Scroll { d } => {
                 let vh = self.page.viewport().await?.height;

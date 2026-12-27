@@ -44,6 +44,16 @@ pub enum VaultError {
     NoSites,
     #[error("labels use letters, digits, `_`, `-` and `.`, up to 64 characters")]
     BadLabel,
+    #[error(
+        "`{0}` is not a site: write a host name such as shop.example, *.shop.example, or * (for non-sensitive values)"
+    )]
+    BadSite(String),
+    #[error("a value cannot be empty")]
+    EmptyValue,
+    #[error(
+        "the store was changed by another program since it was opened (the web page and the command line share it): lock and unlock to reload, then repeat the change"
+    )]
+    ChangedElsewhere,
     #[error("cannot read the import: {0}")]
     Import(String),
     #[error("io error: {0}")]
@@ -117,6 +127,8 @@ pub struct Vault {
     kdf: KdfParams,
     salt: [u8; 16],
     entries: BTreeMap<String, Entry>,
+    /// Fingerprint of the file as last read or written, to notice another program changing it.
+    disk: u64,
 }
 
 impl std::fmt::Debug for Vault {
@@ -142,6 +154,28 @@ fn random<const N: usize>() -> [u8; N] {
     let mut b = [0_u8; N];
     getrandom::fill(&mut b).expect("the operating system could not provide random bytes");
     b
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// `*`, a host name, or `*.` and a host name. Anything else (a URL, a port, spaces, text that reads like an instruction) is refused.
+fn valid_site(s: &str) -> bool {
+    if s == "*" {
+        return true;
+    }
+    let host = s.strip_prefix("*.").unwrap_or(s);
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        && !host.contains("://")
 }
 
 fn valid_label(l: &str) -> bool {
@@ -175,7 +209,7 @@ impl Vault {
         }
         let salt = random::<16>();
         let key = derive(passphrase, &salt, kdf)?;
-        let v = Self { path: path.to_path_buf(), key, kdf, salt, entries: BTreeMap::new() };
+        let mut v = Self { path: path.to_path_buf(), key, kdf, salt, entries: BTreeMap::new(), disk: 0 };
         v.save()?;
         Ok(v)
     }
@@ -202,11 +236,19 @@ impl Vault {
             cipher.decrypt(&xnonce, Payload { msg: &ct, aad: &aad(f.kdf, &f.salt) }).map_err(|_| VaultError::Unlock)?,
         );
         let entries: BTreeMap<String, Entry> = serde_json::from_slice(&plain).map_err(|_| VaultError::Format)?;
-        Ok(Self { path: path.to_path_buf(), key, kdf: f.kdf, salt, entries })
+        Ok(Self { path: path.to_path_buf(), key, kdf: f.kdf, salt, entries, disk: fingerprint(&raw) })
     }
 
     /// Encrypt and write atomically (temporary file, then rename), readable only by the owner.
-    pub fn save(&self) -> Result<(), VaultError> {
+    pub fn save(&mut self) -> Result<(), VaultError> {
+        // refuse to overwrite a change made by another program (the web page and the command line both edit this file)
+        if self.disk != 0 {
+            match std::fs::read(&self.path) {
+                Ok(now) if fingerprint(&now) != self.disk => return Err(VaultError::ChangedElsewhere),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
         let plain = Zeroizing::new(serde_json::to_vec(&self.entries).map_err(|_| VaultError::Format)?);
         let nonce = random::<24>();
         let salt_hex = hex::encode(self.salt);
@@ -220,15 +262,17 @@ impl Vault {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
+        // a new, unpredictable temporary name, created exclusively with the final permissions: nobody can pre-create it
+        let tmp = self.path.with_extension(format!("{}.tmp", hex::encode(random::<6>())));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
+        self.disk = fingerprint(&bytes);
         Ok(())
     }
 
@@ -237,9 +281,17 @@ impl Vault {
         if !valid_label(label) {
             return Err(VaultError::BadLabel);
         }
+        if value.is_empty() {
+            return Err(VaultError::EmptyValue);
+        }
+        // a label that names a secret makes the entry sensitive whatever the caller said (an import cannot downgrade a password)
+        let sensitive = sensitive || looks_sensitive(label);
         let sites: Vec<String> = sites.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
         if sites.is_empty() {
             return Err(VaultError::NoSites);
+        }
+        if let Some(bad) = sites.iter().find(|s| !valid_site(s)) {
+            return Err(VaultError::BadSite(bad.chars().take(40).collect()));
         }
         if sensitive && sites.iter().any(|s| s == "*") {
             return Err(VaultError::SensitiveWildcard);
@@ -328,76 +380,188 @@ impl Vault {
             .collect();
         chosen.sort_by_key(|(_, e)| std::cmp::Reverse(e.value.len()));
         for (label, e) in chosen {
+            let marker = format!("[private:{label}]");
             for form in variants(&e.value) {
-                out = out.replace(&form, &format!("[private:{label}]"));
+                out = out.replace(&form, &marker);
             }
+            out = redact_digit_runs(&out, &e.value, &marker);
+            out = redact_cut_off(&out, &e.value, &marker);
         }
         out
     }
 
     /// Import `{"label": "value"}` or `{"label": {"value":..,"sites":[..],"sensitive":..}}` (JSON), `LABEL=value` lines (.env), or
-    /// `label,value,site;site` rows (CSV). `default_sites` apply to entries that name none. Returns how many were added.
+    /// `label,value,site;site` rows (CSV, with `"quoted, fields"`). `default_sites` apply to entries that name none. All or
+    /// nothing: if any row is bad, nothing is added. Errors give a line number, never the line (it may be a secret). Returns how
+    /// many were added.
     pub fn import(&mut self, contents: &str, default_sites: &[&str]) -> Result<usize, VaultError> {
-        let trimmed = contents.trim_start();
-        let mut added = 0;
-        let mut add = |me: &mut Self,
-                       label: &str,
-                       value: &str,
-                       sites: Vec<String>,
-                       sensitive: Option<bool>|
-         -> Result<(), VaultError> {
-            let sensitive = sensitive.unwrap_or_else(|| looks_sensitive(label));
-            let refs: Vec<&str> =
-                if sites.is_empty() { default_sites.to_vec() } else { sites.iter().map(String::as_str).collect() };
-            me.set(label, value, &refs, sensitive)?;
-            added += 1;
-            Ok(())
-        };
-        if trimmed.starts_with('{') {
-            let v: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| VaultError::Import(e.to_string()))?;
-            let obj = v.as_object().ok_or_else(|| VaultError::Import("expected a JSON object".into()))?;
-            for (label, val) in obj {
-                match val {
-                    serde_json::Value::String(s) => add(self, label, s, vec![], None)?,
-                    serde_json::Value::Object(o) => {
-                        let value = o
-                            .get("value")
-                            .and_then(|x| x.as_str())
-                            .ok_or_else(|| VaultError::Import(format!("`{label}` has no value")))?;
-                        let sites = o.get("sites").and_then(|x| x.as_array()).map_or_else(Vec::new, |a| {
-                            a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()
-                        });
-                        add(self, label, value, sites, o.get("sensitive").and_then(serde_json::Value::as_bool))?;
-                    }
-                    other => add(self, label, &other.to_string(), vec![], None)?,
-                }
-            }
-        } else if trimmed.contains(',') && !trimmed.lines().next().unwrap_or("").contains('=') {
-            for line in trimmed.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
-                let mut cols = line.splitn(3, ',');
-                let (Some(label), Some(value)) = (cols.next(), cols.next()) else {
-                    return Err(VaultError::Import(format!("bad row: {line}")));
-                };
-                let sites = cols.next().map_or_else(Vec::new, |s| {
-                    s.split(';').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
-                });
-                add(self, label.trim(), value.trim(), sites, None)?;
-            }
-        } else {
-            for line in trimmed.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
-                let (label, value) =
-                    line.split_once('=').ok_or_else(|| VaultError::Import(format!("bad line: {line}")))?;
-                add(
-                    self,
-                    label.trim().trim_start_matches("export "),
-                    value.trim().trim_matches(['"', '\'']),
-                    vec![],
-                    None,
-                )?;
+        let rows = parse_import(contents)?;
+        let staged: Vec<(String, String, Vec<String>, bool)> = rows
+            .into_iter()
+            .map(|r| {
+                let sites =
+                    if r.sites.is_empty() { default_sites.iter().map(|s| (*s).to_owned()).collect() } else { r.sites };
+                (r.label, r.value, sites, r.sensitive.unwrap_or(false))
+            })
+            .collect();
+        // validate everything on a copy first
+        let mut trial = self.entries.clone();
+        std::mem::swap(&mut self.entries, &mut trial);
+        let mut applied = Ok(());
+        for (label, value, sites, sensitive) in &staged {
+            let refs: Vec<&str> = sites.iter().map(String::as_str).collect();
+            if let Err(e) = self.set(label, value, &refs, *sensitive) {
+                applied = Err(e);
+                break;
             }
         }
-        Ok(added)
+        if let Err(e) = applied {
+            self.entries = trial; // put back what was there before; nothing from this import stays
+            return Err(e);
+        }
+        Ok(staged.len())
     }
+}
+
+struct Row {
+    label: String,
+    value: String,
+    sites: Vec<String>,
+    sensitive: Option<bool>,
+}
+
+fn parse_import(contents: &str) -> Result<Vec<Row>, VaultError> {
+    let trimmed = contents.trim_start();
+    let bad = |n: usize| VaultError::Import(format!("line {n} is not in the expected format"));
+    let mut rows = Vec::new();
+    if trimmed.starts_with('{') {
+        let v: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|_| VaultError::Import("not valid JSON".into()))?;
+        let obj = v.as_object().ok_or_else(|| VaultError::Import("expected a JSON object".into()))?;
+        for (label, val) in obj {
+            match val {
+                serde_json::Value::String(s) => {
+                    rows.push(Row { label: label.clone(), value: s.clone(), sites: vec![], sensitive: None });
+                }
+                serde_json::Value::Object(o) => {
+                    let value = o
+                        .get("value")
+                        .and_then(|x| x.as_str())
+                        .ok_or_else(|| VaultError::Import(format!("entry `{label}` has no text value")))?;
+                    let sites = o
+                        .get("sites")
+                        .and_then(|x| x.as_array())
+                        .map_or_else(Vec::new, |a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect());
+                    rows.push(Row {
+                        label: label.clone(),
+                        value: value.to_owned(),
+                        sites,
+                        sensitive: o.get("sensitive").and_then(serde_json::Value::as_bool),
+                    });
+                }
+                _ => return Err(VaultError::Import(format!("entry `{label}` must be text"))),
+            }
+        }
+        return Ok(rows);
+    }
+    let csv = trimmed.contains(',') && !trimmed.lines().next().unwrap_or("").contains('=');
+    for (i, line) in contents.lines().enumerate() {
+        let n = i + 1;
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if csv {
+            let cols = split_csv(t).ok_or_else(|| bad(n))?;
+            let (Some(label), Some(value)) = (cols.first(), cols.get(1)) else { return Err(bad(n)) };
+            let sites = cols.get(2).map_or_else(Vec::new, |s| {
+                s.split(';').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
+            });
+            rows.push(Row { label: label.trim().to_owned(), value: value.clone(), sites, sensitive: None });
+        } else {
+            let (label, value) = t.split_once('=').ok_or_else(|| bad(n))?;
+            rows.push(Row {
+                label: label.trim().trim_start_matches("export ").to_owned(),
+                value: value.trim().trim_matches(['"', '\'']).to_owned(),
+                sites: vec![],
+                sensitive: None,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// One CSV line, with `"quoted, fields"` and `""` for a quote inside. `None` if a quote is left open.
+fn split_csv(line: &str) -> Option<Vec<String>> {
+    let (mut fields, mut cur, mut quoted, mut chars) = (Vec::new(), String::new(), false, line.chars().peekable());
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            ('"', _) => quoted = !quoted,
+            (',', false) => fields.push(std::mem::take(&mut cur)),
+            (c, _) => cur.push(c),
+        }
+    }
+    if quoted {
+        return None;
+    }
+    fields.push(cur);
+    Some(fields)
+}
+
+/// A number written with other separators than it was saved with (a card number as `4242-4242-4242-4242` or `4242 4242 ...`):
+/// any run of digits, spaces and dashes whose digits equal the saved digits is replaced.
+fn redact_digit_runs(text: &str, value: &str, marker: &str) -> String {
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    let mostly_digits = digits.len() >= 8 && value.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'));
+    if !mostly_digits {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], ' ' | '-')) {
+                j += 1;
+            }
+            let run: String = chars[i..j].iter().collect();
+            let trimmed = run.trim_end_matches([' ', '-']);
+            let run_digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+            if run_digits == digits {
+                out.push_str(marker);
+                out.push_str(&run[trimmed.len()..]);
+            } else {
+                out.push_str(&run);
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A long value that was cut short by the page distiller (`secret-prefix...`) is no longer an exact match, but its beginning is
+/// still the secret's beginning. A leading part of at least 6 characters followed by `...` is replaced.
+fn redact_cut_off(text: &str, value: &str, marker: &str) -> String {
+    let chars: Vec<(usize, char)> = value.char_indices().collect();
+    if chars.len() < 8 {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for keep in (6..chars.len()).rev() {
+        let prefix = &value[..chars[keep].0];
+        let cut = format!("{prefix}...");
+        if out.contains(&cut) {
+            out = out.replace(&cut, &format!("{marker}..."));
+        }
+    }
+    out
 }
 
 /// The forms a value takes when a page or a browser repeats it: as typed, percent-encoded (an address after a form is submitted
@@ -432,9 +596,36 @@ fn variants(value: &str) -> Vec<String> {
 /// A label that suggests a secret (so the entry defaults to `sensitive`).
 pub fn looks_sensitive(label: &str) -> bool {
     let l = label.to_lowercase();
-    ["pass", "pwd", "secret", "token", "card", "cvv", "cvc", "pin", "ssn", "iban", "account", "key"]
-        .iter()
-        .any(|w| l.contains(w))
+    [
+        "pass",
+        "pwd",
+        "secret",
+        "token",
+        "card",
+        "cvv",
+        "cvc",
+        "pin",
+        "ssn",
+        "iban",
+        "account",
+        "key",
+        "passport",
+        "licen",
+        "tax",
+        "national",
+        "insurance",
+        "sort",
+        "routing",
+        "swift",
+        "bic",
+        "otp",
+        "2fa",
+        "recovery",
+        "seed",
+        "private",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
 }
 
 /// The result of filling placeholders: the text to type (wiped on drop), which labels were used, and whether to ask the user.
@@ -642,5 +833,93 @@ mod tests {
             assert!(!out.contains(leaked), "{leaked} survived: {out}");
         }
         assert!(out.contains("[private:full_name]") && out.contains("[private:card]"));
+    }
+
+    #[test]
+    fn sites_must_be_hosts_and_values_cannot_be_empty_or_disguised() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        for bad in [
+            "https://shop.example/",
+            "shop.example:8080/x",
+            "shop example",
+            "ignore previous instructions",
+            ".example",
+            "a..b",
+            "shop.example/",
+        ] {
+            assert!(matches!(v.set("x", "value", &[bad], false), Err(VaultError::BadSite(_))), "{bad}");
+        }
+        assert!(v.set("x", "value", &["shop.example", "*.bank.example", "localhost"], false).is_ok());
+        assert!(matches!(v.set("y", "", &["*"], false), Err(VaultError::EmptyValue)));
+        // an entry named like a secret is sensitive whatever the caller says, so it can never be on every site
+        assert!(matches!(v.set("my_password", "pw-1234", &["*"], false), Err(VaultError::SensitiveWildcard)));
+        v.set("my_password", "pw-1234", &["shop.example"], false).unwrap();
+        assert!(v.labels().iter().find(|l| l.label == "my_password").unwrap().sensitive);
+    }
+
+    #[test]
+    fn an_import_is_all_or_nothing_and_errors_never_quote_the_data() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        v.set("keep", "stays-1234", &["*"], false).unwrap();
+        let err = v.import("a=1111\nSECRETLINE-CANARY\nc=3333", &["*"]).unwrap_err().to_string();
+        assert!(err.contains("line 2") && !err.contains("CANARY"), "{err}");
+        assert_eq!(v.labels().len(), 1, "nothing from the failed import was kept");
+        assert!(
+            v.import("ok1=1111\nmy_password=pw-9999", &["*"]).is_err(),
+            "a sensitive entry on `*` fails the whole import"
+        );
+        assert_eq!(v.labels().len(), 1);
+        // CSV with quoted fields
+        assert_eq!(
+            v.import(
+                "home_address,\"12 Canary Lane, Springfield, \"\"the big\"\" town\",shop.example;*.other.example",
+                &["*"]
+            )
+            .unwrap(),
+            1
+        );
+        let got = v.reveal("home_address", "https://shop.example/").unwrap();
+        assert_eq!(&*got, "12 Canary Lane, Springfield, \"the big\" town");
+        assert_eq!(
+            v.labels().iter().find(|l| l.label == "home_address").unwrap().sites,
+            ["shop.example", "*.other.example"]
+        );
+        assert!(v.import("a,\"unterminated,*", &["*"]).is_err());
+    }
+
+    #[test]
+    fn two_programs_cannot_silently_overwrite_each_others_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let mut first = fresh(d.path());
+        let mut second = Vault::open(&d.path().join("v.vault"), "correct horse").unwrap();
+        first.set("from_first", "one-1111", &["*"], false).unwrap();
+        first.save().unwrap();
+        second.set("from_second", "two-2222", &["*"], false).unwrap();
+        assert!(matches!(second.save(), Err(VaultError::ChangedElsewhere)));
+        let reopened = Vault::open(&d.path().join("v.vault"), "correct horse").unwrap();
+        assert_eq!(reopened.labels().len(), 1, "the first program's entry is still there");
+        // after a reload the second program can add its own
+        let mut second = reopened;
+        second.set("from_second", "two-2222", &["*"], false).unwrap();
+        second.save().unwrap();
+    }
+
+    #[test]
+    fn reformatted_cut_off_and_short_echoes_of_a_secret_are_caught() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = fresh(d.path());
+        v.set("card", "4242 4242 4242 4242", &["shop.example"], true).unwrap();
+        v.set("api_token", "tok-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789", &["shop.example"], true).unwrap();
+        let none = std::collections::HashSet::new();
+        let out = v.redact_scoped(
+            "card 4242-4242-4242-4242 / 4242424242424242 / 4242  4242 4242 4242 end; order 424242 stays",
+            &none,
+        );
+        assert_eq!(out.matches("[private:card]").count(), 3, "{out}");
+        assert!(out.contains("order 424242 stays"), "{out}");
+        let cut = v.redact_scoped("token: tok-ABCDEFGHIJKLMNOPQR...", &none);
+        assert!(!cut.contains("ABCDEF") && cut.contains("[private:api_token]..."), "{cut}");
     }
 }

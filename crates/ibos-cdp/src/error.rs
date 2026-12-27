@@ -20,4 +20,7 @@ pub enum CdpError {
     Format { method: String, detail: String },
     #[error("navigation failed: {0}")]
     Navigation(String),
+    /// The page or element cannot do what was asked (not a text field, disabled, no such option). Says why, in words for a model.
+    #[error("{0}")]
+    Refused(String),
 }

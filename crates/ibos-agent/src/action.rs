@@ -24,6 +24,11 @@ pub enum Action {
         #[serde(default = "yes")]
         clear: bool,
     },
+    /// Choose an option of a drop-down (`<select>`) by its visible text.
+    Select {
+        h: u32,
+        t: String,
+    },
     Scroll {
         d: Dir,
     },
@@ -63,6 +68,7 @@ impl Action {
             Self::Go { url } => format!("go {url}"),
             Self::Click { h } => format!("click {h}"),
             Self::Type { h, t, .. } => format!("type {h} [{} chars]", t.chars().count()),
+            Self::Select { h, .. } => format!("select {h}"),
             Self::Scroll { d } => format!("scroll {}", if *d == Dir::Down { "down" } else { "up" }),
             Self::More { h, q, skip, .. } => match q {
                 Some(q) => format!("more {h} q={q:?}"),

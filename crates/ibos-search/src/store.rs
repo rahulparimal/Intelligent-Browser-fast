@@ -354,6 +354,8 @@ impl LiteStore {
         let mut db = self.conn();
         let tx = db.transaction()?;
         tx.execute("DELETE FROM chunks WHERE doc_id=?1", [id])?;
+        // a label belongs to the document, not to its path: a new file at the same path starts unlabelled (confidential)
+        tx.execute("DELETE FROM doc_label WHERE path=(SELECT path FROM docs WHERE id=?1)", [id])?;
         tx.execute("DELETE FROM docs WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -375,7 +377,7 @@ impl LiteStore {
     }
 
     pub fn clear(&self) -> Result<(), SearchError> {
-        self.conn().execute_batch("DELETE FROM chunks; DELETE FROM docs; DELETE FROM meta;")?;
+        self.conn().execute_batch("DELETE FROM chunks; DELETE FROM docs; DELETE FROM meta; DELETE FROM doc_label;")?;
         Ok(())
     }
 

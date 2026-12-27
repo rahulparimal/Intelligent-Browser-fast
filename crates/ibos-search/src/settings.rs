@@ -39,6 +39,8 @@ pub struct Settings {
     /// The user vouches that the model at a loopback endpoint keeps text on this machine, so confidential documents may be sent
     /// to it. Off by default: a server the app did not start can forward elsewhere (some local servers can reach a cloud).
     pub confidential_local_vouched: bool,
+    /// The endpoint the vouch was given for. A different endpoint is not vouched for.
+    pub confidential_vouched_for: String,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             answer_passages: 5,
             llm_timeout_s: 30,
             confidential_local_vouched: false,
+            confidential_vouched_for: String::new(),
         }
     }
 }
@@ -81,6 +84,16 @@ pub fn validate_base_url(url: &str) -> Result<String, SettingsError> {
 }
 
 /// Whether the endpoint is on this computer, so passages do not leave it.
+/// True only for `localhost`, a 127.x.x.x address or `::1` (no `*.localhost` names, no look-alikes).
+pub fn is_loopback(url: &str) -> bool {
+    match Url::parse(url).ok().and_then(|u| u.host().map(|h| h.to_owned())) {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 pub fn is_local_url(url: &str) -> bool {
     Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
         let h = h.trim_matches(|c| c == '[' || c == ']');
@@ -183,7 +196,22 @@ impl SettingsStore {
         if clear_api_key {
             obj.insert("llm_api_key".into(), json!(""));
         }
-        let new = lenient(obj).validated()?;
+        let mut new = lenient(obj).validated()?;
+        // A vouch is for one endpoint on this computer. Pointing the app at another endpoint cancels it; vouching needs a loopback one.
+        let asked_to_vouch = changes.get("confidential_local_vouched").and_then(Value::as_bool).unwrap_or(false);
+        if endpoint_changed || !new.confidential_local_vouched {
+            new.confidential_local_vouched = false;
+            new.confidential_vouched_for.clear();
+        }
+        if asked_to_vouch {
+            if !is_loopback(&new.llm_base_url) {
+                return Err(SettingsError::Invalid(
+                    "Only a model on this computer (localhost or 127.0.0.1) can be vouched for. Save that endpoint first.".into(),
+                ));
+            }
+            new.confidential_local_vouched = true;
+            new.confidential_vouched_for = new.llm_base_url.clone();
+        }
         if new.answers_enabled && (new.llm_base_url.is_empty() || new.llm_model.is_empty()) {
             return Err(SettingsError::Invalid("To enable AI answers, set the endpoint and model first".into()));
         }
@@ -227,6 +255,7 @@ fn lenient(o: &Map<String, Value>) -> Settings {
         answer_passages: int("answer_passages", d.answer_passages),
         llm_timeout_s: int("llm_timeout_s", d.llm_timeout_s),
         confidential_local_vouched: boolean("confidential_local_vouched", d.confidential_local_vouched),
+        confidential_vouched_for: string("confidential_vouched_for"),
     }
 }
 
