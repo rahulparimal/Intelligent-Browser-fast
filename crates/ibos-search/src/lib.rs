@@ -8,6 +8,7 @@
 
 pub mod acl;
 pub mod extract;
+pub mod fuzzy;
 pub mod paths;
 pub mod sandbox;
 pub mod settings;

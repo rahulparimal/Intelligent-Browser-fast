@@ -76,6 +76,6 @@ This is the merged result. Where they disagreed with the draft or with each othe
 | Skills, parallel agents, plugin signing, installers | **Deferred or cut** | The agent is not yet proven; there are no users to share with |
 
 ## Status of this list
-Phase 1 and phase 2 (items 1 to 4 and part of 6, 17, part of 19) are implemented and tested: 251 tests pass including real-browser end-to-end tests, `clippy -D warnings`
+Phase 1 and phase 2 (items 1 to 4 and part of 6, 17, part of 19) are implemented and tested, and the web page now has the same typo-tolerant search as the command line (the typo code moved into `ibos-search`, used by the web page, the command line and `ibos-retrieval`): 253 tests pass including real-browser end-to-end tests, `clippy -D warnings`
 and `cargo deny` are clean. The Word document and deck in this folder were built before phase 1: they describe a fuzzy latency of
 about 30 ms (now about 10 ms) and do not mention the guard fixes. Everything else above is planned, not built.

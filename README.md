@@ -6,7 +6,7 @@ A fast, local browser agent and document search engine in Rust. One 15 MB execut
 - **Hybrid document search**: keyword (BM25) plus vectors, typo tolerance, per-document access control, answer checking.
 - **Local first**: the index is one SQLite file on your machine. Only what you configure (a model endpoint, an embedding endpoint) leaves it.
 
-> **Status: working prototype, tested on Linux.** 251 tests pass. Benchmarks use a scripted model and synthetic documents, so
+> **Status: working prototype, tested on Linux.** 253 tests pass. Benchmarks use a scripted model and synthetic documents, so
 > real-model success, real-embedding quality, and Windows and macOS are **not measured**. See [Honest limits](#honest-limits).
 
 ## What the measurements show
@@ -126,7 +126,7 @@ set `IBOS_PY_REPO` to the Python project and run `python3 bench/agent_bench.py -
 - Agent benchmark uses a scripted model: no real-model success rate or cost yet.
 - No real embedding model was tested; the vector leg with the built-in embedder is weak on long passages. Hybrid did not beat keyword plus fuzzy in the synthetic test.
 - Linux only so far. Windows and macOS are configured in CI but never run.
-- The web UI still uses keyword search only; hybrid is CLI-only for now.
+- The web page and the command line now share typo-tolerant keyword search. Vector and hybrid search are still command-line only.
 - Access control is enforced, not authenticated: pass only principals you have verified.
 - Not ported from Python: the encrypted vault, skills, MCP server, live view, installers.
 - Distillation rules are tuned on synthetic pages; clickable `div`s without an accessibility role are not seen yet.

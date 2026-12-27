@@ -568,3 +568,19 @@ async fn nothing_works_without_the_launch_token() {
     assert_eq!(state.status(), 200);
     f.server.shutdown().await;
 }
+
+// ------------------------------------------------------------------------- typo-tolerant search
+
+#[tokio::test]
+async fn the_page_finds_documents_despite_typos_and_still_hides_restricted_ones() {
+    let f = fixture().await;
+    let (_, out) = f.get("/api/search?q=anual+leev").await;
+    assert_eq!(out["results"][0]["title"], "leave-policy", "{out}");
+    assert!(out["results"][0]["snippet"].as_str().unwrap().contains("<mark>"), "{out}");
+    let leave = f.docs.join("leave-policy.md").to_string_lossy().to_string();
+    f.store.set_acl(&leave, &["hr"]).unwrap();
+    let (_, out) = f.get("/api/search?q=anual+leev").await;
+    let titles: Vec<&str> = out["results"].as_array().unwrap().iter().filter_map(|r| r["title"].as_str()).collect();
+    assert!(!titles.contains(&"leave-policy"), "a typo must not get around the access list: {titles:?}");
+    f.server.shutdown().await;
+}

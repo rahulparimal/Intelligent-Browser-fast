@@ -324,3 +324,49 @@ fn access_lists_filter_search_before_the_limit_and_documents_listing() {
     );
     assert_eq!(store.acl_entries().unwrap().len(), 8);
 }
+
+#[test]
+fn a_misspelled_word_finds_the_document_and_the_index_vocabulary_follows_new_files() {
+    use ibos_search::acl::Access;
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("leave.md"), "Leave policy\n\nStaff receive twenty five days of annual leave each year.")
+        .unwrap();
+    std::fs::write(
+        docs.join("pay.md"),
+        "Executive pay\n\nThe compensation table lists the executive salary and bonus.",
+    )
+    .unwrap();
+    let store = LiteStore::open(Some(&dir.path().join("i.db")), None).unwrap();
+    store.index_path(&docs, IndexOptions::default(), None).unwrap();
+    let anon = Access::anonymous();
+    let titles = |q: &str, fuzzy: bool| {
+        store
+            .search_with(q, Some(5), Some(true), &anon, fuzzy)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.title)
+            .collect::<Vec<_>>()
+    };
+    // typos
+    assert_eq!(titles("anual leev", true), ["leave"]);
+    assert_eq!(titles("anual leev", false), Vec::<String>::new(), "exact mode does not guess");
+    assert_eq!(titles("compensaton tabel", true), ["pay"]);
+    // correctly spelled words are never rewritten: a real word that is also one edit from another stays itself
+    assert_eq!(titles("annual leave", true), ["leave"]);
+    // the highlighted snippet shows the corrected words
+    let hit = &store.search_with("anual", Some(5), Some(true), &anon, true).unwrap()[0];
+    assert!(hit.snippet.contains("<mark>annual</mark>"), "{}", hit.snippet);
+    // a file indexed after the first fuzzy search is covered too (the vocabulary is not stale)
+    std::fs::write(docs.join("fish.md"), "Zebrafish\n\nZebrafish migration patterns in the river delta.").unwrap();
+    store.index_path(&docs, IndexOptions::default(), None).unwrap();
+    assert_eq!(titles("zebrafsh migraton", true), ["fish"]);
+    // a restricted document is not revealed by a typo that only it can satisfy
+    store.set_acl(&docs.join("pay.md").to_string_lossy(), &["hr"]).unwrap();
+    assert_eq!(titles("compensaton tabel", true), Vec::<String>::new());
+    assert_eq!(
+        store.search_with("compensaton tabel", Some(5), Some(true), &Access::new(["hr"]), true).unwrap().len(),
+        1
+    );
+}

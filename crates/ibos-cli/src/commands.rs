@@ -228,7 +228,7 @@ pub(crate) fn search(a: &SearchArgs) -> Result<ExitCode> {
 
 fn search_keyword_only(a: &SearchArgs) -> Result<ExitCode> {
     let access = ibos_search::acl::Access::new(a.principals.iter().cloned());
-    let hits = open_store()?.search_as(&a.query, Some(a.limit), None, &access)?;
+    let hits = open_store()?.search_with(&a.query, Some(a.limit), None, &access, false)?;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
     } else if hits.is_empty() {

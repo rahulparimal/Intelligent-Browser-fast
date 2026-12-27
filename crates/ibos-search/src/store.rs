@@ -105,6 +105,10 @@ pub struct LiteStore {
     settings: SettingsStore,
     /// When set, documents are read in a restricted worker process instead of in this one.
     sandbox: Mutex<Option<crate::sandbox::Sandbox>>,
+    /// The index's words, for typo tolerance, read through a second connection so that `PRAGMA data_version` notices the
+    /// indexer's commits (a connection never sees its own).
+    vocab: crate::fuzzy::VocabCache,
+    reader: Mutex<Connection>,
 }
 
 type Progress<'a> = Option<&'a (dyn Fn(usize, usize) + Sync)>;
@@ -142,7 +146,16 @@ impl LiteStore {
         let db = Connection::open(&path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        let store = Self { path, db: Mutex::new(db), settings, sandbox: Mutex::new(None) };
+        let reader = Connection::open(&path)?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Self {
+            path,
+            db: Mutex::new(db),
+            settings,
+            sandbox: Mutex::new(None),
+            vocab: crate::fuzzy::VocabCache::default(),
+            reader: Mutex::new(reader),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -197,6 +210,7 @@ impl LiteStore {
                 db.execute_batch(&format!("ALTER TABLE docs ADD COLUMN {col} INTEGER DEFAULT 0"))?;
             }
         }
+        db.execute_batch(crate::fuzzy::VOCAB_SCHEMA)?;
         db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
     }
@@ -564,6 +578,19 @@ impl LiteStore {
         group: Option<bool>,
         access: &Access,
     ) -> Result<Vec<Hit>, SearchError> {
+        self.search_with(query, limit, group, access, true)
+    }
+
+    /// The general form. With `fuzzy`, a query word that matches nothing is replaced by the closest words in the index, so a
+    /// typo still finds the document; correctly spelled words are never changed. Without it, only exact words match.
+    pub fn search_with(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        group: Option<bool>,
+        access: &Access,
+        fuzzy: bool,
+    ) -> Result<Vec<Hit>, SearchError> {
         let cfg = self.settings();
         let limit = limit.filter(|l| *l > 0).unwrap_or(usize::try_from(cfg.result_limit).unwrap_or(10)).clamp(1, 50);
         let group = group.unwrap_or(cfg.group_by_document);
@@ -580,8 +607,12 @@ impl LiteStore {
             acl::visible_sql(access.policy, 3, principals.len())
         );
         let mut rows: Vec<(i64, String, String, i64, String, f64)> = Vec::new();
+        let clauses = {
+            let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            self.vocab.clauses(&reader, &terms, fuzzy)
+        };
         for joiner in [" AND ", " OR "] {
-            let m = terms.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(joiner);
+            let m = clauses.join(joiner);
             let mut args: Vec<rusqlite::types::Value> = vec![m.into(), (fetch as i64).into()];
             args.extend(principals.iter().map(|p| rusqlite::types::Value::from(p.clone())));
             let db = self.conn();
