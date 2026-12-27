@@ -650,3 +650,19 @@ simulation wrote removed elements as ranges, which this format cannot do for pla
 lines (inbox 13,766 → 4,618, form fills) gain 60 to 70%. Earlier blocks are byte-identical between two requests of one log
 (tested), the old view plus the delta rebuilds the new view in order (property test), a value shown before its label is used is in no
 block sent afterwards (new canary test over every block and the Anthropic wire body).
+
+### Step 8: wait until the page is quiet
+`Page::wait_quiet(quiet, cap)` replaces "wait for load, then sleep 150 ms": the page is loaded, nothing in the DOM changed for 40 ms
+(a `MutationObserver` installed in every document, the action counts as the latest change), and no document, script, XHR or fetch
+request is open (`Network` events; ids only, never addresses). Capped at 1 s; a navigation during the wait starts it over because the new
+document is not complete. `AgentConfig::settle` is now the quiet period (40 ms) and `settle_cap` the cap (1 s). The browser's request
+filter is unchanged.
+
+| Measure | Before | After | Target |
+|---|---|---|---|
+| `inbox` act phase (click plus wait), p50 | 154.7 ms | **52.5 ms** (p95 66.5, max 68.5) | at most 60 ms |
+| wait inside it, p50 | 151.6 ms | 48.7 ms | |
+
+A page that answers a `fetch` after 300 ms shows the answer in the next prompt (tested; the old wait could not guarantee it); a page
+that changes every 10 ms is waited for until the cap only (tested with a 400 ms cap). Not done: starting the model connection while the
+browser launches (the model clients are built lazily and a warm-up call needs the network).

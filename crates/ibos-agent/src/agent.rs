@@ -38,8 +38,10 @@ pub struct AgentConfig {
     pub token_budget: u64,
     pub max_output_tokens: u32,
     pub distill: DistillOptions,
-    /// Pause after an action for the page to react.
+    /// After an action, wait until the page has been quiet this long (loaded, no change to the DOM, no document, script or fetch
+    /// request open), but at most `settle_cap`.
     pub settle: Duration,
+    pub settle_cap: Duration,
     /// Stop after this many replies in a row that are not valid actions.
     pub max_invalid_replies: u32,
     pub guard: GuardConfig,
@@ -90,7 +92,8 @@ impl Default for AgentConfig {
             token_budget: 200_000,
             max_output_tokens: 2048,
             distill: DistillOptions::default(),
-            settle: Duration::from_millis(150),
+            settle: Duration::from_millis(40),
+            settle_cap: Duration::from_secs(1),
             max_invalid_replies: 3,
             guard: GuardConfig::default(),
             tokenizer: None,
@@ -255,8 +258,7 @@ impl Agent {
 
     async fn settle(&self) {
         let t0 = std::time::Instant::now();
-        let _ = self.page.wait_ready(Duration::from_secs(3)).await;
-        tokio::time::sleep(self.cfg.settle).await;
+        let _ = self.page.wait_quiet(self.cfg.settle, self.cfg.settle_cap).await;
         self.wait_us.fetch_add(micros(t0), std::sync::atomic::Ordering::Relaxed);
     }
 

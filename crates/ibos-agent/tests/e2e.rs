@@ -105,6 +105,16 @@ async fn serve_site() -> (Arc<Site>, String) {
         .route("/banner", get(|| async { Html(r#"<!doctype html><html><head><title>Hello</title></head><body><h1>Hello</h1>
 <p>Signed in as ada.canary@example.test</p><label>Work email <input id="e" type="text"></label>
 <p>Some other text that stays the same on every visit of this page and is long enough to be worth caching.</p></body></html>"#) }))
+        .route("/slow", get(|| async { Html(r#"<!doctype html><html><head><title>Slow</title></head><body><h1>Slow</h1>
+<button onclick="fetch('/slowdata').then(r => r.text()).then(t => { document.getElementById('result').textContent = t; })">Load report</button>
+<p id="result">nothing yet</p></body></html>"#) }))
+        .route("/slowdata", get(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            "report is ready"
+        }))
+        .route("/busy", get(|| async { Html(r#"<!doctype html><html><head><title>Busy</title></head><body><h1>Busy</h1>
+<button>Start</button><p id="n">0</p>
+<script>let i = 0; setInterval(() => { document.getElementById('n').textContent = ++i; }, 10);</script></body></html>"#) }))
         .route("/signup", get(|| async { Html(SIGNUP) }))
         .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.forms.lock().unwrap().push(q);
@@ -1360,4 +1370,47 @@ async fn a_value_shown_before_its_label_is_used_is_in_no_block_sent_afterwards()
     }
     assert_eq!(reqs[2].prompt.blocks.len(), 1, "using a label starts the log again");
     assert!(reqs[2].prompt.tail.contains("[private:work_email]"), "{}", reqs[2].prompt.tail);
+}
+
+#[tokio::test]
+async fn a_page_that_answers_after_300_ms_shows_its_result_in_the_next_prompt() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/slow");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!({"a": "click", "h": handle(req, "btn", "Load report")}).to_string(),
+        _ => {
+            assert!(
+                req.prompt.tail.contains("report is ready"),
+                "the next prompt shows the answer:\n{}",
+                req.prompt.tail
+            );
+            json!({"a": "done", "t": "x", "ok": true}).to_string()
+        }
+    }));
+    // the quiet period is shorter than the answer's delay: only the open request keeps the agent waiting
+    let cfg = AgentConfig { settle: std::time::Duration::from_millis(40), ..cfg() };
+    let r = Agent::new(page, llm, cfg, deny()).run("load it").await;
+    assert!(r.success, "{r:?}");
+}
+
+#[tokio::test]
+async fn a_page_that_never_stops_changing_is_waited_for_only_until_the_cap() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    page.navigate(&format!("{base}/busy")).await.unwrap();
+    let t = std::time::Instant::now();
+    let (waited, quiet) =
+        page.wait_quiet(std::time::Duration::from_millis(40), std::time::Duration::from_millis(400)).await;
+    assert!(
+        !quiet
+            && waited >= std::time::Duration::from_millis(400)
+            && t.elapsed() < std::time::Duration::from_millis(900)
+    );
+    // and a quiet page is quiet after about the quiet period
+    page.navigate(&format!("{base}/")).await.unwrap();
+    let (waited, quiet) =
+        page.wait_quiet(std::time::Duration::from_millis(40), std::time::Duration::from_secs(1)).await;
+    assert!(quiet && waited < std::time::Duration::from_millis(200), "{waited:?}");
 }

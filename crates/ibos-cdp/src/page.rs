@@ -40,6 +40,8 @@ pub struct Page {
     nav_timeout: Duration,
     /// What JavaScript dialogs (alert, confirm, prompt) said since the last [`take_dialogs`](Page::take_dialogs).
     dialogs: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Ids of the document, script, XHR and fetch requests that have started and not finished.
+    open_requests: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl std::fmt::Debug for Page {
@@ -48,20 +50,34 @@ impl std::fmt::Debug for Page {
     }
 }
 
+/// Runs in every document: remembers when anything in it last changed.
+const QUIET_SCRIPT: &str = "(() => { if (window.__ibosQuiet) return; const q = { last: performance.now() }; window.__ibosQuiet = q; new MutationObserver(() => { q.last = performance.now(); }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
+
 fn fmt_err(method: &str, detail: impl Into<String>) -> CdpError {
     CdpError::Format { method: method.to_owned(), detail: detail.into() }
 }
 
 impl Page {
     pub(crate) fn new(conn: Arc<Conn>, session: String, target: String) -> Self {
-        Self { conn, session, target, nav_timeout: Duration::from_secs(20), dialogs: Arc::default() }
+        Self {
+            conn,
+            session,
+            target,
+            nav_timeout: Duration::from_secs(20),
+            dialogs: Arc::default(),
+            open_requests: Arc::default(),
+        }
     }
 
     pub(crate) async fn setup(&self, window: (u32, u32)) -> Result<(), CdpError> {
         self.watch_dialogs();
-        for m in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
+        for m in ["Page.enable", "DOM.enable", "Accessibility.enable", "Network.enable"] {
             self.call(m, json!({})).await?;
         }
+        self.watch_requests();
+        // every document records when its DOM last changed, for `wait_quiet`
+        self.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": QUIET_SCRIPT})).await?;
+        let _ = self.evaluate(QUIET_SCRIPT).await;
         self.call(
             "Emulation.setDeviceMetricsOverride",
             json!({"width": window.0, "height": window.1, "deviceScaleFactor": 1, "mobile": false}),
@@ -94,6 +110,76 @@ impl Page {
                 let _ = conn.call("Page.handleJavaScriptDialog", json!({"accept": accept}), Some(&session)).await;
             }
         });
+    }
+
+    /// Keep the set of requests that are still open. Only status is kept: ids, never addresses or contents.
+    fn watch_requests(&self) {
+        let mut events = self.conn.subscribe();
+        let (session, open) = (self.session.clone(), Arc::clone(&self.open_requests));
+        tokio::spawn(async move {
+            loop {
+                let ev = match events.recv().await {
+                    Ok(ev) => ev,
+                    // events were missed: forget what is open rather than wait for requests that may have ended
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if ev.session_id.as_deref() != Some(session.as_str()) {
+                    continue;
+                }
+                match ev.method.as_str() {
+                    "Network.requestWillBeSent" => {
+                        let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
+                        if let (Some(id), Some("Document" | "Script" | "XHR" | "Fetch")) =
+                            (p["requestId"].as_str(), p["type"].as_str())
+                        {
+                            open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_owned());
+                        }
+                    }
+                    "Network.loadingFinished" | "Network.loadingFailed" => {
+                        let Ok(p) = serde_json::from_str::<Value>(&ev.params) else { continue };
+                        if let Some(id) = p["requestId"].as_str() {
+                            open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Number of document, script and fetch requests that have started and not finished.
+    pub fn open_requests(&self) -> usize {
+        self.open_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// Wait until the page is quiet: loaded, no change to the DOM for `quiet`, and no document, script or fetch request open.
+    /// Gives up after `cap` (a page that never stops changing). A navigation during the wait starts it over on the new page, because
+    /// the new document is not loaded yet. Returns the time waited and whether the page was quiet (`false`: the cap was reached).
+    /// It only reads status; the page's requests stay filtered as before.
+    pub async fn wait_quiet(&self, quiet: Duration, cap: Duration) -> (Duration, bool) {
+        let start = std::time::Instant::now();
+        // the action just ended: count it as the latest change
+        let _ = self.evaluate("window.__ibosQuiet && (window.__ibosQuiet.last = performance.now())").await;
+        let quiet_ms = quiet.as_secs_f64() * 1000.0;
+        loop {
+            let status = self
+                .evaluate("(() => { const q = window.__ibosQuiet; return [document.readyState, q ? performance.now() - q.last : 1e9]; })()")
+                .await;
+            let ok = status.as_ref().is_ok_and(|v| {
+                v[0] == "complete" && v[1].as_f64().is_some_and(|since| since >= quiet_ms) && self.open_requests() == 0
+            });
+            if ok {
+                return (start.elapsed(), true);
+            }
+            if start.elapsed() >= cap {
+                return (start.elapsed(), false);
+            }
+            tokio::time::sleep(Duration::from_millis(8).min(cap.saturating_sub(start.elapsed()))).await;
+        }
     }
 
     /// Dialogs that appeared since the last call, as `kind: message`.
