@@ -241,6 +241,7 @@ mod tests {
     /// Every combination of the flags and three failure counts, against the function as the user wrote it.
     #[test]
     fn precedence_over_all_combinations() {
+        #[allow(clippy::trivially_copy_pass_by_ref)] // the signature of the specification
         fn spec(t: &BrowserTask) -> (&'static str, &'static str) {
             if t.consecutive_failures >= 2 {
                 return ("gpt-6.2-sol", "high");

@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use common::*;
 use ibos_agent::{Agent, AgentConfig, AgentRouting, Guard, GuardConfig};
-use ibos_llm::{Effort, ScriptedLlm};
+use ibos_llm::Effort::{self, High, Low};
+use ibos_llm::ScriptedLlm;
 
 async fn run(
     routing: Option<AgentRouting>,
@@ -46,7 +47,6 @@ async fn two_failures_escalate_to_the_high_route_and_a_success_steps_back_down()
         vec![go("http://blocked.example/a"), go("http://blocked.example/b"), go(&format!("{base}/ok")), done()];
     let (r, llm) = run(Some(AgentRouting::default()), "check the pages", replies, &audit, &base).await;
     assert!(r.success, "{:?}", steps(&r));
-    use Effort::{High, Low};
     assert_eq!(
         calls(&llm),
         vec![
