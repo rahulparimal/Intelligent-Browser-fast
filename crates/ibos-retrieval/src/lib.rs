@@ -213,6 +213,71 @@ fn chunk_hash(text: &str) -> Vec<u8> {
     blake3::hash(text.as_bytes()).as_bytes().to_vec()
 }
 
+/// The ids of the documents that are confidential now (unlabelled counts as confidential).
+fn confidential_doc_ids(db: &Connection) -> Result<HashSet<i64>, RetrievalError> {
+    let mut docs = db.prepare("SELECT id, path FROM docs")?;
+    let all: Vec<(i64, String)> = docs.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let paths: Vec<&str> = all.iter().map(|d| d.1.as_str()).collect();
+    let labels = ibos_search::sensitivity::classify(db, &paths)?;
+    Ok(all
+        .iter()
+        .zip(labels)
+        .filter(|(_, l)| *l == ibos_search::sensitivity::Sensitivity::Confidential)
+        .map(|(d, _)| d.0)
+        .collect())
+}
+
+fn drop_confidential_vectors(db: &Connection) -> Result<usize, RetrievalError> {
+    let mut removed = 0;
+    for d in confidential_doc_ids(db)? {
+        removed += db.execute("DELETE FROM vec_chunks WHERE doc_id=?1", [d])?;
+    }
+    Ok(removed)
+}
+
+/// What [`still_valid`] decided.
+struct Valid {
+    /// Chunk ids that may go on.
+    keep: HashSet<i64>,
+    /// How many were left out because their document is confidential.
+    confidential: usize,
+}
+
+/// Of `(chunk id, doc id, content hash)`, those whose passage still exists in that document with that content and, when the
+/// text goes to a hosted service (`remote`), whose document is not confidential *now*.
+fn still_valid<'a>(
+    db: &Connection,
+    rows: impl Iterator<Item = (i64, i64, &'a [u8])>,
+    remote: bool,
+) -> Result<Valid, RetrievalError> {
+    let mut st = db.prepare_cached(
+        "SELECT d.path, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid=?1 AND c.doc_id=?2",
+    )?;
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for (id, doc, h) in rows {
+        let row: Option<(String, String)> =
+            st.query_row(params![id, doc], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((path, text)) = row
+            && chunk_hash(&text) == h
+        {
+            found.push((id, path));
+        }
+    }
+    let mut keep: HashSet<i64> = found.iter().map(|f| f.0).collect();
+    let mut confidential = 0;
+    if remote {
+        let paths: Vec<&str> = found.iter().map(|f| f.1.as_str()).collect();
+        let labels = ibos_search::sensitivity::classify(db, &paths)?;
+        for ((id, _), l) in found.iter().zip(labels) {
+            if l == ibos_search::sensitivity::Sensitivity::Confidential {
+                keep.remove(id);
+                confidential += 1;
+            }
+        }
+    }
+    Ok(Valid { keep, confidential })
+}
+
 impl Retriever {
     /// Open next to an existing [`LiteStore`] (its database file is shared). `embedder` may be `None` for lexical-only use.
     pub fn open(
@@ -330,17 +395,7 @@ impl Retriever {
             // Confidential passages are only given to an embedder that keeps text on this machine.
             let mut confidential_docs: HashSet<i64> = HashSet::new();
             if !emb.is_local() {
-                let mut docs = db.prepare("SELECT id, path FROM docs")?;
-                let all: Vec<(i64, String)> =
-                    docs.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-                let paths: Vec<&str> = all.iter().map(|d| d.1.as_str()).collect();
-                let labels = ibos_search::sensitivity::classify(&db, &paths)?;
-                confidential_docs = all
-                    .iter()
-                    .zip(labels)
-                    .filter(|(_, l)| *l == ibos_search::sensitivity::Sensitivity::Confidential)
-                    .map(|(d, _)| d.0)
-                    .collect();
+                confidential_docs = confidential_doc_ids(&db)?;
                 // vectors that already exist for a document that is now confidential are dropped
                 for d in &confidential_docs {
                     stats.removed += db.execute("DELETE FROM vec_chunks WHERE doc_id=?1", [d])?;
@@ -413,19 +468,39 @@ impl Retriever {
             };
             let mut fresh: Vec<VecRow> = Vec::new();
             for batch in todo.chunks(BATCH) {
+                // Labels and passages can change while earlier batches are being embedded (a person relabels a document, another
+                // process indexes a new file): look again at every batch, under the lock, just before its text is sent.
+                let batch: Vec<&(i64, i64, String, Vec<u8>)> = {
+                    let db = lock(&self.db);
+                    let ok = still_valid(&db, batch.iter().map(|t| (t.0, t.1, t.3.as_slice())), !emb.is_local())?;
+                    stats.skipped_confidential += ok.confidential;
+                    batch.iter().filter(|t| ok.keep.contains(&t.0)).collect()
+                };
+                if batch.is_empty() {
+                    continue;
+                }
                 let texts: Vec<&str> = batch.iter().map(|t| t.2.as_str()).collect();
                 let vs = emb.embed(&texts)?;
-                for ((id, doc, _, h), mut v) in batch.iter().zip(vs) {
+                for (&(id, doc, _, h), mut v) in batch.iter().zip(vs) {
                     embed::normalise(&mut v);
                     let (scale, q) = vectors::quantise(&v);
                     fresh.push((*id, *doc, h.clone(), f64::from(scale), vectors::i8_to_bytes(&q)));
                 }
             }
-            stats.embedded += fresh.len();
-            stats.reused += copies.len();
             if !fresh.is_empty() || !copies.is_empty() || !upgrade.is_empty() {
                 let db = lock(&self.db);
                 let tx = db.unchecked_transaction()?;
+                // and once more before anything is stored: a passage that changed or became confidential while its batch was
+                // being embedded gets no vector
+                let ok =
+                    still_valid(&tx, copies.iter().chain(&fresh).map(|r| (r.0, r.1, r.2.as_slice())), !emb.is_local())?;
+                stats.skipped_confidential += ok.confidential;
+                let (fresh, copies): (Vec<VecRow>, Vec<VecRow>) = (
+                    fresh.into_iter().filter(|r| ok.keep.contains(&r.0)).collect(),
+                    copies.into_iter().filter(|r| ok.keep.contains(&r.0)).collect(),
+                );
+                stats.embedded += fresh.len();
+                stats.reused += copies.len();
                 {
                     let mut put = tx.prepare_cached(
                         "INSERT OR REPLACE INTO vec_chunks(chunk_id, doc_id, h, scale, v) VALUES(?1,?2,?3,?4,?5)",
@@ -448,6 +523,10 @@ impl Retriever {
         let db = lock(&self.db);
         // vectors of passages that no longer exist; kept until now so that moved passages could be copied
         stats.removed += db.execute("DELETE FROM vec_chunks WHERE chunk_id NOT IN (SELECT rowid FROM chunks)", [])?;
+        // a document that became confidential during the sync keeps no vector made by a hosted service
+        if !emb.is_local() {
+            stats.removed += drop_confidential_vectors(&db)?;
+        }
         let gen_: i64 = Self::meta(&db, "vec_gen").and_then(|s| s.parse().ok()).unwrap_or(0);
         Self::set_meta(&db, "vec_gen", &(gen_ + 1).to_string())?;
         Self::set_meta(&db, "vec_dim", &emb.dim().to_string())?;
@@ -554,17 +633,49 @@ impl Retriever {
         Ok(Vec::new())
     }
 
-    /// The passages with these ids, in one query (ids that no longer exist are absent from the result).
-    fn passages(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, Passage>, RetrievalError> {
+    /// The ids among `ids` whose stored vector is still the vector of that passage: same document, same content hash. Order is kept.
+    fn current_vectors(&self, ids: &[i64]) -> Result<Vec<i64>, RetrievalError> {
+        let db = lock(&self.db);
+        let mut st = db.prepare_cached(
+            "SELECT c.doc_id = v.doc_id, c.text, v.h FROM chunks c JOIN vec_chunks v ON v.chunk_id = c.rowid WHERE c.rowid = ?1",
+        )?;
+        let mut keep = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row: Option<(bool, String, Vec<u8>)> =
+                st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if let Some((same_doc, text, h)) = row {
+                // rows written before the full hash was kept hold its first 8 bytes
+                let now = chunk_hash(&text);
+                if same_doc && (now == h || (h.len() == 8 && now[..8] == h[..])) {
+                    keep.push(*id);
+                }
+            }
+        }
+        Ok(keep)
+    }
+
+    /// The passages with these ids that `principals` may read *now* (the access list is read here, not at the time the index or the
+    /// vectors were built), in one query. Ids that no longer exist, or are hidden from the caller, are absent from the result.
+    fn passages(
+        &self,
+        ids: &[i64],
+        principals: &[String],
+    ) -> Result<std::collections::HashMap<i64, Passage>, RetrievalError> {
         let mut out = std::collections::HashMap::with_capacity(ids.len());
         let db = lock(&self.db);
         // SQLite allows at least 999 variables; candidates are capped far below that
-        for part in ids.chunks(500) {
+        for part in ids.chunks(500.min(900usize.saturating_sub(principals.len()).max(1))) {
             let marks = vec!["?"; part.len()].join(",");
+            let vis = ibos_search::acl::visible_sql(self.policy, part.len() + 1, principals.len());
             let mut st = db.prepare_cached(&format!(
-                "SELECT c.rowid, c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid IN ({marks})"
+                "SELECT c.rowid, c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid IN ({marks}) AND {vis}"
             ))?;
-            let rows = st.query_map(params_from_iter(part.iter()), |r| {
+            let args: Vec<rusqlite::types::Value> = part
+                .iter()
+                .map(|i| rusqlite::types::Value::from(*i))
+                .chain(principals.iter().map(|p| rusqlite::types::Value::from(p.clone())))
+                .collect();
+            let rows = st.query_map(params_from_iter(args), |r| {
                 let id: i64 = r.get(0)?;
                 Ok((
                     id,
@@ -603,7 +714,12 @@ impl Retriever {
         let dense = if q.mode == Mode::Lexical {
             None
         } else {
-            let d = self.dense_candidates(q, &hidden)?;
+            // The vectors held in memory, or even the vector table, can lag behind the passages (a file was indexed again and a new
+            // passage took the row id of a deleted one): keep a candidate only if its vector belongs to this very passage.
+            let d = match self.dense_candidates(q, &hidden)? {
+                Some(ids) => Some(self.current_vectors(&ids)?),
+                None => None,
+            };
             if d.is_none() {
                 notes.push("no vectors available: fell back to keyword search (run `index --embed`)".to_string());
             }
@@ -622,7 +738,7 @@ impl Retriever {
         let mut passages = Vec::new();
         let wanted: Vec<(i64, f32)> = ranked.into_iter().take(q.candidates).collect();
         let ids: Vec<i64> = wanted.iter().map(|w| w.0).collect();
-        let mut found = self.passages(&ids)?;
+        let mut found = self.passages(&ids, &q.principals)?;
         for (id, s) in wanted {
             if let Some(mut p) = found.remove(&id) {
                 p.score = s / top;

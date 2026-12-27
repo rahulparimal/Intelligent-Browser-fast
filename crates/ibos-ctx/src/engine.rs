@@ -114,6 +114,8 @@ struct LogState {
     title: String,
     last_n: u32,
     appended: usize,
+    /// The first block was cut at the observation cap: part of `rows` was never sent, so nothing may be appended to it.
+    cut: bool,
 }
 
 /// A log restarts after this many appended blocks, or when its blocks add up to this many tokens.
@@ -174,7 +176,10 @@ impl ContextEngine {
             observation.push('\n');
             observation.push_str(note);
         }
-        let observation = truncate_to_tokens(&observation, self.cfg.max_observation_tokens, self.tok.as_ref());
+        let full_observation = observation;
+        let observation = truncate_to_tokens(&full_observation, self.cfg.max_observation_tokens, self.tok.as_ref());
+        // a page cut at the cap leaves rows the model never saw: a log built on it could point at them
+        let cut = observation != full_observation;
         let history = self.history.render(
             plan.raw_history_steps,
             plan.include_summary,
@@ -194,7 +199,7 @@ impl ContextEngine {
         let mut was_delta = obs.is_delta();
         if self.cfg.append_log && self.cfg.compact_view && !self.cfg.deltas {
             // the log grows by one block (everything before it is what the model was sent last time), or starts again
-            was_delta = self.append_or_restart(&input, &prompt);
+            was_delta = self.append_or_restart(&input, &prompt, cut);
             if let Some(log) = &self.log {
                 prompt.tail = log.blocks.join("\n");
                 prompt.blocks.clone_from(&log.blocks);
@@ -234,7 +239,7 @@ impl ContextEngine {
 
     /// Decide between appending a block and starting a new log (whose first block is the stateless tail in `prompt`). `true` if a
     /// block was appended.
-    fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt) -> bool {
+    fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt, cut: bool) -> bool {
         let rows = compact_rows(&input.snapshot);
         let snap = &input.snapshot;
         let restart_block = |this: &mut Self, rows: Vec<ViewRow>| {
@@ -251,6 +256,7 @@ impl ContextEngine {
                 title: snap.title.clone(),
                 last_n: this.history.last_n(),
                 appended: 0,
+                cut,
             });
             false
         };
@@ -259,6 +265,8 @@ impl ContextEngine {
             || log.title != snap.title
             || log.prefix != prompt.prefix
             || log.task_block != prompt.task_block
+            || log.cut
+            || cut
             || log.appended >= MAX_APPENDED_BLOCKS
             || log.block_tokens.iter().sum::<usize>() >= MAX_LOG_TOKENS
         {

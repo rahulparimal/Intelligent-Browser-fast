@@ -99,6 +99,7 @@ pub struct CacheStats {
 pub(crate) struct ResultCache {
     inner: Mutex<Inner>,
     budget: Mutex<MemoryBudget>,
+    max_age: Mutex<Duration>,
 }
 
 impl Default for ResultCache {
@@ -107,6 +108,7 @@ impl Default for ResultCache {
             inner: Mutex::new(Inner { version: -1, map: HashMap::new(), bytes: 0, tick: 0, hits: 0, misses: 0 }),
             // private until the host hands over the process-wide budget; pressure only if something else fills it
             budget: Mutex::new(MemoryBudget::new(MAX_BYTES * 2, MAX_BYTES * 2)),
+            max_age: Mutex::new(MAX_AGE),
         }
     }
 }
@@ -142,7 +144,8 @@ impl ResultCache {
         }
         g.tick += 1;
         let tick = g.tick;
-        let fresh = g.map.get_mut(key).filter(|e| e.at.elapsed() < MAX_AGE).map(|e| {
+        let max_age = *self.max_age.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = g.map.get_mut(key).filter(|e| e.at.elapsed() < max_age).map(|e| {
             e.stamp = tick;
             e.hits.clone()
         });
@@ -172,6 +175,13 @@ impl ResultCache {
             // the index moved while this search ran: its answer may already be stale
             return;
         }
+        // entries past their age are dropped now, not only when their own key is asked for again
+        let max_age = *self.max_age.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = g.map.len();
+        g.map.retain(|_, e| e.at.elapsed() < max_age);
+        if g.map.len() != before {
+            g.bytes = g.map.values().map(|e| e.bytes).sum();
+        }
         while g.map.len() >= MAX_ENTRIES || g.bytes + bytes > MAX_BYTES {
             let Some(oldest) = g.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| k.clone()) else { break };
             if let Some(e) = g.map.remove(&oldest) {
@@ -183,5 +193,29 @@ impl ResultCache {
         let stamp = g.tick;
         g.bytes += bytes;
         g.map.insert(key, Entry { hits: hits.to_vec(), stamp, at: Instant::now(), bytes, _paid: paid });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(q: &str, v: i64) -> Key {
+        Key::new(q, 10, false, true, &Settings::default(), &Access::anonymous(), v)
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_when_another_is_added_not_only_when_asked_for_again() {
+        let c = ResultCache::default();
+        assert!(c.get(&key("a", 1)).is_none()); // sets the data version
+        *c.max_age.lock().unwrap() = Duration::from_millis(20);
+        c.put(key("a", 1), &[]);
+        c.put(key("b", 1), &[]);
+        assert_eq!(c.stats().entries, 2);
+        std::thread::sleep(Duration::from_millis(40));
+        c.put(key("c", 1), &[]);
+        let s = c.stats();
+        assert_eq!(s.entries, 1, "the two expired entries are gone from memory");
+        assert_eq!(s.bytes, key("c", 1).bytes());
     }
 }

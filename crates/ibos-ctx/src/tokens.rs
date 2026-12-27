@@ -31,12 +31,57 @@ impl Tokenizer for ApproxTokenizer {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FittedTokenizer;
 
+/// Estimated tokens per character for text outside the Latin script, measured against `o200k_base` and rounded up so the
+/// estimate errs on the high side (a page cap must hold): Han ideographs cost 0.65-0.7 token each, kana, Hangul, Thai, Cyrillic,
+/// Greek, Arabic, Hebrew and Indic letters 0.2-0.4, symbols and emoji 1.5.
+const HAN_RATE: f64 = 1.0;
+const OTHER_SCRIPT_RATE: f64 = 0.45;
+const SYMBOL_RATE: f64 = 1.5;
+/// A run of letters and digits this long is rarely one token piece: it is an identifier, a hash, base64 or a very long word.
+const LONG_RUN: u32 = 12;
+
+fn is_han(c: char) -> bool {
+    matches!(u32::from(c), 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x2_0000..=0x3_134F)
+}
+
+/// Latin letters, with their accents and extensions.
+fn is_latin(c: char) -> bool {
+    let u = u32::from(c);
+    u < 0x250 || (0x1E00..=0x1EFF).contains(&u)
+}
+
 impl Tokenizer for FittedTokenizer {
     fn count(&self, text: &str) -> usize {
         let (mut words, mut alpha, mut digits, mut punct, mut lines) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let mut in_word = false;
+        // text outside the Latin script, and long runs of letters and digits, are costed by length, separately
+        let mut extra = 0.0f64;
+        let (mut run, mut run_digit, mut run_switch, mut prev_upper) = (0u32, false, false, None::<bool>);
+        let close_run = |run: &mut u32, digit: &mut bool, switch: &mut bool, prev: &mut Option<bool>| -> f64 {
+            // mixed digits and letters or mixed case (hashes, base64, identifiers) cost about 0.6 per character, plain
+            // long words about a quarter
+            let cost =
+                if *run >= LONG_RUN { f64::from(*run) * if *digit || *switch { 0.6 } else { 0.25 } } else { 0.0 };
+            (*run, *digit, *switch, *prev) = (0, false, false, None);
+            cost
+        };
         for c in text.chars() {
-            if c.is_alphabetic() {
+            if c.is_ascii_alphanumeric() || (c.is_alphabetic() && is_latin(c)) {
+                run += 1;
+                if c.is_ascii_digit() {
+                    run_digit = true;
+                } else {
+                    let up = c.is_uppercase();
+                    // a capital after a lowercase letter inside a run (camelCase, base64) is a switch; a leading capital is not
+                    if prev_upper == Some(false) && up {
+                        run_switch = true;
+                    }
+                    prev_upper = Some(up);
+                }
+            } else {
+                extra += close_run(&mut run, &mut run_digit, &mut run_switch, &mut prev_upper);
+            }
+            if c.is_alphabetic() && is_latin(c) {
                 alpha += 1;
                 if !in_word {
                     words += 1;
@@ -49,17 +94,31 @@ impl Tokenizer for FittedTokenizer {
                 digits += 1;
             } else if c == '\n' {
                 lines += 1;
-            } else if !c.is_whitespace() && !c.is_alphanumeric() {
-                punct += 1;
+            } else if c.is_ascii() {
+                if !c.is_whitespace() {
+                    punct += 1;
+                }
+            } else if c.is_alphabetic() || c.is_numeric() {
+                extra += if is_han(c) { HAN_RATE } else { OTHER_SCRIPT_RATE };
+            } else if c.is_whitespace() || matches!(u32::from(c), 0x2000..=0x206F) {
+                // general punctuation and spaces cost what ASCII punctuation costs
+                if !c.is_whitespace() {
+                    punct += 1;
+                }
+            } else {
+                extra += SYMBOL_RATE;
             }
         }
+        extra += close_run(&mut run, &mut run_digit, &mut run_switch, &mut prev_upper);
         let est = 1.387 * f64::from(words) - 0.068 * f64::from(alpha)
             + 0.434 * f64::from(digits)
             + 0.779 * f64::from(punct)
             + 1.251 * f64::from(lines);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = est.max(0.0).ceil() as usize;
-        if text.is_empty() { 0 } else { n.max(1) }
+        let n = (est.max(0.0) + extra).ceil() as usize;
+        // never below one token per eight bytes, however the text is made up (ordinary English runs at about 6.8 bytes per token)
+        let floor = text.len().div_ceil(8);
+        if text.is_empty() { 0 } else { n.max(floor).max(1) }
     }
 
     fn name(&self) -> &'static str {
