@@ -671,7 +671,11 @@ impl Agent {
                 };
                 phases.observe_us = micros(t0);
                 let t0 = std::time::Instant::now();
-                let opts = self.distill_options(&self.cfg.distill, &used_labels);
+                let mut opts = self.distill_options(&self.cfg.distill, &used_labels);
+                if self.cfg.append_log && self.cfg.compact_view {
+                    // what the log has shown stays listed when it is scrolled out of the view
+                    opts.known = ctx.known();
+                }
                 let mut dist = match Self::distil(&fresh, &arena, &opts) {
                     Ok(dist) => dist,
                     Err(e) => {
@@ -744,13 +748,15 @@ impl Agent {
                 };
                 let t0 = std::time::Instant::now();
                 // the elements the model may act on: what each is now is what it was when it was shown
-                let actionable: Vec<i64> = dist
-                    .snapshot
-                    .elems
+                // (those on screen first: the cap must not be used up by lines the log only remembers)
+                let acts = |e: &ibos_ctx::Elem| {
+                    !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
+                };
+                let elems = &dist.snapshot.elems;
+                let actionable: Vec<i64> = elems
                     .iter()
-                    .filter(|(_, e)| {
-                        !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
-                    })
+                    .filter(|(_, e)| !e.off && acts(e))
+                    .chain(elems.iter().filter(|(_, e)| e.off && acts(e)))
                     .map(|(h, _)| i64::from(h))
                     .take(MAX_BASELINE)
                     .collect();
@@ -1072,7 +1078,8 @@ impl Agent {
     fn distill_options(&self, base: &DistillOptions, used: &std::collections::HashSet<String>) -> DistillOptions {
         let redact =
             self.redactor_for(Layer::Distiller, used).map(|r| ibos_dom::TextHook(Arc::new(move |s: &str| r.apply(s))));
-        DistillOptions { redact, ..base.clone() }
+        // `known` is only for the page the log describes: lookups and `more` see the page as it is
+        DistillOptions { redact, known: Arc::default(), ..base.clone() }
     }
 
     /// The prepared redaction patterns (see [`Redaction::scoped`]).

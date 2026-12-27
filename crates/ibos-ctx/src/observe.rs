@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// One distilled element: a stable handle (the map key) plus what the model sees.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one element
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Elem {
     pub role: String,
@@ -24,6 +25,9 @@ pub struct Elem {
     /// The element has the keyboard focus. The state is also at the end of `text`; the compact view leaves it out because it moves
     /// with every click and never helps to choose a target. Decided from this flag, never from the words of the text.
     pub focused: bool,
+    /// Outside the viewport, and listed only because the model was shown it earlier in this log (the cumulative page of the prompt
+    /// log). A stateless view never writes it; the redaction, the guard and the identity checks treat it as any other element.
+    pub off: bool,
 }
 
 impl Elem {
@@ -150,7 +154,7 @@ fn header(s: &Snapshot) -> String {
 /// Render the full snapshot.
 pub fn render_full(s: &Snapshot) -> String {
     let mut out = header(s);
-    out.push_str(&render_elems(&s.elems, s.elems.keys()));
+    out.push_str(&render_elems(&s.elems, s.elems.iter().filter(|(_, e)| !e.off).map(|(h, _)| h)));
     if s.more_below > 0 {
         let _ = writeln!(out, "(+{} more below; scroll to see)", s.more_below);
     }
@@ -212,13 +216,38 @@ pub struct ViewRow {
     pub text: String,
 }
 
-/// The lines of the compact view of `s` (without the `page:` header), the closing `more below` line included.
+/// The lines of the compact view of `s` (without the `page:` header), the closing `more below` line included. Elements that are
+/// only listed because the log knows them (`Elem::off`) are not part of it.
 pub fn compact_rows(s: &Snapshot) -> Vec<ViewRow> {
-    let mut rows = rows_of(&s.elems);
+    let mut rows = rows_of(&s.elems, false);
     if s.more_below > 0 {
         rows.push(ViewRow { key: None, text: format!("(+{} more below; scroll to see)", s.more_below) });
     }
     rows
+}
+
+/// The lines of what is on screen, without the closing line: what a log starts from.
+pub fn screen_rows(s: &Snapshot) -> Vec<ViewRow> {
+    rows_of(&s.elems, false)
+}
+
+/// The lines of everything the log knows, on screen or scrolled past, without the closing line: what the model has read, and
+/// what a later block changes.
+pub fn doc_rows(s: &Snapshot) -> Vec<ViewRow> {
+    rows_of(&s.elems, true)
+}
+
+/// The first and the last handle of `rows` that are on screen: the part of the cumulative page the model is looking at.
+pub fn on_screen(s: &Snapshot, rows: &[ViewRow]) -> Option<(u32, u32)> {
+    let on = |r: &&ViewRow| r.key.is_some_and(|k| s.elems.get(&k).is_some_and(|e| !e.off));
+    Some((rows.iter().find(on)?.key?, rows.iter().rev().find(on)?.key?))
+}
+
+/// Do two snapshots show the same page on screen? What is only remembered (`Elem::off`) does not count.
+pub fn same_screen(a: &Snapshot, b: &Snapshot) -> bool {
+    a.url == b.url
+        && a.more_below == b.more_below
+        && a.elems.iter().filter(|(_, e)| !e.off).eq(b.elems.iter().filter(|(_, e)| !e.off))
 }
 
 /// The words that end both `text` and `other` (state flags such as `[checked]` aside), if they are at least 10 characters long and
@@ -258,7 +287,7 @@ const ROLE_WORDS: [&str; 15] = [
 
 /// Plain text that would read as something else in the compact view: a handle and a role (`12 btn Pay`; a number followed by
 /// something else, such as `1200` or `2 items`, is only a number), a heading, an image, a quoted line, the `more below` line, the
-/// `page unchanged` line, or a line that the history, the header or the notes of the prompt are written with (`3. click 7`,
+/// `page unchanged` and `page changed` lines, the `on screen:` line, or a line that the history, the header or the notes of the prompt are written with (`3. click 7`,
 /// `page: ...`, `task: ...`, `private values ...`, `hidden items ...`, `@5..9`).
 fn imitates_the_view(text: &str) -> bool {
     let mut words = text.split_whitespace();
@@ -272,17 +301,21 @@ fn imitates_the_view(text: &str) -> bool {
         || first.starts_with("(+")
         || first.starts_with('@')
         || text.starts_with("page unchanged")
+        || text.starts_with("page changed")
+        || text.starts_with("on screen:")
         || text.starts_with("- ")
 }
 
-fn rows_of(page: &Page) -> Vec<ViewRow> {
-    let elems: Vec<(u32, &Elem)> = page.iter().collect();
+/// `with_off`: also the elements outside the viewport that the log remembers. Without it they are as good as absent: an option
+/// whose drop-down is one of them is a stray.
+fn rows_of(page: &Page, with_off: bool) -> Vec<ViewRow> {
+    let elems: Vec<(u32, &Elem)> = page.iter().filter(|(_, e)| with_off || !e.off).collect();
     let mut rows: Vec<Row<'_>> = Vec::with_capacity(elems.len());
     let mut at = 0;
     while at < elems.len() {
         let (handle, e) = elems[at];
         // an option of the browser's own drop-down whose drop-down is not in the view (it is out of the viewport) is no line
-        if e.role == "option" && e.native && page.get(&e.owner).is_none() {
+        if e.role == "option" && e.native && page.get(&e.owner).is_none_or(|o| o.off && !with_off) {
             at += 1;
             continue;
         }

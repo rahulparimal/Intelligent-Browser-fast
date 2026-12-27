@@ -49,6 +49,10 @@ pub struct DistillOptions {
     pub include_offscreen: bool,
     /// Applied to the address, the title and every piece of text before it is clipped.
     pub redact: Option<TextHook>,
+    /// Handles the model has been shown in the current prompt log. Those outside the viewport are listed too, marked `off`, so that
+    /// the log can keep the lines it already sent. They pass through the same redaction as every other element, and do not count
+    /// against `max_elements`. Empty (the default): the page as it is on screen.
+    pub known: std::sync::Arc<std::collections::HashSet<u32>>,
 }
 
 impl Default for DistillOptions {
@@ -61,6 +65,7 @@ impl Default for DistillOptions {
             max_title_chars: 120,
             include_offscreen: false,
             redact: None,
+            known: std::sync::Arc::default(),
         }
     }
 }
@@ -92,6 +97,7 @@ enum Kind {
     Image,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts about one candidate
 #[derive(Debug)]
 struct Cand {
     backend: i64,
@@ -105,6 +111,8 @@ struct Cand {
     native: bool,
     /// The element has the keyboard focus.
     focused: bool,
+    /// A collapse marker that is outside the view, kept because the log knows it.
+    hidden: bool,
     /// An option: the backend id of the drop-down or list it belongs to.
     owner: u32,
     /// Plain text that was cut at the limit: it gets a handle, for `more`.
@@ -113,7 +121,19 @@ struct Cand {
 
 impl Cand {
     fn new(backend: i64, role: String, text: String, rect: Option<Rect>, block: u32) -> Self {
-        Self { backend, role, text, rect, block, target: 0, native: false, focused: false, owner: 0, clipped: false }
+        Self {
+            backend,
+            role,
+            text,
+            rect,
+            block,
+            target: 0,
+            native: false,
+            focused: false,
+            hidden: false,
+            owner: 0,
+            clipped: false,
+        }
     }
 }
 
@@ -357,14 +377,13 @@ pub fn distill(
                 Frame::Marker { backend, items, visible } => {
                     flush(&mut run, &mut cands);
                     stats.collapsed_items += items;
-                    if visible {
-                        cands.push(Cand::new(
-                            backend,
-                            "+".into(),
-                            format!("{items} more similar items omitted"),
-                            None,
-                            block,
-                        ));
+                    // out of the view, a marker the log was shown stays (the model may ask `more` for it)
+                    let known = !visible && u32::try_from(backend).is_ok_and(|h| opts.known.contains(&h));
+                    if visible || known {
+                        let mut cand =
+                            Cand::new(backend, "+".into(), format!("{items} more similar items omitted"), None, block);
+                        cand.hidden = known;
+                        cands.push(cand);
                     }
                 }
                 Frame::Visit { node: i, suppress_text } => {
@@ -554,19 +573,29 @@ pub fn distill(
         }
     }
 
-    // visibility, then the element cap
-    let mut kept: Vec<&Cand> = Vec::new();
+    // visibility, then the element cap (which counts what is on screen: what the log remembers comes on top)
+    let mut kept: Vec<(&Cand, bool)> = Vec::new();
+    let mut on_screen = 0;
     for c in &cands {
-        match c.rect.filter(|_| !opts.include_offscreen) {
+        let rect = c.rect.filter(|_| !opts.include_offscreen);
+        let outside = c.hidden || rect.is_some_and(|r| !in_view(&r, viewport) && (r.w > 0.0 || r.h > 0.0));
+        if outside && u32::try_from(c.backend).is_ok_and(|h| opts.known.contains(&h)) {
+            kept.push((c, true));
+        }
+        match rect {
+            _ if c.hidden => {}
             Some(r) if r.y + r.h <= 0.0 => stats.above_viewport += 1,
             Some(r) if r.y >= viewport.1 => stats.below_viewport += 1,
             Some(r) if r.x + r.w <= 0.0 || r.x >= viewport.0 || (r.w <= 0.0 && r.h <= 0.0) => {}
-            _ => kept.push(c),
+            _ => {
+                on_screen += 1;
+                if on_screen <= opts.max_elements {
+                    kept.push((c, false));
+                } else {
+                    stats.below_viewport += 1;
+                }
+            }
         }
-    }
-    if kept.len() > opts.max_elements {
-        stats.below_viewport += kept.len() - opts.max_elements;
-        kept.truncate(opts.max_elements);
     }
     let mut snapshot = Snapshot {
         url: display_url(&TextHook::apply(opts.redact.as_ref(), url)),
@@ -574,7 +603,7 @@ pub fn distill(
         more_below: 0,
         ..Snapshot::default()
     };
-    for c in kept {
+    for (c, off) in kept {
         if let Ok(h) = u32::try_from(c.backend)
             && !snapshot.elems.contains_key(&h)
         {
@@ -589,6 +618,7 @@ pub fn distill(
                     native: c.native,
                     owner: c.owner,
                     focused: c.focused,
+                    off,
                 },
             );
         }

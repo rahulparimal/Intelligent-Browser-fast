@@ -300,6 +300,63 @@ fn viewport_counts_offscreen_content_instead_of_listing_it() {
 }
 
 #[test]
+fn what_the_log_knows_is_listed_off_screen_and_does_not_count_against_the_cap() {
+    let tree = [
+        root(&[1, 2, 3, 4, 5]),
+        n(1, "button", "Above", &[]),
+        n(2, "button", "Visible", &[]),
+        n(3, "button", "Below", &[]),
+        n(4, "button", "Aside", &[]),
+        n(5, "button", "Hidden", &[]),
+    ];
+    let layout = dom(
+        &[
+            (1, 0.0, 100.0, 80.0, 20.0),
+            (2, 0.0, 1100.0, 80.0, 20.0),
+            (3, 0.0, 2500.0, 80.0, 20.0),
+            (4, 5000.0, 1100.0, 80.0, 20.0),
+            (5, 0.0, 1150.0, 0.0, 0.0),
+        ],
+        1000.0,
+    );
+    // the log knows Above, Below and the zero-size one, not Aside
+    let known = std::sync::Arc::new([101u32, 103, 105].into_iter().collect());
+    let opts = DistillOptions { known, max_elements: 1, ..DistillOptions::default() };
+    let d = run(&ax(&tree), Some(&layout), &opts);
+    let e: Vec<(u32, bool)> = d.snapshot.elems.iter().map(|(h, e)| (h, e.off)).collect();
+    // the cap of one element is for what is on screen; a zero-size element is as good as absent, known or not
+    assert_eq!(e, [(101, true), (102, false), (103, true)], "{e:?}");
+    // they are still counted as above and below the viewport, and a stateless view of the same page is the usual one
+    assert_eq!((d.stats.above_viewport, d.stats.below_viewport, d.snapshot.more_below), (1, 1, 1));
+    assert_eq!(
+        render_full(&d.snapshot),
+        render_full(&run(&ax(&tree), Some(&layout), &DistillOptions::default()).snapshot)
+    );
+}
+
+#[test]
+fn a_collapse_marker_the_log_was_shown_stays_when_it_scrolls_out_of_view() {
+    let mut tree = vec![root(&[1]), n(1, "list", "", &(2..42).collect::<Vec<_>>())];
+    let mut rects = Vec::new();
+    for i in 0..40 {
+        let id = 2 + i;
+        tree.push(n(id, "listitem", "", &[100 + id]));
+        tree.push(n(100 + id, "link", &format!("Item {i}"), &[]));
+        rects.push((100 + id, 0.0, f64::from(i as u32) * 40.0, 200.0, 20.0));
+    }
+    let top = run(&ax(&tree), Some(&dom(&rects, 0.0)), &DistillOptions::default());
+    let marker: u32 =
+        top.snapshot.elems.iter().find(|(_, e)| e.role == "+").map(|(h, _)| h).expect("a marker at the top");
+    // scrolled well past the collapsed rows: no marker, unless the log was shown it
+    let far = run(&ax(&tree), Some(&dom(&rects, 5000.0)), &DistillOptions::default());
+    assert!(!far.snapshot.elems.iter().any(|(_, e)| e.role == "+"));
+    let known = std::sync::Arc::new([marker].into_iter().collect());
+    let far = run(&ax(&tree), Some(&dom(&rects, 5000.0)), &DistillOptions { known, ..DistillOptions::default() });
+    let kept = far.snapshot.elems.get(&marker).expect("the known marker stays");
+    assert!(kept.off && kept.role == "+", "{kept:?}");
+}
+
+#[test]
 fn elements_without_layout_are_kept_when_layout_exists_for_others() {
     let tree = [root(&[1, 2]), n(1, "button", "Has layout", &[]), n(2, "button", "No layout", &[])];
     let layout = dom(&[(1, 0.0, 10.0, 50.0, 20.0)], 0.0);

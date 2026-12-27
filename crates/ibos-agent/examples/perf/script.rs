@@ -78,10 +78,14 @@ fn current_lines(tail: &str) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut at = At::Skip;
     let mut seen_page = false;
+    let mut screen: Option<(String, String)> = None;
     for l in tail.lines() {
         if l.starts_with("page: ") {
             rows.clear();
-            (seen_page, at) = (true, At::Page);
+            (seen_page, at, screen) = (true, At::Page, None);
+        } else if let Some(r) = l.strip_prefix("on screen: ").filter(|_| seen_page) {
+            screen = r.split(' ').next().and_then(|r| r.split_once("..")).map(|(a, b)| (a.to_owned(), b.to_owned()));
+            at = At::Skip;
         } else if !seen_page {
         } else if outcome(l) || l.starts_with("page changed") || l.starts_with("page unchanged") {
             at = At::Skip;
@@ -102,6 +106,15 @@ fn current_lines(tail: &str) -> Vec<String> {
                 At::Skip => {}
             }
         }
+    }
+    if let Some((a, b)) = screen {
+        // the model reads what is on screen, not the lines it has scrolled past
+        let at = |h: &str| {
+            rows.iter()
+                .position(|r| key(r).is_some_and(|k| k.to_string() == h))
+                .unwrap_or_else(|| panic!("missing screen anchor {h}"))
+        };
+        return rows[at(&a)..=at(&b)].to_vec();
     }
     if seen_page { rows } else { tail.lines().map(str::to_owned).collect() }
 }

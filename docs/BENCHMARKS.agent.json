@@ -34,7 +34,7 @@
     },
     "rustdoc": {
       "calls": 6,
-      "input_tokens": 4780
+      "input_tokens": 4775
     },
     "shop": {
       "calls": 10,
@@ -43,6 +43,6 @@
   },
   "total": {
     "calls": 59,
-    "input_tokens": 70521
+    "input_tokens": 70516
   }
 }

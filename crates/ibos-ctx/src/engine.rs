@@ -6,7 +6,9 @@ use crate::artifact::ArtifactStore;
 use crate::governor::{Governor, Level, Plan};
 use crate::history::{History, StepRecord};
 use crate::log::{CacheTerms, append_is_cheaper, diff};
-use crate::observe::{Observation, Snapshot, ViewRow, compact_rows, observe, render_compact, render_full};
+use crate::observe::{
+    Observation, Snapshot, ViewRow, doc_rows, observe, on_screen, render_compact, render_full, same_screen, screen_rows,
+};
 use crate::prompt::{CachePlan, Parts, Prompt, assemble};
 use crate::tokens::{Tokenizer, truncate_to_tokens};
 use crate::usage::{Usage, UsageLedger};
@@ -100,6 +102,9 @@ pub struct ContextEngine {
     usage: UsageLedger,
     artifacts: ArtifactStore,
     log: Option<LogState>,
+    /// The handles of everything the current log has shown the model (on screen or since scrolled past). They are listed again, as
+    /// `off`, when they are outside the viewport. Handles only: no text is kept here.
+    known: Arc<std::collections::HashSet<u32>>,
     restart_log: bool,
 }
 
@@ -116,6 +121,17 @@ struct LogState {
     appended: usize,
     /// The first block was cut at the observation cap: part of `rows` was never sent, so nothing may be appended to it.
     cut: bool,
+    /// The first and last handle on screen and how much lies below, as the model was last told.
+    screen: Screen,
+    /// The first block that is appended explains the notation; later ones only use it.
+    explained: bool,
+}
+
+/// Where the viewport is on the cumulative page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Screen {
+    range: Option<(u32, u32)>,
+    below: u32,
 }
 
 /// A log restarts after this many appended blocks, or when its blocks add up to this many tokens.
@@ -146,8 +162,14 @@ impl ContextEngine {
             usage: UsageLedger::default(),
             artifacts: ArtifactStore::new(),
             log: None,
+            known: Arc::default(),
             restart_log: false,
         }
+    }
+
+    /// Everything the model has been shown in the current log. The distiller lists these when they are outside the viewport.
+    pub fn known(&self) -> Arc<std::collections::HashSet<u32>> {
+        Arc::clone(&self.known)
     }
 
     /// Build the prompt for the next model call. The snapshot becomes the baseline for the next delta.
@@ -161,11 +183,7 @@ impl ContextEngine {
                 observe(self.prev.as_ref(), &input.snapshot)
             }
         } else {
-            let unchanged = self.prev.as_ref().is_some_and(|p| {
-                p.url == input.snapshot.url
-                    && p.elems == input.snapshot.elems
-                    && p.more_below == input.snapshot.more_below
-            });
+            let unchanged = self.prev.as_ref().is_some_and(|p| same_screen(p, &input.snapshot));
             let full =
                 if self.cfg.compact_view { render_compact(&input.snapshot) } else { render_full(&input.snapshot) };
             Observation::Full(if unchanged { format!("page unchanged since your last action\n{full}") } else { full })
@@ -239,11 +257,18 @@ impl ContextEngine {
 
     /// Decide between appending a block and starting a new log (whose first block is the stateless tail in `prompt`). `true` if a
     /// block was appended.
+    ///
+    /// The log describes a cumulative page: every line shown since the log started that is still in the document, in document
+    /// order, whether it is on screen or not. Scrolling adds lines and says where the viewport is; it removes none.
     fn append_or_restart(&mut self, input: &StepInputs<'_>, prompt: &Prompt, cut: bool) -> bool {
-        let rows = compact_rows(&input.snapshot);
         let snap = &input.snapshot;
-        let restart_block = |this: &mut Self, rows: Vec<ViewRow>| {
+        let rows = doc_rows(snap);
+        let screen = Screen { range: on_screen(snap, &rows), below: snap.more_below };
+        let restart_block = |this: &mut Self| {
             this.restart_log = false;
+            // a new log starts from what is on screen
+            let rows = screen_rows(snap);
+            this.known = Arc::new(snap.elems.iter().filter(|(_, e)| !e.off).map(|(h, _)| h).collect());
             let block = prompt.tail.clone();
             let tokens = this.tok.count(&block);
             this.log = Some(LogState {
@@ -257,10 +282,12 @@ impl ContextEngine {
                 last_n: this.history.last_n(),
                 appended: 0,
                 cut,
+                screen,
+                explained: false,
             });
             false
         };
-        let Some(log) = self.log.as_ref().filter(|_| !self.restart_log) else { return restart_block(self, rows) };
+        let Some(log) = self.log.as_ref().filter(|_| !self.restart_log) else { return restart_block(self) };
         if log.url != snap.url
             || log.title != snap.title
             || log.prefix != prompt.prefix
@@ -270,23 +297,31 @@ impl ContextEngine {
             || log.appended >= MAX_APPENDED_BLOCKS
             || log.block_tokens.iter().sum::<usize>() >= MAX_LOG_TOKENS
         {
-            return restart_block(self, rows);
+            return restart_block(self);
         }
-        let Some(delta) = diff(&log.rows, &rows) else { return restart_block(self, rows) };
+        let Some(delta) = diff(&log.rows, &rows) else { return restart_block(self) };
         let mut block = self.history.lines_after(log.last_n).join("\n");
         if !block.is_empty() {
             block.push('\n');
         }
-        if delta.is_empty() {
+        let moved = screen != log.screen;
+        if delta.is_empty() && !moved {
             block.push_str("page unchanged since your last action");
         } else {
-            // the first block of a log explains the notation; later blocks only use it
-            block.push_str(if log.appended == 0 {
-                "page changed (@A..B: the lines between handle A and handle B are now:)\n"
-            } else {
+            // the first block that changes the page explains the notation; later blocks only use it
+            block.push_str(if log.explained {
                 "page changed\n"
+            } else {
+                "page changed (@A..B: the lines between handle A and handle B are now these; lines scrolled off stay valid; on screen: the handles in view)\n"
             });
             block.push_str(&delta.render());
+            if moved {
+                use std::fmt::Write as _;
+                if let Some((a, b)) = screen.range {
+                    let _ = write!(block, "on screen: {a}..{b}");
+                }
+                let _ = write!(block, " (+{} more below)", screen.below);
+            }
         }
         let block = block.trim_end().to_owned();
         let note = input.note.as_deref().filter(|n| !n.is_empty());
@@ -298,13 +333,16 @@ impl ContextEngine {
             (self.tok.count(&log.prefix) + self.tok.count(&log.task_block), log.block_tokens.iter().sum::<usize>());
         let (delta_tokens, full_tokens) = (self.tok.count(&block), self.tok.count(&prompt.tail));
         if !append_is_cheaper(&self.cfg.cache, fixed, logged, delta_tokens, full_tokens) {
-            return restart_block(self, rows);
+            return restart_block(self);
         }
         let last_n = self.history.last_n();
         if let Some(log) = self.log.as_mut() {
+            log.explained |= !delta.is_empty() || moved;
             log.block_tokens.push(delta_tokens);
             log.blocks.push(block);
             log.rows = rows;
+            log.screen = screen;
+            self.known = Arc::new(snap.elems.keys().collect());
             log.appended += 1;
             log.last_n = last_n;
         }
@@ -315,6 +353,9 @@ impl ContextEngine {
     /// from them. The next prompt is built from the rewritten lines.
     pub fn redact_history(&mut self, f: &dyn Fn(&str) -> String) {
         self.history.map_text(f);
+        // the page of the log was written before the value was used: drop it, and what it remembered, now
+        self.log = None;
+        self.known = Arc::default();
         self.restart_log = true;
     }
 
@@ -586,6 +627,86 @@ mod tests {
             "{}",
             b.prompt.blocks[1]
         );
+    }
+
+    /// `total` links; those from `lo` to `hi` are on screen, the others are listed (as `off`) only if the log knows them.
+    fn scrolled(known: &std::collections::HashSet<u32>, total: u32, lo: u32, hi: u32) -> Snapshot {
+        let mut s = Snapshot { url: "u".into(), title: "T".into(), more_below: total - hi, ..Snapshot::default() };
+        for i in 1..=total {
+            let on = (lo..=hi).contains(&i);
+            if on || known.contains(&i) {
+                let mut e = Elem::new("a", format!("link number {i} to some destination page"));
+                e.off = !on;
+                s.elems.insert(i, e);
+            }
+        }
+        s
+    }
+
+    fn scroll(e: &mut ContextEngine, n: u32, lo: u32, hi: u32) -> Built {
+        let page = scrolled(&e.known(), 60, lo, hi);
+        step(e, n, page)
+    }
+
+    #[test]
+    fn scrolling_adds_lines_and_says_where_the_viewport_is_without_writing_a_line_twice() {
+        let mut e = log_engine(CLAUDE);
+        let a = scroll(&mut e, 1, 1, 30);
+        assert!(e.known().contains(&1) && !e.known().contains(&31));
+        let b = scroll(&mut e, 2, 16, 45);
+        let (blk, known) = (&b.prompt.blocks[1], e.known());
+        assert_eq!(b.prompt.blocks.len(), 2, "appended: {blk}");
+        assert!(blk.contains("link number 31 ") && blk.contains("link number 45 "), "{blk}");
+        assert!(!blk.contains("link number 20 "), "a line the model has is not written again: {blk}");
+        assert!(blk.contains("on screen: 16..45 (+15 more below)"), "{blk}");
+        assert!((1..=45).all(|h| known.contains(&h)), "the log remembers all it has shown");
+        // back to the top: every line is known, so only the viewport moves
+        let c = scroll(&mut e, 3, 1, 30);
+        let blk = &c.prompt.blocks[2];
+        assert!(!blk.contains("link number"), "{blk}");
+        assert!(blk.contains("on screen: 1..30 (+30 more below)"), "{blk}");
+        assert_eq!(c.prompt.blocks[..2], b.prompt.blocks[..], "earlier blocks never change");
+        // the stateless tail of the same page has no remembered line
+        assert_eq!(a.prompt.blocks[0].matches("link number").count(), 30);
+    }
+
+    #[test]
+    fn what_is_only_remembered_is_not_in_a_stateless_view_and_does_not_change_it() {
+        let known: std::collections::HashSet<u32> = (1..=60).collect();
+        let (with, without) =
+            (scrolled(&known, 60, 31, 50), scrolled(&std::collections::HashSet::default(), 60, 31, 50));
+        assert_eq!(render_compact(&with), render_compact(&without));
+        assert_eq!(render_full(&with), render_full(&without));
+        assert!(same_screen(&with, &without));
+        // and with no discount the prompts are the stateless ones, whatever the snapshot remembers
+        let mut log = log_engine(CacheTerms::NONE);
+        let mut plain = ContextEngine::new(
+            ContextConfig {
+                system: "SYSTEM ".repeat(200),
+                token_budget: 1_000_000,
+                compact_view: true,
+                ..ContextConfig::default()
+            },
+            Arc::new(ApproxTokenizer),
+        );
+        for (n, (lo, hi)) in [(1, 30), (16, 45), (1, 30), (31, 60)].into_iter().enumerate() {
+            let n = n as u32 + 1;
+            let a = step(&mut log, n, scrolled(&known, 60, lo, hi));
+            let b = step(&mut plain, n, scrolled(&std::collections::HashSet::default(), 60, lo, hi));
+            assert_eq!(a.prompt.tail, b.prompt.tail, "step {n}");
+            assert_eq!(a.prompt.blocks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_page_redacted_after_it_was_shown_is_dropped_with_what_the_log_remembers() {
+        let mut e = log_engine(CLAUDE);
+        scroll(&mut e, 1, 1, 30);
+        assert!(!e.known().is_empty());
+        e.redact_history(&|t| t.to_owned());
+        assert!(e.known().is_empty(), "nothing is remembered across a value that became private");
+        let b = scroll(&mut e, 2, 1, 30);
+        assert_eq!(b.prompt.blocks.len(), 1, "a new log");
     }
 
     #[test]
