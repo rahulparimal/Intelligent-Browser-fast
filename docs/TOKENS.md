@@ -17,7 +17,7 @@ the ones that were not.
 | Measure | Measured effect |
 |---|---|
 | **Distil the page, never send HTML.** The accessibility tree plus layout becomes numbered, one-line elements | Sample pages: 18 KB to 678 KB of raw page data became **58 to 702 tokens** (login 58, form 123, products 246, table 163, article 702, menu 152; chars/4 estimate). Distilling takes 0.1 to 2.4 ms |
-| **Collapse repeats.** A product grid or table shows its first six rows and a marker; the `more` action fetches the rest, filtered by text if wanted | Products page: 114 items became one marker line. Without it the page would be about 5 times larger |
+| **Collapse repeats.** A product grid or table shows its first six rows and a marker; the `more` action fetches the rest, filtered by text if wanted | Products page: **246 tokens collapsed, 2,475 tokens with every item listed (`distill --full`)**: 10 times less, and `more` fetches any rows wanted |
 | **Count what is off screen instead of listing it** | "(+10 more below; scroll to see)" is one line |
 | **Several actions in one reply.** A model may answer with an array of up to 6 actions (type, type, type, click). The agent still checks and logs each one, and stops the batch after a click, a refusal or an error | A 5-field form: **8 calls and 3,033 prompt tokens one at a time, 3 calls and 1,169 batched (61% fewer)**. Needs a model that actually returns valid batches: not measured with a real model |
 | **Bounded history** | Prompt size stops growing with the number of steps |
