@@ -117,7 +117,7 @@ fn ticked(then: &str, now: &str, unit: Option<&str>, elapsed: Duration) -> bool 
     if ua != ub {
         return false;
     }
-    let unit = if ua.is_empty() { unit.map(trim).unwrap_or_default() } else { ua };
+    let unit = if ua.is_empty() { unit.map_or_default(trim) } else { ua };
     match unit.as_str() {
         "s" | "sec" | "secs" | "second" | "seconds" => a.abs_diff(b) <= most,
         "m" | "min" | "mins" | "minute" | "minutes" | "h" | "hr" | "hrs" | "hour" | "hours" | "d" | "day" | "days" => {
