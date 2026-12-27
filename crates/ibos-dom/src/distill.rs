@@ -75,6 +75,7 @@ struct Cand {
     role: String,
     text: String,
     rect: Option<Rect>,
+    block: u32,
 }
 
 enum Frame {
@@ -270,21 +271,25 @@ pub fn distill(
 
     // emission, depth-first on an explicit stack (a page can be arbitrarily deep)
     let mut cands: Vec<Cand> = Vec::new();
-    let mut run: Option<(i64, String, Option<Rect>)> = None;
+    let mut run: Option<(i64, String, Option<Rect>, u32)> = None;
+    let mut block = 0u32;
     let mut frames: Vec<Frame> = roots.iter().rev().map(|&node| Frame::Visit { node, suppress_text: false }).collect();
     let mut visited = vec![false; nodes.len()];
-    let flush = |run: &mut Option<(i64, String, Option<Rect>)>, cands: &mut Vec<Cand>| {
-        if let Some((backend, text, rect)) = run.take() {
+    let flush = |run: &mut Option<(i64, String, Option<Rect>, u32)>, cands: &mut Vec<Cand>| {
+        if let Some((backend, text, rect, block)) = run.take() {
             let text = clip(&text, opts.max_text_chars);
             if !text.is_empty() {
-                cands.push(Cand { backend, role: "text".into(), text, rect });
+                cands.push(Cand { backend, role: "text".into(), text, rect, block });
             }
         }
     };
     loop {
         while let Some(frame) = frames.pop() {
             match frame {
-                Frame::EndBlock => flush(&mut run, &mut cands),
+                Frame::EndBlock => {
+                    flush(&mut run, &mut cands);
+                    block += 1;
+                }
                 Frame::Marker { backend, items, visible } => {
                     flush(&mut run, &mut cands);
                     stats.collapsed_items += items;
@@ -294,6 +299,7 @@ pub fn distill(
                             role: "+".into(),
                             text: format!("{items} more similar items omitted"),
                             rect: None,
+                            block,
                         });
                     }
                 }
@@ -310,11 +316,11 @@ pub fn distill(
                             if !suppress_text {
                                 let piece = n.name().trim();
                                 match &mut run {
-                                    Some((_, text, _)) => {
+                                    Some((_, text, _, _)) => {
                                         text.push(' ');
                                         text.push_str(piece);
                                     }
-                                    None => run = Some((n.backend.unwrap_or(-1), piece.to_owned(), rect)),
+                                    None => run = Some((n.backend.unwrap_or(-1), piece.to_owned(), rect, block)),
                                 }
                             }
                             continue;
@@ -322,7 +328,7 @@ pub fn distill(
                         (c, Some(k)) => {
                             flush(&mut run, &mut cands);
                             if let (Some((role, text)), Some(backend)) = (describe(n, c, opts), n.backend) {
-                                cands.push(Cand { backend, role, text, rect });
+                                cands.push(Cand { backend, role, text, rect, block });
                             }
                             child_suppress =
                                 matches!(k, Kind::Interactive | Kind::Heading | Kind::Image) || suppress_text;
@@ -330,6 +336,7 @@ pub fn distill(
                         (Class::Label, None) => child_suppress = true,
                         (Class::Block, None) => {
                             flush(&mut run, &mut cands);
+                            block += 1;
                             frames.push(Frame::EndBlock);
                         }
                         _ => {}
@@ -408,7 +415,15 @@ pub fn distill(
         if let Ok(h) = u32::try_from(c.backend)
             && !snapshot.elems.contains_key(&h)
         {
-            snapshot.elems.insert(h, Elem { role: c.role.clone(), text: c.text.clone() });
+            snapshot.elems.insert(
+                h,
+                Elem {
+                    role: c.role.clone(),
+                    text: c.text.clone(),
+                    block: c.block,
+                    click: c.rect.is_some_and(|r| r.click),
+                },
+            );
         }
     }
     stats.kept = snapshot.elems.len();

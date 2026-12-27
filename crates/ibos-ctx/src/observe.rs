@@ -4,10 +4,21 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// One distilled element: a stable handle (the map key) plus what the model sees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Elem {
     pub role: String,
     pub text: String,
+    /// The block of the page (paragraph, list item, table row, ...) the element sits in. Elements with the same number share a
+    /// row; the compact view uses it to merge repeated names. Not part of what the model reads.
+    pub block: u32,
+    /// The page responds to a click on this element (a listener, or a pointer cursor) even though it is not a link or button.
+    pub click: bool,
+}
+
+impl Elem {
+    pub fn new(role: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { role: role.into(), text: text.into(), ..Self::default() }
+    }
 }
 
 /// Handle -> element, in **document order** (the order elements were inserted), with O(1) lookup by handle.
@@ -135,6 +146,168 @@ pub fn render_full(s: &Snapshot) -> String {
     out
 }
 
+fn is_heading(role: &str) -> bool {
+    role.len() == 2 && role.starts_with('h') && role.as_bytes()[1].is_ascii_digit()
+}
+
+/// Text a view must never merge, shorten or replace: it says that a value is withheld from the model.
+fn withheld(text: &str) -> bool {
+    text.contains("[hidden]") || text.contains("[private")
+}
+
+/// One line of the compact view before it is written.
+struct Row<'a> {
+    handle: u32,
+    role: &'a str,
+    text: String,
+    block: u32,
+    /// The model can act on it: it has a handle in the view.
+    actionable: bool,
+}
+
+/// The page as the model reads it: the same elements, written for fewer tokens. `Snapshot` stays the canonical, redacted record
+/// (the guard and the handle lookup read it, never this text).
+///
+/// - `12 btn Sign in`: a handle, a role, the text. Passive text, images and headings have **no** handle unless the page reacts to
+///   a click on them.
+/// - Adjacent links, images and headings of one block with the same name are written once, and the link keeps its handle.
+/// - The options of a drop-down are folded into it: `8 select Position = "Designer" {Engineer | Designer}`.
+/// - A control that ends with the name of a line next to it in its row (10 characters or more) writes `~` for it: `66 btn Star ~`.
+/// - Text that says a value is withheld (`[hidden]`, `[private`) is never merged or shortened.
+pub fn render_compact(s: &Snapshot) -> String {
+    let mut out = header(s);
+    write_compact(&mut out, &s.elems, s.elems.keys());
+    if s.more_below > 0 {
+        let _ = writeln!(out, "(+{} more below; scroll to see)", s.more_below);
+    }
+    out
+}
+
+/// The words that end both `text` and `other` (state flags such as `[checked]` aside), if they are at least 10 characters long and
+/// not all of `text`. A name that only occurs somewhere inside the other text (another row's `Team offsite agenda`) is not shared.
+fn shared_tail(text: &str, other: &str) -> Option<String> {
+    fn core(t: &str) -> &str {
+        let mut t = t;
+        while let Some(i) = t.rfind(" [") {
+            if t.ends_with(']') {
+                t = &t[..i];
+            } else {
+                break;
+            }
+        }
+        t
+    }
+    let (a, b) = (core(text), core(other));
+    let mut best = None;
+    for (i, _) in a.match_indices(' ') {
+        let tail = &a[i + 1..];
+        if tail.chars().count() >= 10
+            && b.ends_with(tail)
+            && (b.len() == tail.len() || b[..b.len() - tail.len()].ends_with(' '))
+        {
+            best = Some(tail.to_owned());
+            break; // the first space gives the longest tail
+        }
+    }
+    best
+}
+
+fn write_compact(out: &mut String, page: &Page, ids: impl Iterator<Item = u32>) {
+    let elems: Vec<(u32, &Elem)> = ids.filter_map(|h| page.get(&h).map(|e| (h, e))).collect();
+    let mut rows: Vec<Row<'_>> = Vec::with_capacity(elems.len());
+    let mut at = 0;
+    while at < elems.len() {
+        let (handle, e) = elems[at];
+        let passive = !e.click && (e.role == "text" || e.role == "img" || is_heading(&e.role));
+        // fold the options that follow a drop-down into it
+        if e.role == "select" {
+            let mut end = at + 1;
+            let mut names: Vec<&str> = Vec::new();
+            while end < elems.len() && elems[end].1.role == "option" {
+                names.push(elems[end].1.text.strip_suffix(" [selected]").unwrap_or(&elems[end].1.text));
+                end += 1;
+            }
+            if !names.is_empty() && !withheld(&e.text) && !names.iter().any(|next| withheld(next)) {
+                rows.push(Row {
+                    handle,
+                    role: &e.role,
+                    text: format!("{} {{{}}}", e.text, names.join(" | ")),
+                    block: e.block,
+                    actionable: true,
+                });
+                at = end;
+                continue;
+            }
+        }
+        // a run of links, images and headings with one name, in one block, is one line
+        if matches!(e.role.as_str(), "a" | "img") || is_heading(&e.role) {
+            let mut end = at + 1;
+            while end < elems.len() {
+                let next = elems[end].1;
+                let same = next.block == e.block
+                    && next.text == e.text
+                    && (matches!(next.role.as_str(), "a" | "img") || is_heading(&next.role));
+                if !same {
+                    break;
+                }
+                end += 1;
+            }
+            if end > at + 1 && !e.text.is_empty() && !withheld(&e.text) {
+                // the link if there is one (or anything the page reacts to), else the heading, else the first
+                let run = &elems[at..end];
+                let pick = run
+                    .iter()
+                    .find(|(_, next)| next.role == "a")
+                    .or_else(|| run.iter().find(|(_, next)| next.click))
+                    .or_else(|| run.iter().find(|(_, next)| is_heading(&next.role)))
+                    .unwrap_or(&run[0]);
+                let (pick_handle, pe) = *pick;
+                let actionable = pe.role == "a" || pe.click;
+                rows.push(Row {
+                    handle: pick_handle,
+                    role: &pe.role,
+                    text: pe.text.clone(),
+                    block: pe.block,
+                    actionable,
+                });
+                at = end;
+                continue;
+            }
+        }
+        rows.push(Row { handle, role: &e.role, text: e.text.clone(), block: e.block, actionable: !passive });
+        at += 1;
+    }
+    // `~` for words an earlier line of the same row already shows (10 characters or more in a row)
+    let originals: Vec<(u32, String)> = rows.iter().map(|r| (r.block, r.text.clone())).collect();
+    for (k, r) in rows.iter_mut().enumerate() {
+        if !r.actionable || r.role == "a" || withheld(&r.text) {
+            continue;
+        }
+        let best = originals[k.saturating_sub(2)..(k + 4).min(originals.len())]
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| k.saturating_sub(2) + at != k)
+            .map(|(_, o)| o)
+            .filter(|(b, t)| *b == r.block && !withheld(t))
+            .filter_map(|(_, t)| shared_tail(&r.text, t))
+            .max_by_key(String::len);
+        if let Some(run) = best {
+            r.text = r.text.replacen(run.as_str(), "~", 1);
+        }
+    }
+    for r in rows {
+        if r.actionable {
+            let _ = writeln!(out, "{} {} {}", r.handle, r.role, r.text);
+        } else if is_heading(r.role) {
+            let _ = writeln!(out, "# {}", r.text);
+        } else if r.role == "img" {
+            let _ = writeln!(out, "img {}", r.text);
+        } else {
+            let _ = writeln!(out, "{}", r.text);
+        }
+    }
+}
+
 /// Send only what changed since `prev`, falling back to the full page when the URL changed, when there is no previous
 /// snapshot, or when the delta would not be smaller.
 pub fn observe(prev: Option<&Snapshot>, cur: &Snapshot) -> Observation {
@@ -175,6 +348,160 @@ pub fn fingerprint(s: &Snapshot) -> [u8; 8] {
 
 #[cfg(test)]
 mod tests {
+    use proptest::collection::vec;
+
+    fn page(items: &[(u32, &str, &str, u32)]) -> Snapshot {
+        Snapshot {
+            url: "u".into(),
+            title: "t".into(),
+            elems: items
+                .iter()
+                .map(|(h, r, t, b)| (*h, Elem { role: (*r).into(), text: (*t).into(), block: *b, click: false }))
+                .collect(),
+            more_below: 0,
+        }
+    }
+
+    #[test]
+    fn compact_view_drops_handles_of_plain_text_and_writes_headings_and_images_short() {
+        let s = page(&[
+            (1, "h2", "Results", 0),
+            (2, "text", "$12.50", 0),
+            (3, "img", "A red kettle", 0),
+            (4, "btn", "Buy", 0),
+        ]);
+        assert_eq!(render_compact(&s), "page: u | t\n# Results\n$12.50\nimg A red kettle\n4 btn Buy\n");
+    }
+
+    #[test]
+    fn compact_view_keeps_the_handle_of_a_text_the_page_reacts_to() {
+        let mut s = page(&[(1, "text", "Open the panel", 0)]);
+        s.elems.get_mut(&1).unwrap().click = true;
+        assert_eq!(render_compact(&s), "page: u | t\n1 text Open the panel\n");
+    }
+
+    #[test]
+    fn compact_view_writes_a_repeated_name_once_and_keeps_the_link() {
+        let s = page(&[
+            (1, "a", "Waterproof jacket 731", 3),
+            (2, "img", "Waterproof jacket 731", 3),
+            (3, "h3", "Waterproof jacket 731", 3),
+            (4, "a", "Waterproof jacket 731", 3),
+            (5, "a", "Waterproof jacket 731", 4),
+        ]);
+        assert_eq!(render_compact(&s), "page: u | t\n1 a Waterproof jacket 731\n5 a Waterproof jacket 731\n");
+        // a heading and an image with no link in the run: the heading stays, without a handle
+        let s = page(&[(2, "img", "Waterproof jacket 731", 3), (3, "h3", "Waterproof jacket 731", 3)]);
+        assert_eq!(render_compact(&s), "page: u | t\n# Waterproof jacket 731\n");
+    }
+
+    #[test]
+    fn compact_view_folds_the_options_into_the_drop_down() {
+        let s = page(&[
+            (8, "select", "Position = \"Designer\"", 0),
+            (9, "option", "Engineer", 0),
+            (10, "option", "Designer [selected]", 0),
+            (11, "option", "Manager", 0),
+            (12, "btn", "Save", 0),
+        ]);
+        assert_eq!(
+            render_compact(&s),
+            "page: u | t\n8 select Position = \"Designer\" {Engineer | Designer | Manager}\n12 btn Save\n"
+        );
+    }
+
+    #[test]
+    fn compact_view_shortens_a_control_that_ends_with_its_neighbours_name_but_not_another_rows() {
+        let s = page(&[
+            (1, "chk", "Select Lunch on Friday? 4753", 1),
+            (2, "btn", "Star Lunch on Friday? 4753 [disabled]", 1),
+            (3, "a", "Lunch on Friday? 4753", 1),
+            (4, "chk", "Select Lunch on Friday? 9999", 1),
+            (5, "a", "Lunch on Friday? 9999", 1),
+        ]);
+        let out = render_compact(&s);
+        assert!(out.contains("1 chk Select ~\n"), "{out}");
+        assert!(out.contains("2 btn Star ~ [disabled]\n"), "{out}");
+        assert!(out.contains("3 a Lunch on Friday? 4753\n"), "links are never shortened: {out}");
+        assert!(out.contains("4 chk Select ~\n"), "{out}");
+        // a short name is not worth a marker
+        let s = page(&[(1, "btn", "Star Sam", 0), (2, "a", "Sam", 0)]);
+        assert!(render_compact(&s).contains("1 btn Star Sam\n"));
+    }
+
+    #[test]
+    fn compact_view_never_merges_or_shortens_a_withheld_value() {
+        let s = page(&[
+            (1, "input", "Card number = [hidden]", 0),
+            (2, "a", "Card number = [hidden]", 0),
+            (3, "a", "Card number = [hidden]", 0),
+            (4, "btn", "Pay with Card number = [hidden]", 0),
+        ]);
+        let out = render_compact(&s);
+        assert_eq!(out.matches("[hidden]").count(), 4, "{out}");
+        assert!(!out.contains('~'), "{out}");
+    }
+
+    fn arb_view_page() -> impl Strategy<Value = Snapshot> {
+        let role = prop::sample::select(vec![
+            "a", "btn", "input", "chk", "radio", "select", "option", "img", "h2", "text", "+",
+        ]);
+        let text = prop::sample::select(vec![
+            "Open the report",
+            "Star the report",
+            "Report",
+            "Save changes now",
+            "Select Open the report",
+            "Open the report [checked]",
+            "x = [hidden]",
+        ]);
+        vec((role, text, 0u32..4, any::<bool>()), 0..25).prop_map(|v| Snapshot {
+            url: "u".into(),
+            title: "t".into(),
+            elems: v
+                .into_iter()
+                .enumerate()
+                .map(|(i, (r, t, b, c))| (i as u32 + 1, Elem { role: r.into(), text: t.into(), block: b, click: c }))
+                .collect(),
+            more_below: 0,
+        })
+    }
+
+    proptest! {
+        /// Whatever the model could have acted on is still in the view: its handle is written, or an equal-named link stands for it,
+        /// or (a drop-down's option) the option's name is listed in its drop-down.
+        #[test]
+        fn compact_view_never_loses_an_element_the_model_could_use(s in arb_view_page()) {
+            let out = render_compact(&s);
+            let handles: std::collections::HashSet<u32> =
+                out.lines().filter_map(|l| l.split(' ').next()?.parse().ok()).collect();
+            for (h, e) in s.elems.iter() {
+                if e.role == "option" {
+                    // listed in its drop-down, or written as a line of its own
+                    let name = e.text.strip_suffix(" [selected]").unwrap_or(&e.text);
+                    prop_assert!(handles.contains(&h) || out.contains(name), "option {name:?} lost in\n{out}");
+                    continue;
+                }
+                let interactive = e.click || !matches!(e.role.as_str(), "text" | "img" | "h2");
+                if !interactive || handles.contains(&h) {
+                    continue;
+                }
+                // the only interactive element that may lose its handle is one merged into an equal-named line of its block that kept a handle (a link, else a clickable image or heading)
+                prop_assert!(
+                    s.elems.iter().any(|(g, o)| g != h && handles.contains(&g) && o.text == e.text && o.block == e.block),
+                    "{h} {:?} lost in\n{out}", e.text
+                );
+            }
+        }
+
+        #[test]
+        fn compact_view_is_never_longer_than_the_old_one_by_more_than_the_option_lists(s in arb_view_page()) {
+            // headings gain `# `, images `img `: a few characters per line at most
+            let (old, new) = (render_full(&s), render_compact(&s));
+            prop_assert!(new.len() <= old.len() + 8 * s.elems.len() + 64, "{} vs {}", new.len(), old.len());
+        }
+    }
+
     use super::*;
     use proptest::prelude::*;
 
@@ -182,7 +509,7 @@ mod tests {
         Snapshot {
             url: url.into(),
             title: "t".into(),
-            elems: items.iter().map(|(i, r, t)| (*i, Elem { role: (*r).into(), text: (*t).into() })).collect(),
+            elems: items.iter().map(|(i, r, t)| (*i, Elem::new(*r, *t))).collect(),
             more_below: 0,
         }
     }
@@ -205,7 +532,7 @@ mod tests {
         let a = base();
         assert!(matches!(observe(None, &a), Observation::Full(_)));
         let mut b = a.clone();
-        b.elems.insert(6, Elem { role: "div".into(), text: "Welcome".into() });
+        b.elems.insert(6, Elem::new("div", "Welcome"));
         match observe(Some(&a), &b) {
             Observation::Delta { added, removed, changed, text } => {
                 assert_eq!((added, removed, changed), (vec![6], vec![], vec![]));
@@ -255,10 +582,10 @@ mod tests {
     fn page_keeps_document_order_not_handle_order() {
         let mut p = Page::new();
         for (h, t) in [(30u32, "first"), (5, "second"), (99, "third")] {
-            p.insert(h, Elem { role: "a".into(), text: t.into() });
+            p.insert(h, Elem::new("a", t));
         }
         assert_eq!(p.keys().collect::<Vec<_>>(), [30, 5, 99]);
-        p.insert(5, Elem { role: "a".into(), text: "changed".into() });
+        p.insert(5, Elem::new("a", "changed"));
         assert_eq!(p.keys().collect::<Vec<_>>(), [30, 5, 99], "replacing keeps the position");
         assert!(p.remove(&5).is_some() && p.remove(&5).is_none());
         assert_eq!((p.keys().collect::<Vec<_>>(), p.len(), p.is_empty()), (vec![30, 99], 2, false));
@@ -268,7 +595,7 @@ mod tests {
 
     fn arb_page() -> impl Strategy<Value = Page> {
         proptest::collection::btree_map(0u32..40, ("[a-z]{1,4}", "[ -~]{0,30}"), 0..30)
-            .prop_map(|m| m.into_iter().map(|(k, (role, text))| (k, Elem { role, text })).collect())
+            .prop_map(|m| m.into_iter().map(|(k, (role, text))| (k, Elem::new(role, text))).collect())
     }
 
     proptest! {

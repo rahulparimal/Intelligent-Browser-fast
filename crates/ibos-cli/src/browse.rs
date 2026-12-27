@@ -10,7 +10,7 @@ use clap::Args;
 use ibos_agent::{Agent, AgentConfig, ConfirmMode, Guard, GuardConfig, RunReport, StopReason};
 use ibos_cdp::{Browser, LaunchOptions};
 use ibos_ctx::observe::render_full;
-use ibos_ctx::{ApproxTokenizer, Tokenizer};
+use ibos_ctx::{FittedTokenizer, Tokenizer};
 use ibos_dom::{DistillOptions, distill};
 use ibos_mem::StepArena;
 use ibos_search::paths::config_dir;
@@ -85,7 +85,7 @@ fn tokenizer() -> Arc<dyn Tokenizer> {
     if let Ok(t) = ibos_ctx::tokens::OpenAiTokenizer::o200k() {
         return Arc::new(t);
     }
-    Arc::new(ApproxTokenizer)
+    Arc::new(FittedTokenizer)
 }
 
 fn ask_on_terminal(reason: &str) -> bool {
@@ -122,6 +122,8 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         max_steps: a.max_steps,
         token_budget: a.budget,
         tokenizer: Some(tokenizer()),
+        // off until the compact page view has been compared with the old one on a real model
+        compact_view: std::env::var("IBOS_COMPACT_VIEW").is_ok_and(|v| v == "1"),
         on_step: Some(Arc::new(|s| {
             eprintln!("step {}: {} -> {}", s.n, s.action, s.outcome.lines().next().unwrap_or(""));
         })),

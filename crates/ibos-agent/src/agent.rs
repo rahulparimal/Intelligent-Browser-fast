@@ -6,7 +6,7 @@ use std::time::Duration;
 use ibos_cdp::{CdpError, Page, RawObservation};
 use ibos_ctx::history::StepRecord;
 use ibos_ctx::usage::{Usage, UsageLedger};
-use ibos_ctx::{ApproxTokenizer, ContextConfig, ContextEngine, StepInputs, Tokenizer};
+use ibos_ctx::{ContextConfig, ContextEngine, FittedTokenizer, StepInputs, Tokenizer};
 use ibos_dom::{DistillOptions, Distilled, distill};
 use ibos_llm::{ChatRequest, Llm};
 use ibos_mem::StepArena;
@@ -44,6 +44,9 @@ pub struct AgentConfig {
     pub max_invalid_replies: u32,
     pub guard: GuardConfig,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
+    /// Show the model the compact page view (see `ibos_ctx::observe::render_compact`). Off by default until the view has been
+    /// compared with the old one on a real model; `IBOS_COMPACT_VIEW=1` turns it on for the command-line tools.
+    pub compact_view: bool,
     /// Called after every step (for progress output).
     pub on_step: Option<StepCallback>,
 }
@@ -73,6 +76,7 @@ impl Default for AgentConfig {
             max_invalid_replies: 3,
             guard: GuardConfig::default(),
             tokenizer: None,
+            compact_view: false,
             on_step: None,
         }
     }
@@ -212,6 +216,11 @@ impl Agent {
     /// The system prompt, plus the list of private labels (names and sites only) when a vault is attached.
     fn system_prompt(&self) -> String {
         let mut s = SYSTEM_PROMPT.to_owned();
+        if self.cfg.compact_view {
+            s = s
+                .replace("lines like [12]<btn> Sign in : [handle]<role> text.", "lines like `12 btn Sign in`: handle, role, text. Lines without a handle are plain text, `# ` is a heading, `~` repeats a name shown earlier in the row.")
+                .replace("a [40]<+> marker", "a `+` line");
+        }
         if self
             .vault
             .as_ref()
@@ -272,11 +281,12 @@ impl Agent {
 
     /// Run `task` to completion, a stop condition, or the step limit.
     pub async fn run(&mut self, task: &str) -> RunReport {
-        let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(ApproxTokenizer));
+        let tok: Arc<dyn Tokenizer> = self.cfg.tokenizer.clone().unwrap_or_else(|| Arc::new(FittedTokenizer));
         let mut ctx = ContextEngine::new(
             ContextConfig {
                 system: self.system_prompt(),
                 token_budget: self.cfg.token_budget,
+                compact_view: self.cfg.compact_view,
                 ..ContextConfig::default()
             },
             Arc::clone(&tok),

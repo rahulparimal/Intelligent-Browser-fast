@@ -22,6 +22,51 @@ impl Tokenizer for ApproxTokenizer {
     }
 }
 
+/// Model-agnostic estimate fitted to the pages the agent shows (`o200k_base`, 118 harness pages in both views): words, digits,
+/// punctuation and line breaks each cost what they cost in a real tokenizer. A list of short lines is under-counted by characters
+/// divided by four ([`ApproxTokenizer`] is off by up to 73% on these pages); this one is off by at most 7.3%.
+///
+/// Fitted to page text and action lines; on running prose it is a rougher guide. It is the fallback when no exact tokenizer is
+/// available.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FittedTokenizer;
+
+impl Tokenizer for FittedTokenizer {
+    fn count(&self, text: &str) -> usize {
+        let (mut words, mut alpha, mut digits, mut punct, mut lines) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let mut in_word = false;
+        for c in text.chars() {
+            if c.is_alphabetic() {
+                alpha += 1;
+                if !in_word {
+                    words += 1;
+                    in_word = true;
+                }
+                continue;
+            }
+            in_word = false;
+            if c.is_ascii_digit() {
+                digits += 1;
+            } else if c == '\n' {
+                lines += 1;
+            } else if !c.is_whitespace() && !c.is_alphanumeric() {
+                punct += 1;
+            }
+        }
+        let est = 1.387 * f64::from(words) - 0.068 * f64::from(alpha)
+            + 0.434 * f64::from(digits)
+            + 0.779 * f64::from(punct)
+            + 1.251 * f64::from(lines);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = est.max(0.0).ceil() as usize;
+        if text.is_empty() { 0 } else { n.max(1) }
+    }
+
+    fn name(&self) -> &'static str {
+        "approx-fitted"
+    }
+}
+
 /// Exact counts for OpenAI-family models (`o200k_base`).
 #[cfg(feature = "openai-tokenizer")]
 pub struct OpenAiTokenizer {

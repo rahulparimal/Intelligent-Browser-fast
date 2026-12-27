@@ -211,7 +211,7 @@ impl Page {
             self.conn.call_raw("Accessibility.getFullAXTree", json!({}), s),
             self.conn.call_raw(
                 "DOMSnapshot.captureSnapshot",
-                json!({"computedStyles": [], "includeDOMRects": true}),
+                json!({"computedStyles": ["cursor"], "includeDOMRects": true}),
                 s
             ),
             self.viewport(),

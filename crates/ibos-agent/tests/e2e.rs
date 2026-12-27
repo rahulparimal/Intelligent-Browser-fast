@@ -94,6 +94,14 @@ async fn serve_site() -> (Arc<Site>, String) {
 <label><input type="checkbox" id="a" onclick="document.getElementById('lb').textContent='Choose another'"> Pick A</label>
 <label><input type="checkbox" id="b" onclick="document.getElementById('result').textContent='B clicked'"> <span id="lb">Pick B</span></label>
 <div id="result"></div></body></html>"#) }))
+        .route("/clickable", get(|| async { Html(r#"<!doctype html><html><head><title>Cards</title></head><body><h1>Cards</h1>
+<p>Plain text that does nothing at all.</p>
+<p id="card" onclick="document.getElementById('result').textContent='card opened'">Open the details panel</p>
+<p style="cursor:pointer" onclick="document.getElementById('result').textContent='span opened'">Show the other panel</p>
+<p id="result"></p></body></html>"#) }))
+        .route("/rowbuy", get(|| async { Html(r#"<!doctype html><html><head><title>Plans</title></head><body><h1>Plans</h1>
+<div><a href="/plan">Premium subscription plan</a> <button onclick="document.getElementById('result').textContent='bought'" aria-label="Buy Premium subscription plan">Buy Premium subscription plan</button></div>
+<div id="result"></div></body></html>"#) }))
         .route("/signup", get(|| async { Html(SIGNUP) }))
         .route("/signup-submit", get(|State(s): State<Arc<Site>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.forms.lock().unwrap().push(q);
@@ -154,6 +162,22 @@ fn handle(req: &ChatRequest, role: &str, needle: &str) -> u32 {
             (r == role && text.contains(needle)).then(|| h.parse().unwrap())
         })
         .unwrap_or_else(|| panic!("no <{role}> containing {needle:?} in the prompt:\n{tail}"))
+}
+
+/// The handle in the compact view: a line `N role text` whose role matches and whose text contains `needle`.
+fn chandle(req: &ChatRequest, role: &str, needle: &str) -> u32 {
+    let tail = &req.prompt.tail;
+    tail.lines()
+        .find_map(|l| {
+            let (h, rest) = l.split_once(' ')?;
+            let (r, text) = rest.split_once(' ')?;
+            (r == role && text.contains(needle)).then(|| h.parse().ok()).flatten()
+        })
+        .unwrap_or_else(|| panic!("no `N {role} ...{needle}` line in the prompt:\n{tail}"))
+}
+
+fn ccfg() -> AgentConfig {
+    AgentConfig { compact_view: true, ..cfg() }
 }
 
 fn cfg() -> AgentConfig {
@@ -1173,4 +1197,67 @@ async fn a_blocked_address_in_the_task_receives_no_request() {
     let report = Agent::new(page, llm, cfg(), guard).run(&format!("open {base}/")).await;
     assert_eq!(report.denied, 1, "{report:?}");
     assert_eq!(site.home_loads.load(Ordering::SeqCst), 0, "the site never saw a request");
+}
+
+#[tokio::test]
+async fn compact_view_keeps_the_handle_of_a_clickable_div_and_drops_those_of_plain_text() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/clickable");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => {
+            let t = &req.prompt.tail;
+            assert!(t.contains("# Cards"), "{t}");
+            assert!(t.lines().any(|l| l == "Plain text that does nothing at all."), "passive text has no handle:\n{t}");
+            json!({"a": "click", "h": chandle(req, "text", "Open the details panel")}).to_string()
+        }
+        2 => json!({"a": "click", "h": chandle(req, "text", "Show the other panel")}).to_string(),
+        _ => json!({"a": "done", "t": "x", "ok": true}).to_string(),
+    }));
+    let r = Agent::new(page.clone(), llm, ccfg(), deny()).run("open panels").await;
+    assert!(r.success, "{r:?}");
+    assert_eq!(
+        page.evaluate("document.getElementById('result').textContent").await.unwrap(),
+        json!("span opened"),
+        "both clickable texts were clicked through their handles; the second click came last"
+    );
+}
+
+#[tokio::test]
+async fn the_guard_judges_the_full_name_of_a_control_the_compact_view_shortened() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/rowbuy");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => {
+            let t = &req.prompt.tail;
+            assert!(t.contains("btn Buy ~"), "the view shortened the button:\n{t}");
+            json!({"a": "click", "h": chandle(req, "btn", "Buy ~")}).to_string()
+        }
+        _ => json!({"a": "done", "t": "x", "ok": false}).to_string(),
+    }));
+    let r = Agent::new(page.clone(), llm, ccfg(), deny()).run("look at plans").await;
+    assert_eq!(r.denied, 1, "a purchase is refused although the model read `Buy ~`: {r:?}");
+    assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!(""));
+}
+
+#[tokio::test]
+async fn compact_view_runs_the_login_flow_end_to_end() {
+    let Some((_b, page)) = browser().await else { return };
+    let (_site, base) = serve_site().await;
+    let url = format!("{base}/");
+    let llm = Arc::new(FnLlm::new(move |req: &ChatRequest, n| match n {
+        0 => json!({"a": "go", "url": url}).to_string(),
+        1 => json!({"a": "type", "h": chandle(req, "input", "Email"), "t": "me@example.com"}).to_string(),
+        2 => json!({"a": "click", "h": chandle(req, "btn", "Sign in")}).to_string(),
+        _ => json!({"a": "done", "t": "signed in", "ok": true}).to_string(),
+    }));
+    let r = Agent::new(page, llm.clone(), ccfg(), deny()).run("sign in").await;
+    assert!(r.success, "{r:?}");
+    assert!(
+        llm.requests()[0].prompt.prefix.contains("`12 btn Sign in`"),
+        "the system prompt describes the compact lines"
+    );
 }

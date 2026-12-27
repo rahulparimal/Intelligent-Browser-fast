@@ -66,7 +66,10 @@ fn reply(actions: &[A], syntax: Syntax) -> String {
 /// `(handle, role, text)` of every element line of the prompt's tail, in the old (`[12]<btn> text`) or the compact
 /// (`12 btn text`) syntax.
 pub fn view(req: &ChatRequest) -> Vec<(u32, String, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(u32, String, String)> = Vec::new();
+    // lines whose text ends in `~` stand for the name of the row's link, which may come later: fill them in when it does
+    let mut waiting: Vec<usize> = Vec::new();
+    let mut last_link = String::new();
     for l in req.prompt.tail.lines() {
         if let Some(rest) = l.strip_prefix('[')
             && let Some((h, rest)) = rest.split_once("]<")
@@ -77,7 +80,20 @@ pub fn view(req: &ChatRequest) -> Vec<(u32, String, String)> {
             && let Ok(h) = h.parse::<u32>()
             && let Some((r, t)) = rest.split_once(' ')
         {
-            out.push((h, r.to_owned(), t.to_owned()));
+            let mut t = t.to_owned();
+            if r == "a" {
+                for i in waiting.drain(..) {
+                    out[i].2 = out[i].2.replace('~', &t);
+                }
+                last_link.clone_from(&t);
+            } else if t.contains('~') {
+                if r == "chk" {
+                    waiting.push(out.len());
+                } else {
+                    t = t.replace('~', &last_link);
+                }
+            }
+            out.push((h, r.to_owned(), t));
         }
     }
     out

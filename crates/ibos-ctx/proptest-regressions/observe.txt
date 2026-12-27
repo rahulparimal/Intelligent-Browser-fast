@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc be1c6a650427f89abd199b894ebd4b62483cd54f23285484ae627db7ca5c1e3b # shrinks to s = Snapshot { url: "u", title: "t", elems: Page { order: [1, 2], map: {2: Elem { role: "option", text: "Open the report", block: 0, click: true }, 1: Elem { role: "select", text: "Open the report", block: 0, click: false }} }, more_below: 0 }
+cc 166b59c0d063adf6fcd6b0b138516c43cf5c777eb49b8cb276ed67eac2b49839 # shrinks to s = Snapshot { url: "u", title: "t", elems: Page { order: [1, 2], map: {1: Elem { role: "option", text: "Select Open the report", block: 1, click: false }, 2: Elem { role: "a", text: "Open the report", block: 1, click: false }} }, more_below: 0 }
+cc 544b282c98a0d79a542fd38314eaee4d81703c95012b1cc1671f1b0531ef4d8d # shrinks to s = Snapshot { url: "u", title: "t", elems: Page { order: [1, 2], map: {1: Elem { role: "img", text: "Report", block: 2, click: true }, 2: Elem { role: "a", text: "Report", block: 2, click: false }} }, more_below: 0 }
+cc 65ad1bd49d8686db744e40a5d54f9c536f78fb4e6af2d1db5b3811cf8c63bd7b # shrinks to s = Snapshot { url: "u", title: "t", elems: Page { order: [1, 2], map: {2: Elem { role: "img", text: "Report", block: 1, click: true }, 1: Elem { role: "img", text: "Report", block: 1, click: true }} }, more_below: 0 }

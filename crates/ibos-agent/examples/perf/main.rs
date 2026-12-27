@@ -6,7 +6,7 @@
 //! cargo run --release -p ibos-agent --features bench --example perf -- --write docs/BENCHMARKS.md
 //! ```
 //!
-//! Options: `--runs N` (default 5), `--script single|batch` (one action per reply, or batched replies), `--direct` (the task text
+//! Options: `--runs N` (default 5), `--script single|batch` (one action per reply, or batched replies), `--compact` (the compact page view), `--direct` (the task text
 //! contains the address, so the agent opens it without a model call), `--only NAME`, `--check FILE.json` (fail above a stored
 //! baseline), `--label TEXT` (names the run in the report), `--section NAME` (which section of the report to replace; default `agent`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines, clippy::print_stdout, clippy::print_stderr)]
@@ -101,6 +101,8 @@ struct TaskResult {
     raw: Vec<Vec<[String; 3]>>,
     /// total input tokens of each run
     totals: Vec<usize>,
+    /// tokens of the page text alone (from the `page:` line to the end of the prompt) summed over the calls of each run
+    page_totals: Vec<usize>,
     phases: BTreeMap<&'static str, Vec<u64>>,
     cdp: BTreeMap<String, ibos_cdp::CallStat>,
     task_ms: Vec<u64>,
@@ -114,6 +116,7 @@ struct Args {
     mode: Mode,
     syntax: Syntax,
     direct: bool,
+    compact: bool,
     only: Option<String>,
     check: Option<String>,
     label: String,
@@ -127,6 +130,7 @@ fn parse_args() -> Args {
         mode: Mode::Single,
         syntax: Syntax::Json,
         direct: false,
+        compact: false,
         only: None,
         check: None,
         label: String::new(),
@@ -140,6 +144,7 @@ fn parse_args() -> Args {
             "--script" => a.mode = if it.next().as_deref() == Some("batch") { Mode::Batch } else { Mode::Single },
             "--syntax" => a.syntax = if it.next().as_deref() == Some("line") { Syntax::Line } else { Syntax::Json },
             "--direct" => a.direct = true,
+            "--compact" => a.compact = true,
             "--only" => a.only = it.next(),
             "--check" => a.check = it.next(),
             "--label" => a.label = it.next().unwrap_or_default(),
@@ -220,13 +225,40 @@ async fn main() {
     let _ = child.wait();
 
     let tok = OpenAiTokenizer::o200k().expect("tokenizer");
+    let mut pairs = std::env::var("PERF_PAIRS").ok().map(|p| (p, String::new()));
     for r in &mut results {
+        if let (Some((_, buf)), Some(run)) = (pairs.as_mut(), r.raw.first()) {
+            // every page text of the first run with its exact token count, to fit and check the estimate
+            for c in run {
+                if let Some((i, _)) =
+                    c[2].match_indices("page: ").find(|(i, _)| *i == 0 || c[2].as_bytes()[i - 1] == b'\n')
+                {
+                    let _ = writeln!(
+                        buf,
+                        "{}",
+                        serde_json::json!({"task": r.name, "page": &c[2][i..], "tokens": tok.count(&c[2][i..])})
+                    );
+                }
+            }
+        }
         for run in &r.raw {
             let per: Vec<(usize, usize, usize)> =
                 run.iter().map(|c| (tok.count(&c[0]), tok.count(&c[1]), tok.count(&c[2]))).collect();
             r.totals.push(per.iter().map(|(a, b, c)| a + b + c).sum());
+            let page: usize = run
+                .iter()
+                .map(|c| {
+                    c[2].match_indices("page: ")
+                        .find(|(i, _)| *i == 0 || c[2].as_bytes()[i - 1] == b'\n')
+                        .map_or(0, |(i, _)| tok.count(&c[2][i..]))
+                })
+                .sum();
+            r.page_totals.push(page);
             r.per_call = per;
         }
+    }
+    if let Some((path, buf)) = pairs {
+        std::fs::write(path, buf).unwrap();
     }
     let out = report(&results, &args, &machine(), &browser_version, launch_ms, start_rss);
     println!("{out}");
@@ -272,7 +304,7 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
         let (u2, mode, syntax, skip) = (url.clone(), args.mode, args.syntax, usize::from(args.direct));
         let state = Arc::new(std::sync::Mutex::new(script::State));
         let llm = Arc::new(FnLlm::new(move |req, n| script(req, n + skip, &u2, mode, syntax, &state)));
-        let cfg = AgentConfig { model: "bench".into(), ..AgentConfig::default() };
+        let cfg = AgentConfig { model: "bench".into(), compact_view: args.compact, ..AgentConfig::default() };
         let t = Instant::now();
         let mut agent = Agent::new(page.clone(), llm.clone(), cfg, Guard::deny_risky(GuardConfig::default()));
         let report = agent.run(&text).await;
@@ -339,20 +371,21 @@ fn report(res: &[TaskResult], args: &Args, machine: &str, browser: &str, launch_
     let _ = writeln!(
         o,
         "\nCommit `{commit}`, {} UTC. Machine: {machine}. Browser: {browser}. Release build, tokens `o200k_base`. Script: `{:?}`, \
-         address in task: {}, action syntax: `{:?}`, {} runs per task. Browser launch {launch_ms} ms.\n",
+         address in task: {}, compact view: {}, action syntax: `{:?}`, {} runs per task. Browser launch {launch_ms} ms.\n",
         cmd("date", &["-u", "+%Y-%m-%d %H:%M"]),
         args.mode,
         args.direct,
+        args.compact,
         args.syntax,
         args.runs
     );
     let _ = writeln!(o, "### Tokens\n");
     let _ = writeln!(
         o,
-        "| Task | Model calls | Steps | Tail/call median | Tail/call max | Input tokens | Stable across runs (same calls, tokens within 0.5%) |"
+        "| Task | Model calls | Steps | Tail/call median | Tail/call max | Page tokens | Input tokens | Stable across runs (same calls, tokens within 0.5%) |"
     );
-    let _ = writeln!(o, "|---|---|---|---|---|---|---|");
-    let (mut tc, mut tt) = (0, 0);
+    let _ = writeln!(o, "|---|---|---|---|---|---|---|---|");
+    let (mut tc, mut tt, mut tp) = (0, 0, 0);
     for r in res {
         let mut tails: Vec<usize> = r.per_call.iter().map(|c| c.2).collect();
         tails.sort_unstable();
@@ -360,21 +393,24 @@ fn report(res: &[TaskResult], args: &Args, machine: &str, browser: &str, launch_
         let (lo, hi) = (r.totals.iter().min().copied().unwrap_or(0), r.totals.iter().max().copied().unwrap_or(0));
         // handles are browser node ids, so a number can gain a digit between two runs: allow 0.5%
         let same = (hi - lo) * 200 <= hi && r.calls.windows(2).all(|w| w[0] == w[1]);
+        let pages = median_usize(&r.page_totals);
         tc += calls;
         tt += total;
+        tp += pages;
         let _ = writeln!(
             o,
-            "| {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
             r.name,
             calls,
             median_usize(&r.steps),
             tails.get(tails.len() / 2).copied().unwrap_or(0),
             tails.last().copied().unwrap_or(0),
+            fmt_n(pages),
             fmt_n(total),
             if same { "yes" } else { "NO" }
         );
     }
-    let _ = writeln!(o, "| **Total** | **{tc}** | | | | **{}** | |", fmt_n(tt));
+    let _ = writeln!(o, "| **Total** | **{tc}** | | | | **{}** | **{}** | |", fmt_n(tp), fmt_n(tt));
     if let Some(r) = res.first() {
         let (p, t, _) = r.per_call.first().copied().unwrap_or((0, 0, 0));
         let _ = writeln!(o, "\nSystem prompt {p} tokens, task block {t} tokens (first task).");

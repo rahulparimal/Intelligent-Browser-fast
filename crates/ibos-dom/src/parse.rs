@@ -107,7 +107,9 @@ impl AxNode<'_> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct DomResult {
+pub(crate) struct DomResult<'a> {
+    #[serde(borrow, default)]
+    pub strings: Vec<Cow<'a, str>>,
     #[serde(default)]
     pub documents: Vec<DomDoc>,
 }
@@ -128,6 +130,16 @@ pub(crate) struct DomDoc {
 pub(crate) struct DomNodes {
     #[serde(rename = "backendNodeId", default)]
     pub backend_node_id: Vec<i64>,
+    #[serde(rename = "parentIndex", default)]
+    pub parent_index: Vec<i64>,
+    #[serde(rename = "isClickable", default)]
+    pub is_clickable: Option<RareBool>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct RareBool {
+    #[serde(default)]
+    pub index: Vec<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -136,6 +148,9 @@ pub(crate) struct DomLayout {
     pub node_index: Vec<usize>,
     #[serde(default)]
     pub bounds: Vec<[f64; 4]>,
+    /// One entry per layout node: indexes into `strings`, in the order of the requested computed styles (`cursor`).
+    #[serde(default)]
+    pub styles: Vec<Vec<i64>>,
 }
 
 /// Rectangle in viewport coordinates (CSS pixels), top-left origin.
@@ -145,19 +160,57 @@ pub(crate) struct Rect {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// The page responds to a click here: a click listener on the node or its parent element, or a pointer cursor.
+    pub click: bool,
 }
 
 /// `backend node id -> rectangle relative to the viewport`. The first rectangle seen for a node wins.
 pub(crate) fn rects(dom_json: &str) -> Result<HashMap<i64, Rect>, serde_json::Error> {
-    let dom: DomResult = serde_json::from_str(dom_json)?;
+    let dom: DomResult<'_> = serde_json::from_str(dom_json)?;
     let mut out = HashMap::new();
     for doc in &dom.documents {
+        // nodes the page responds to a click on: a click listener, or a pointer cursor
+        let mut reacts: std::collections::HashSet<usize> =
+            doc.nodes.is_clickable.iter().flat_map(|r| r.index.iter().copied()).collect();
+        for (layout_i, &node_i) in doc.layout.node_index.iter().enumerate() {
+            let pointer = doc
+                .layout
+                .styles
+                .get(layout_i)
+                .and_then(|st| st.first())
+                .and_then(|&i| usize::try_from(i).ok())
+                .and_then(|i| dom.strings.get(i))
+                .is_some_and(|c| c == "pointer");
+            if pointer {
+                reacts.insert(node_i);
+            }
+        }
+        // the node itself, its parent or its grandparent: a listener sits on the element around the text
+        let react_near = |mut i: usize| {
+            for _ in 0..3 {
+                if reacts.contains(&i) {
+                    return true;
+                }
+                match doc.nodes.parent_index.get(i).and_then(|&p| usize::try_from(p).ok()) {
+                    Some(p) => i = p,
+                    None => return false,
+                }
+            }
+            false
+        };
         for (layout_i, &node_i) in doc.layout.node_index.iter().enumerate() {
             let (Some(&backend), Some(b)) = (doc.nodes.backend_node_id.get(node_i), doc.layout.bounds.get(layout_i))
             else {
                 continue;
             };
-            out.entry(backend).or_insert(Rect { x: b[0] - doc.scroll_x, y: b[1] - doc.scroll_y, w: b[2], h: b[3] });
+            let click = react_near(node_i);
+            out.entry(backend).or_insert(Rect {
+                x: b[0] - doc.scroll_x,
+                y: b[1] - doc.scroll_y,
+                w: b[2],
+                h: b[3],
+                click,
+            });
         }
     }
     Ok(out)

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::artifact::ArtifactStore;
 use crate::governor::{Governor, Level, Plan};
 use crate::history::{History, StepRecord};
-use crate::observe::{Observation, Snapshot, observe, render_full};
+use crate::observe::{Observation, Snapshot, observe, render_compact, render_full};
 use crate::prompt::{Parts, Prompt, assemble};
 use crate::tokens::{Tokenizer, truncate_to_tokens};
 use crate::usage::{Usage, UsageLedger};
@@ -28,6 +28,9 @@ pub struct ContextConfig {
     pub deltas: bool,
     /// With `deltas`, force a full page observation every N steps.
     pub full_refresh_every: u32,
+    /// Write the page with `render_compact` (no handles on passive text, merged names, folded options) instead of one line per
+    /// element. Ignored with `deltas`.
+    pub compact_view: bool,
     /// Cap on the observation section.
     pub max_observation_tokens: usize,
     /// Cap on the rolling summary.
@@ -44,6 +47,7 @@ impl Default for ContextConfig {
             raw_history_steps: 4,
             deltas: false,
             full_refresh_every: 8,
+            compact_view: false,
             max_observation_tokens: 3000,
             max_summary_tokens: 400,
         }
@@ -131,7 +135,8 @@ impl ContextEngine {
                     && p.elems == input.snapshot.elems
                     && p.more_below == input.snapshot.more_below
             });
-            let full = render_full(&input.snapshot);
+            let full =
+                if self.cfg.compact_view { render_compact(&input.snapshot) } else { render_full(&input.snapshot) };
             Observation::Full(if unchanged { format!("page unchanged since your last action\n{full}") } else { full })
         };
         self.steps_since_full = if obs.is_delta() { self.steps_since_full + 1 } else { 0 };
@@ -204,10 +209,10 @@ mod tests {
     fn snap(url: &str, n: u32, extra: Option<&str>) -> Snapshot {
         let mut s = Snapshot { url: url.into(), title: "T".into(), ..Snapshot::default() };
         for i in 1..=n {
-            s.elems.insert(i, Elem { role: "a".into(), text: format!("link number {i} to some destination page") });
+            s.elems.insert(i, Elem::new("a", format!("link number {i} to some destination page")));
         }
         if let Some(x) = extra {
-            s.elems.insert(n + 1, Elem { role: "div".into(), text: x.into() });
+            s.elems.insert(n + 1, Elem::new("div", x));
         }
         s
     }
