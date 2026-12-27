@@ -2,3 +2,4 @@
 *.profraw
 dhat-heap.json
 /dist
+.claude/

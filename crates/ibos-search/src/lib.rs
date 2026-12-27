@@ -7,6 +7,7 @@
 //! * [`settings`] - validated, atomically written settings with secrets that never leave the process.
 
 pub mod acl;
+mod cache;
 pub mod extract;
 pub mod fuzzy;
 pub mod paths;
@@ -16,4 +17,5 @@ pub mod settings;
 mod store;
 pub mod text;
 
+pub use cache::CacheStats;
 pub use store::{DocInfo, Hit, IndexOptions, IndexStats, Labels, LiteStore, SearchError, StoreStats};

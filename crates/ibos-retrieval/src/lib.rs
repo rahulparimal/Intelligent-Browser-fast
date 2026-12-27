@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ibos_mem::MemoryBudget;
 use ibos_search::LiteStore;
 use ibos_search::text::query_terms;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
 pub use embed::{EmbedError, Embedder, HashingEmbedder, RemoteEmbedder};
@@ -157,6 +157,8 @@ pub struct SyncStats {
     /// Passages left alone because they are confidential and the embedder is not local.
     pub skipped_confidential: usize,
     pub embedded: usize,
+    /// Passages that took the vector of an identical passage instead of being embedded again.
+    pub reused: usize,
     pub kept: usize,
     pub removed: usize,
 }
@@ -196,6 +198,9 @@ pub struct Retriever {
     vocab: ibos_search::fuzzy::VocabCache,
 }
 
+/// A vector row to write: chunk id, document id, content hash, scale, int8 bytes.
+type VecRow = (i64, i64, Vec<u8>, f64, Vec<u8>);
+
 /// Principal stored for an empty ACL. Callers cannot present it: principals containing NUL are dropped in `search`.
 const NOBODY: &str = "\u{0}nobody";
 
@@ -203,8 +208,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The whole BLAKE3 hash of a passage: two passages share a vector only if their text is identical.
 fn chunk_hash(text: &str) -> Vec<u8> {
-    blake3::hash(text.as_bytes()).as_bytes()[..8].to_vec()
+    blake3::hash(text.as_bytes()).as_bytes().to_vec()
 }
 
 impl Retriever {
@@ -226,6 +232,7 @@ impl Retriever {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS vec_chunks(chunk_id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL, h BLOB NOT NULL, scale REAL NOT NULL, v BLOB NOT NULL);
+             CREATE INDEX IF NOT EXISTS vec_chunks_h ON vec_chunks(h);
              CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
              {}
              {}",
@@ -300,31 +307,26 @@ impl Retriever {
 
     // ---- vector index ---------------------------------------------------------------------------------------------
     /// Bring the vector table in line with the FTS index: embed new or changed passages, drop vanished ones.
-    /// Passages are matched by a hash of their text, so a changed file is re-embedded and a reused row id can never keep a
-    /// stale vector. Does not hold the database lock while the embedder runs.
+    ///
+    /// Passages are matched by the BLAKE3 hash of their whole text. A passage keeps its vector if it still has one under the
+    /// same row id and hash; a passage with a new row id (its file was re-indexed) takes the vector of any passage with the
+    /// same text, so editing one paragraph embeds only that paragraph. Vectors are tied to the embedder's id: another model
+    /// discards them all. Passages are read a page at a time (never all in memory), and the database lock is not held while the
+    /// embedder runs. A confidential passage is skipped before anything else, so it is neither sent to a remote embedder nor
+    /// given a vector.
     pub fn sync_vectors(&self, progress: Option<&dyn Fn(usize, usize)>) -> Result<SyncStats, RetrievalError> {
+        const PAGE: usize = 256;
+        const BATCH: usize = 64;
         let emb = self.embedder.clone().ok_or_else(|| EmbedError::Request("no embedder configured".into()))?;
         let model = emb.id();
-        let (todo, mut stats) = {
+        let dim = emb.dim();
+        let mut stats = SyncStats::default();
+        let (total, confidential_docs) = {
             let db = lock(&self.db);
-            let mut stats = SyncStats::default();
             if Self::meta(&db, "vec_model").as_deref() != Some(model.as_str()) {
                 stats.removed += db.execute("DELETE FROM vec_chunks", [])?;
                 Self::set_meta(&db, "vec_model", &model)?;
             }
-            stats.removed +=
-                db.execute("DELETE FROM vec_chunks WHERE chunk_id NOT IN (SELECT rowid FROM chunks)", [])?;
-            let mut have = std::collections::HashMap::new();
-            {
-                let mut st = db.prepare("SELECT chunk_id, doc_id, h FROM vec_chunks")?;
-                for r in
-                    st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))))?
-                {
-                    let (id, v) = r?;
-                    have.insert(id, v);
-                }
-            }
-            let mut todo: Vec<(i64, i64, String, Vec<u8>)> = Vec::new();
             // Confidential passages are only given to an embedder that keeps text on this machine.
             let mut confidential_docs: HashSet<i64> = HashSet::new();
             if !emb.is_local() {
@@ -344,42 +346,108 @@ impl Retriever {
                     stats.removed += db.execute("DELETE FROM vec_chunks WHERE doc_id=?1", [d])?;
                 }
             }
-            let mut st = db.prepare("SELECT rowid, doc_id, text FROM chunks")?;
-            for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
-                let (id, doc, text) = r?;
-                if confidential_docs.contains(&doc) {
-                    stats.skipped_confidential += 1;
-                    continue;
-                }
-                let h = chunk_hash(&text);
-                match have.get(&id) {
-                    Some((d, old)) if *old == h && *d == doc => stats.kept += 1,
-                    _ => todo.push((id, doc, text, h)),
-                }
-            }
-            (todo, stats)
+            let total: i64 = db.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+            (usize::try_from(total).unwrap_or(0), confidential_docs)
         };
-        let total = todo.len();
-        for (done, batch) in todo.chunks(64).enumerate() {
-            let texts: Vec<&str> = batch.iter().map(|t| t.2.as_str()).collect();
-            let vs = emb.embed(&texts)?;
-            let db = lock(&self.db);
-            let tx = db.unchecked_transaction()?;
-            for ((id, doc, _, h), mut v) in batch.iter().zip(vs) {
-                embed::normalise(&mut v);
-                let (scale, q) = vectors::quantise(&v);
-                tx.execute(
-                    "INSERT OR REPLACE INTO vec_chunks(chunk_id, doc_id, h, scale, v) VALUES(?1,?2,?3,?4,?5)",
-                    params![id, doc, h, f64::from(scale), vectors::i8_to_bytes(&q)],
-                )?;
+        // with no vectors yet there is nothing to copy, so skip the look-up by hash (the first sync of a large index)
+        let can_reuse: bool = lock(&self.db).query_row("SELECT EXISTS(SELECT 1 FROM vec_chunks)", [], |r| r.get(0))?;
+        let (mut last, mut seen) = (0_i64, 0_usize);
+        loop {
+            // what this page needs, decided under the lock
+            let mut todo: Vec<(i64, i64, String, Vec<u8>)> = Vec::new();
+            let mut copies: Vec<VecRow> = Vec::new();
+            let mut upgrade: Vec<(i64, Vec<u8>)> = Vec::new();
+            let page_len = {
+                let db = lock(&self.db);
+                let rows: Vec<(i64, i64, String)> = {
+                    let mut st = db.prepare_cached(
+                        "SELECT rowid, doc_id, text FROM chunks WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+                    )?;
+                    st.query_map(params![last, PAGE as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<_, _>>()?
+                };
+                let (Some(first), Some(end)) = (rows.first(), rows.last()) else { break };
+                let (lo, hi) = (first.0, end.0);
+                last = hi;
+                let mut have: std::collections::HashMap<i64, (i64, Vec<u8>)> = std::collections::HashMap::new();
+                {
+                    let mut st = db.prepare_cached(
+                        "SELECT chunk_id, doc_id, h FROM vec_chunks WHERE chunk_id BETWEEN ?1 AND ?2",
+                    )?;
+                    for r in st.query_map([lo, hi], |r| {
+                        Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)))
+                    })? {
+                        let (id, v) = r?;
+                        have.insert(id, v);
+                    }
+                }
+                let mut by_hash =
+                    db.prepare_cached("SELECT scale, v FROM vec_chunks WHERE h=?1 AND length(v)=?2 LIMIT 1")?;
+                for (id, doc, text) in &rows {
+                    if confidential_docs.contains(doc) {
+                        stats.skipped_confidential += 1;
+                        continue;
+                    }
+                    let h = chunk_hash(text);
+                    match have.get(id) {
+                        Some((d, old)) if *d == *doc && *old == h => stats.kept += 1,
+                        // rows written before the full hash was kept hold its first 8 bytes
+                        Some((d, old)) if *d == *doc && old.len() == 8 && old[..] == h[..8] => {
+                            stats.kept += 1;
+                            upgrade.push((*id, h));
+                        }
+                        _ => {
+                            let same: Option<(f64, Vec<u8>)> = if can_reuse {
+                                by_hash.query_row(params![h, dim as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+                            } else {
+                                None
+                            };
+                            match same {
+                                Some((scale, v)) => copies.push((*id, *doc, h, scale, v)),
+                                None => todo.push((*id, *doc, text.clone(), h)),
+                            }
+                        }
+                    }
+                }
+                rows.len()
+            };
+            let mut fresh: Vec<VecRow> = Vec::new();
+            for batch in todo.chunks(BATCH) {
+                let texts: Vec<&str> = batch.iter().map(|t| t.2.as_str()).collect();
+                let vs = emb.embed(&texts)?;
+                for ((id, doc, _, h), mut v) in batch.iter().zip(vs) {
+                    embed::normalise(&mut v);
+                    let (scale, q) = vectors::quantise(&v);
+                    fresh.push((*id, *doc, h.clone(), f64::from(scale), vectors::i8_to_bytes(&q)));
+                }
             }
-            tx.commit()?;
-            stats.embedded += batch.len();
+            stats.embedded += fresh.len();
+            stats.reused += copies.len();
+            if !fresh.is_empty() || !copies.is_empty() || !upgrade.is_empty() {
+                let db = lock(&self.db);
+                let tx = db.unchecked_transaction()?;
+                {
+                    let mut put = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO vec_chunks(chunk_id, doc_id, h, scale, v) VALUES(?1,?2,?3,?4,?5)",
+                    )?;
+                    for (id, doc, h, scale, v) in copies.iter().chain(&fresh) {
+                        put.execute(params![id, doc, h, scale, v])?;
+                    }
+                    let mut up = tx.prepare_cached("UPDATE vec_chunks SET h=?2 WHERE chunk_id=?1")?;
+                    for (id, h) in &upgrade {
+                        up.execute(params![id, h])?;
+                    }
+                }
+                tx.commit()?;
+            }
+            seen += page_len;
             if let Some(p) = progress {
-                p(((done + 1) * 64).min(total), total);
+                p(seen.min(total), total);
             }
         }
         let db = lock(&self.db);
+        // vectors of passages that no longer exist; kept until now so that moved passages could be copied
+        stats.removed += db.execute("DELETE FROM vec_chunks WHERE chunk_id NOT IN (SELECT rowid FROM chunks)", [])?;
         let gen_: i64 = Self::meta(&db, "vec_gen").and_then(|s| s.parse().ok()).unwrap_or(0);
         Self::set_meta(&db, "vec_gen", &(gen_ + 1).to_string())?;
         Self::set_meta(&db, "vec_dim", &emb.dim().to_string())?;
@@ -486,25 +554,39 @@ impl Retriever {
         Ok(Vec::new())
     }
 
-    fn passage(&self, id: i64) -> Result<Option<Passage>, RetrievalError> {
+    /// The passages with these ids, in one query (ids that no longer exist are absent from the result).
+    fn passages(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, Passage>, RetrievalError> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
         let db = lock(&self.db);
-        let mut st = db.prepare_cached(
-            "SELECT c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid=?1",
-        )?;
-        let mut rows = st.query_map([id], |r| {
-            Ok(Passage {
-                chunk_id: id,
-                doc_id: r.get(0)?,
-                title: r.get(1)?,
-                path: r.get(2)?,
-                page: r.get(3)?,
-                text: r.get(4)?,
-                score: 0.0,
-                lexical_rank: None,
-                dense_rank: None,
-            })
-        })?;
-        Ok(rows.next().transpose()?)
+        // SQLite allows at least 999 variables; candidates are capped far below that
+        for part in ids.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let mut st = db.prepare_cached(&format!(
+                "SELECT c.rowid, c.doc_id, d.title, d.path, c.page, c.text FROM chunks c JOIN docs d ON d.id=c.doc_id WHERE c.rowid IN ({marks})"
+            ))?;
+            let rows = st.query_map(params_from_iter(part.iter()), |r| {
+                let id: i64 = r.get(0)?;
+                Ok((
+                    id,
+                    Passage {
+                        chunk_id: id,
+                        doc_id: r.get(1)?,
+                        title: r.get(2)?,
+                        path: r.get(3)?,
+                        page: r.get(4)?,
+                        text: r.get(5)?,
+                        score: 0.0,
+                        lexical_rank: None,
+                        dense_rank: None,
+                    },
+                ))
+            })?;
+            for r in rows {
+                let (id, p) = r?;
+                out.insert(id, p);
+            }
+        }
+        Ok(out)
     }
 
     // ---- search ---------------------------------------------------------------------------------------------------
@@ -538,8 +620,11 @@ impl Retriever {
         };
         let top = ranked.first().map_or(1.0, |r| r.1).max(f32::EPSILON);
         let mut passages = Vec::new();
-        for (id, s) in ranked.into_iter().take(q.candidates) {
-            if let Some(mut p) = self.passage(id)? {
+        let wanted: Vec<(i64, f32)> = ranked.into_iter().take(q.candidates).collect();
+        let ids: Vec<i64> = wanted.iter().map(|w| w.0).collect();
+        let mut found = self.passages(&ids)?;
+        for (id, s) in wanted {
+            if let Some(mut p) = found.remove(&id) {
                 p.score = s / top;
                 p.lexical_rank = lexical.iter().position(|x| *x == id).map(|i| i + 1);
                 p.dense_rank = dense.as_ref().and_then(|d| d.iter().position(|x| *x == id)).map(|i| i + 1);
