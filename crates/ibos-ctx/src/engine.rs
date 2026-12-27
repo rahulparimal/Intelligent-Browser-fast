@@ -91,6 +91,10 @@ impl Built {
     }
 }
 
+/// Says whether the lines it is given, read one after the other, hold a value that is private when taken together and in no single
+/// line (a value a page shows in pieces).
+pub type JointCheck = Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
+
 /// Owns all per-task context state.
 pub struct ContextEngine {
     cfg: ContextConfig,
@@ -106,6 +110,7 @@ pub struct ContextEngine {
     /// `off`, when they are outside the viewport. Handles only: no text is kept here.
     known: Arc<std::collections::HashSet<u32>>,
     restart_log: bool,
+    joint: Option<JointCheck>,
 }
 
 /// The blocks the model has been sent, and the page as they leave it.
@@ -125,6 +130,25 @@ struct LogState {
     screen: Screen,
     /// The notations a block of this log has explained already (`NOTE_*`): each is explained the first time it is used.
     explained: u8,
+    /// The text of every line this log has written, in the order the model was sent them (a line that was replaced since is here
+    /// too: the model can still read it in an earlier block).
+    shown: Vec<String>,
+}
+
+/// The words of a line of the view that the page wrote: without the handle and the role of a line the model can act on, and without
+/// the mark of a heading, an image or a quoted line.
+fn piece(r: &ViewRow) -> String {
+    let t = r.text.as_str();
+    if r.key.is_some() {
+        let mut w = t.splitn(3, ' ');
+        return w.nth(2).unwrap_or("").to_owned();
+    }
+    for mark in ["# ", "- ", "img "] {
+        if let Some(rest) = t.strip_prefix(mark) {
+            return rest.to_owned();
+        }
+    }
+    t.to_owned()
 }
 
 /// Where the viewport is on the cumulative page.
@@ -170,6 +194,7 @@ impl ContextEngine {
             log: None,
             known: Arc::default(),
             restart_log: false,
+            joint: None,
         }
     }
 
@@ -256,6 +281,12 @@ impl ContextEngine {
         }
     }
 
+    /// From now on the log starts again rather than append a block whose lines, read after the lines it has written already, hold a
+    /// value that no single line holds. `None` switches the check off.
+    pub fn set_joint_check(&mut self, check: Option<JointCheck>) {
+        self.joint = check;
+    }
+
     /// Ask for the next prompt to start a new log (a new private label was used, so no earlier block may be sent again).
     pub fn restart_log(&mut self) {
         self.restart_log = true;
@@ -274,6 +305,7 @@ impl ContextEngine {
             this.restart_log = false;
             // a new log starts from what is on screen
             let rows = screen_rows(snap);
+            let shown: Vec<String> = rows.iter().map(piece).collect();
             this.known = Arc::new(snap.elems.iter().filter(|(_, e)| !e.off).map(|(h, _)| h).collect());
             let block = prompt.tail.clone();
             let tokens = this.tok.count(&block);
@@ -290,6 +322,7 @@ impl ContextEngine {
                 cut,
                 screen,
                 explained: 0,
+                shown,
             });
             false
         };
@@ -306,6 +339,19 @@ impl ContextEngine {
             return restart_block(self);
         }
         let Some(delta) = diff(&log.rows, &rows) else { return restart_block(self) };
+        let fresh: Vec<String> = delta
+            .changed
+            .iter()
+            .chain(delta.regions.iter().flat_map(|r| r.lines.iter()))
+            .chain(delta.added.iter())
+            .map(piece)
+            .collect();
+        if let Some(joint) = self.joint.clone()
+            && !fresh.is_empty()
+            && joint(&[log.shown.as_slice(), fresh.as_slice()].concat())
+        {
+            return restart_block(self);
+        }
         let mut block = self.history.lines_after(log.last_n).join("\n");
         if !block.is_empty() {
             block.push('\n');
@@ -369,6 +415,7 @@ impl ContextEngine {
             log.explained |= explained_now;
             log.block_tokens.push(delta_tokens);
             log.blocks.push(block);
+            log.shown.extend(fresh);
             log.rows = rows;
             log.screen = screen;
             self.known = Arc::new(snap.elems.keys().collect());
@@ -637,6 +684,21 @@ mod tests {
             assert_eq!(got, want, "step {n}");
         }
         assert_eq!(step(&mut e, 29, snap("u2", 60, Some("v29"))).prompt.blocks.len(), 1, "after 24 appended blocks");
+    }
+
+    #[test]
+    fn a_block_that_completes_a_value_with_the_lines_the_log_has_written_starts_the_log_again() {
+        let both = |l: &[String]| l.iter().any(|x| x == "piece one") && l.iter().any(|x| x == "piece two");
+        let mut e = log_engine(CLAUDE);
+        e.set_joint_check(Some(Arc::new(both)));
+        step(&mut e, 1, snap("u", 60, Some("piece one")));
+        let b = step(&mut e, 2, snap("u", 60, Some("piece two")));
+        assert_eq!(b.prompt.blocks.len(), 1, "the second piece would sit in a block next to the first");
+        assert!(!b.prompt.tail.contains("piece one"));
+        // without the check the same two steps append
+        let mut e = log_engine(CLAUDE);
+        step(&mut e, 1, snap("u", 60, Some("piece one")));
+        assert_eq!(step(&mut e, 2, snap("u", 60, Some("piece two"))).prompt.blocks.len(), 2);
     }
 
     #[test]

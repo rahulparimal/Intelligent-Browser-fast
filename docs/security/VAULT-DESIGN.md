@@ -90,6 +90,11 @@ All text bound for the model, the audit log, the step log, the progress output o
   as either half, which finds a value that a page splits over a title and a heading, two fields, or two paragraphs with a button
   between them. A number of fewer than 8 digits is found only as typed, so a saved PIN does not empty the page numbers `1 2 3 4 5 6`.
 
+- in the prompt log (fourth round, C121): the lines a log has written are read one after the other, and a block that would complete
+  a value with the lines before it makes the log start again. Pieces are found when they follow each other in the order they were
+  shown; a page that shows other lines between the pieces is not found by this check (each piece did reach the model, one per
+  request, in the stateless views too).
+
 Not found, by design or for lack of a cheap rule: a value shown reversed; the first 12 digits of a card followed by `****`, or
 its last 4 digits alone; a date in three separate drop-downs; a value that a page spells one character per element when the
 characters are not neighbours; a value in a language of month names that is not listed; any other encoding that a page's script

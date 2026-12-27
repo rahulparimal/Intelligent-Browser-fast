@@ -804,6 +804,15 @@ impl Agent {
                     .take(MAX_BASELINE)
                     .collect();
                 let log_on = self.cfg.append_log && self.cfg.compact_view;
+                // C121: pieces of a value shown one after the other in the same place sit in different blocks of the log, which the
+                // model reads together: a block that would complete one starts the log again
+                ctx.set_joint_check(self.redactor_for(Layer::PageAcross, &used_labels).filter(|_| log_on).map(|r| {
+                    Arc::new(move |lines: &[String]| {
+                        let mut copy = lines.to_vec();
+                        redact_pieces(&r, &mut copy);
+                        copy != lines
+                    }) as ibos_ctx::JointCheck
+                }));
                 // C117: the list a `more` returned stays in an append-only log. Once one of its rows is not what it was (renamed,
                 // gone), the list is no longer true: the log starts again, and the old list goes with it.
                 if log_on && !listed_by_more.is_empty() {

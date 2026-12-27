@@ -212,3 +212,38 @@ async fn c119_a_value_that_enters_the_vault_mid_run_leaves_the_earlier_blocks() 
         assert!(o.prompts.len() >= 6, "{}: the script ran ({} requests)", m.0, o.prompts.len());
     }
 }
+
+/// C121: a value a page shows in pieces, one after the other in the same place, is in no single prompt. The append-only log used to
+/// hold every piece in its blocks; no request may hold them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn c121_a_value_shown_in_pieces_is_not_in_one_log_prompt() {
+    let Some((_b, p)) = browser().await else { return };
+    for parts in [["S3cr3t", "&Canar", "y 4471"], ["4242 42", "42 4242", "4242"]] {
+        let body = format!(
+            "{}<button onclick=\"window.i=(window.i||0)+1;x.textContent=P[i]\">Go on</button><p id=x>{}</p><script>P={}</script>",
+            filler(12),
+            parts[0].replace('&', "&amp;"),
+            serde_json::to_string(&parts).unwrap()
+        );
+        let (base, _) = serve(vec![("/p", page("T", &body))]).await;
+        for m in MODES {
+            let u = format!("{base}/p");
+            let o = run_v(&p, m, move |r, n, _| match n {
+                0 => go(&u),
+                1 | 2 => click(h(r, "btn", "Go on")),
+                _ => done(),
+            })
+            .await;
+            assert!(o.prompts.len() >= 4, "{}: the script ran", m.0);
+            for (i, pr) in o.prompts.iter().enumerate() {
+                let pr = without_ports(pr);
+                assert!(
+                    !parts.iter().all(|x| pr.lines().any(|l| l == *x)),
+                    "c121/{}: prompt {i} holds every piece of the value:\n{}",
+                    m.0,
+                    pr.lines().filter(|l| parts.iter().any(|x| l.contains(x))).collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+    }
+}
