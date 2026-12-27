@@ -391,6 +391,10 @@ impl Retriever {
             if Self::meta(&db, "vec_model").as_deref() != Some(model.as_str()) {
                 stats.removed += db.execute("DELETE FROM vec_chunks", [])?;
                 Self::set_meta(&db, "vec_model", &model)?;
+                // the vectors in memory are the old model's: they go now, and the generation says so, so that a sync that fails
+                // half way leaves a search with no vectors and a note, not with the old model's vectors
+                let gen_: i64 = Self::meta(&db, "vec_gen").and_then(|s| s.parse().ok()).unwrap_or(0);
+                Self::set_meta(&db, "vec_gen", &(gen_ + 1).to_string())?;
             }
             // Confidential passages are only given to an embedder that keeps text on this machine.
             let mut confidential_docs: HashSet<i64> = HashSet::new();
@@ -716,11 +720,26 @@ impl Retriever {
         } else {
             // The vectors held in memory, or even the vector table, can lag behind the passages (a file was indexed again and a new
             // passage took the row id of a deleted one): keep a candidate only if its vector belongs to this very passage.
-            let d = match self.dense_candidates(q, &hidden)? {
-                Some(ids) => Some(self.current_vectors(&ids)?),
-                None => None,
+            // Vectors made by another model than the one configured now are not comparable with this query's vector: they are
+            // treated as absent, and the note says why.
+            let other_model = self
+                .embedder
+                .as_ref()
+                .is_some_and(|e| Self::meta(&lock(&self.db), "vec_model").is_some_and(|m| m != e.id()));
+            let d = if other_model {
+                None
+            } else {
+                match self.dense_candidates(q, &hidden)? {
+                    Some(ids) => Some(self.current_vectors(&ids)?),
+                    None => None,
+                }
             };
-            if d.is_none() {
+            if other_model {
+                notes.push(
+                    "the stored vectors were made by another embedding model: fell back to keyword search (run `index --embed`)"
+                        .to_string(),
+                );
+            } else if d.is_none() {
                 notes.push("no vectors available: fell back to keyword search (run `index --embed`)".to_string());
             }
             d

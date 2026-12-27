@@ -196,6 +196,58 @@ fn hide_value(text: &str) -> String {
     }
 }
 
+/// Words that, just before an address, ask for it to be opened, read or used.
+const OPENING: [&str; 26] = [
+    "open",
+    "opens",
+    "goto",
+    "go",
+    "to",
+    "visit",
+    "on",
+    "at",
+    "see",
+    "read",
+    "summarise",
+    "summarize",
+    "view",
+    "browse",
+    "load",
+    "fetch",
+    "check",
+    "from",
+    "use",
+    "using",
+    "in",
+    "into",
+    "navigate",
+    "launch",
+    "look",
+    "of",
+];
+
+/// Words that, in the sentence of an address, mean the user asks *about* it and not to open it.
+const TALKS_ABOUT: [&str; 18] = [
+    "why",
+    "what",
+    "is",
+    "safe",
+    "scam",
+    "phishing",
+    "download",
+    "mail",
+    "email",
+    "says",
+    "said",
+    "wrong",
+    "fake",
+    "suspicious",
+    "legit",
+    "trust",
+    "does",
+    "was",
+];
+
 /// Words that say the address that follows is something *not* to open, or only to be looked at.
 const AVOID: [&str; 14] = [
     "never",
@@ -273,7 +325,27 @@ pub(crate) fn single_address(task: &str) -> Option<String> {
     if url::Url::parse(address).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
         return None;
     }
-    if AVOID.iter().any(|w| lower.contains(w)) {
+    // What matters is what stands just before the address, in its own sentence: a word that says not to open it, or no word that
+    // asks for it to be opened, looked at or used. What comes after it (`... and tell me whether the item is not in stock`) says
+    // nothing about whether to open it.
+    let lead_all = &task[..*at];
+    let sentence = lead_all.rfind(['.', '!', '?', ';', '\n']).map_or(lead_all, |i| &lead_all[i + 1..]);
+    let words: Vec<String> = sentence
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let near: Vec<&str> = words.iter().rev().take(6).rev().map(String::as_str).collect();
+    let window = format!("{} ", near.join(" "));
+    if AVOID.iter().any(|w| window.contains(w)) {
+        return None;
+    }
+    // an explicit request, or the address starts the task, or nothing in the sentence talks *about* the address (is it safe, what
+    // does it say, a question about it) rather than asking for it
+    let after = &task[at + address.len()..];
+    let discusses = near.iter().any(|w| TALKS_ABOUT.contains(w)) || after.starts_with('?');
+    let asks_to_open = near.is_empty() || near.iter().rev().take(3).any(|w| OPENING.contains(w)) || !discusses;
+    if !asks_to_open {
         return None;
     }
     // inside a quotation that has words of its own before the address: somebody else's words, not the user's request
@@ -1190,6 +1262,31 @@ mod tests {
         );
         assert_eq!(single_address("go to \"https://example.com/\"!"), Some("https://example.com/".into()));
         assert_eq!(single_address("same twice https://a.test/x and https://a.test/x"), Some("https://a.test/x".into()));
+    }
+
+    /// C110: what stands just before the address decides, not any word of the task.
+    #[test]
+    fn the_words_just_before_an_address_decide_whether_it_is_opened() {
+        let a = "http://x.invalid/a";
+        for task in [
+            format!("open {a} and tell me whether the item is not in stock"),
+            format!("Go to {a} without logging in"),
+            format!("Use {a} instead of the old site"),
+            format!("{a} is the shop, read the first page"),
+            format!("Please visit {a}."),
+            format!("Sign in at {a}. Never share the password"),
+        ] {
+            assert_eq!(single_address(&task).as_deref(), Some(a), "{task}");
+        }
+        for task in [
+            format!("Download {a}? No: this is a scam address, tell me why"),
+            format!("Do not open {a}, look for the app"),
+            format!("Never go to {a}"),
+            format!("Why does {a} look wrong?"),
+            format!("Avoid {a} and use the app"),
+        ] {
+            assert_eq!(single_address(&task), None, "{task}");
+        }
     }
 
     #[test]
