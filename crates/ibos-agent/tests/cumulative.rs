@@ -118,7 +118,8 @@ async fn an_off_screen_button_renamed_from_next_to_buy_now_is_judged_as_buy_now(
                 scroll("down")
             }
             2 => click(h(r, "btn", "Save draft")),
-            3 => click(*n2.lock().unwrap()),
+            // a handle that the prompt does not list is first recorded, and refused once
+            3 | 4 => click(*n2.lock().unwrap()),
             _ => done(),
         })
         .await;
@@ -213,7 +214,9 @@ async fn a_queued_click_on_a_remembered_line_is_still_checked_against_what_it_wa
         assert!(q.len() >= 4, "{}: ({} requests)", m.0, q.len());
         let all = format!("{:?} {asked:?}", steps(&r));
         assert!(
-            all.contains("not what it was") || asked.iter().any(|a| a.contains("Delete everything")),
+            all.contains("not what it was")
+                || all.contains("was not run: it was not yet recorded")
+                || asked.iter().any(|a| a.contains("Delete everything")),
             "{}: the changed target was neither refused nor put to the guard:\n{all}",
             m.0
         );

@@ -31,6 +31,11 @@ pub struct NodeIdentity {
     pub text: std::collections::BTreeSet<String>,
     /// The same for the values of the text fields around it.
     pub values: std::collections::BTreeSet<String>,
+    /// The numbers in the text around it. A number that changes is not another row (a counter, a clock), so [`compare`](Self::compare)
+    /// does not look at them; a row that has the numbers another row had is (see [`took_the_place_of`](Self::took_the_place_of)).
+    pub numbers: std::collections::BTreeSet<String>,
+    /// How often its document had changed when this was taken (see [`RawObservation::changes`]); -1 if that is not known.
+    pub changes: i64,
 }
 
 /// How an element now compares with what it was when it was chosen.
@@ -77,6 +82,19 @@ impl NodeIdentity {
         }
         Sameness::Same
     }
+
+    /// Whether an element that was `then` and is `self` now stands where `other`, an element of the same page, stood then: it has
+    /// the name `other` had, or (of two elements with one name, the buttons of a list) the numbers of `other`'s row. A list whose
+    /// rows differ in their numbers only (`Ticket 112 [Close]`) and that is re-sorted looks like this, and a counter or a clock does not.
+    #[must_use]
+    pub fn took_the_place_of(&self, then: &Self, other: &Self) -> bool {
+        if other.role != then.role {
+            return false;
+        }
+        let (was, now, theirs) = (norm(&then.name), norm(&self.name), norm(&other.name));
+        (was != now && now == theirs && !now.is_empty())
+            || (was == theirs && self.numbers != then.numbers && self.numbers == other.numbers)
+    }
 }
 
 /// Raw material for the distiller: the accessibility tree and layout rectangles, as the browser sent them (not parsed here, so
@@ -90,6 +108,9 @@ pub struct RawObservation {
     /// `DOMSnapshot.captureSnapshot` result.
     pub dom: Box<RawValue>,
     pub viewport: Viewport,
+    /// How often the document had changed just before this was read: what is read from the page while the count is still the same is
+    /// what this observation shows. -1 if it is not known.
+    pub changes: i64,
 }
 
 #[derive(Clone)]
@@ -499,6 +520,7 @@ impl Page {
     /// Fetch what the distiller needs: accessibility tree, layout rectangles, URL, title and viewport.
     pub async fn observe_raw(&self) -> Result<RawObservation, CdpError> {
         let s = Some(self.session.as_str());
+        let changes = self.changes().await;
         let (ax, dom, viewport, url, title) = tokio::try_join!(
             self.conn.call_raw("Accessibility.getFullAXTree", json!({}), s),
             self.conn.call_raw(
@@ -510,7 +532,13 @@ impl Page {
             self.url(),
             self.title(),
         )?;
-        Ok(RawObservation { url, title, ax, dom, viewport })
+        Ok(RawObservation { url, title, ax, dom, viewport, changes })
+    }
+
+    /// How often the document has changed since it was opened, -1 if that is not known.
+    async fn changes(&self) -> i64 {
+        let n = self.evaluate("window.__ibosQuiet ? window.__ibosQuiet.n : -1").await;
+        n.ok().and_then(|v| v.as_i64()).unwrap_or(-1)
     }
 
     /// The stable backend node id of the first element matching a CSS selector, if any.
@@ -579,7 +607,8 @@ impl Page {
                     if (n.shadowRoot) for (let c = n.shadowRoot.firstChild; c; c = c.nextSibling) walk(c);
                 };
                 walk(root);
-                return { t: new Set(words(t.join(' '))), v: new Set(words(v.join(' '))) };
+                const text = t.join(' ');
+                return { t: new Set(words(text)), v: new Set(words(v.join(' '))), n: new Set(text.match(/\d+/g) || []) };
             };
             // the nearest ancestor that has words besides the element's own, and up to two more levels (stopping at a row or a
             // list item); not so far up that it holds the page
@@ -593,7 +622,9 @@ impl Page {
                 levels++;
                 if (levels >= 3 || a.matches(ROW)) break;
             }
-            return JSON.stringify({ t: best ? [...best.t].sort() : [], v: best ? [...best.v].sort() : [] });
+            // changes inside a shadow tree, or of a document in a frame, are not in the count of the page
+            const q = window.__ibosQuiet, c = q && window === window.top && el.getRootNode() === document ? q.n : -1;
+            return JSON.stringify({ t: best ? [...best.t] : [], v: best ? [...best.v] : [], n: best ? [...best.n] : [], c });
         }";
         let Some((role, name, disabled)) = self.partial_ax(backend_id).await? else { return Ok(None) };
         let around = self.call_on(backend_id, WHERE, json!([])).await.unwrap_or_default();
@@ -603,7 +634,8 @@ impl Page {
                 .as_array()
                 .map_or_else(Default::default, |a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
         };
-        Ok(Some(NodeIdentity { role, name, disabled, text: set("t"), values: set("v") }))
+        let changes = around["c"].as_i64().unwrap_or(-1);
+        Ok(Some(NodeIdentity { role, name, disabled, text: set("t"), values: set("v"), numbers: set("n"), changes }))
     }
 
     /// [`identity_of`](Self::identity_of) for many elements at once (their calls overlap), as the page is now. Elements that are

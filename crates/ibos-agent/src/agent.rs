@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,90 @@ struct Expansion<'a> {
 const MORE_DEFAULT: usize = 25;
 const MORE_MAX: usize = 200;
 
-/// How many of the elements shown have their identity taken beside the model's reply.
+/// How many of the elements shown have their identity taken beside the model's reply. An action on any other element is refused
+/// once, and the element is then the first whose identity is taken.
 const MAX_BASELINE: usize = 200;
+
+/// The words (2 letters or more, lower case) and the numbers of a text of the page view, without its state (`[checked]`), the value
+/// of a field, a marker of a withheld value and a last word that was cut.
+fn words_of(text: &str) -> BTreeSet<String> {
+    let text = &text[..text.find(" = \"").unwrap_or(text.len())];
+    let mut plain = String::new();
+    let mut depth = 0u32;
+    for c in text.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let cut = plain.trim_end().ends_with("...");
+    let mut words: Vec<String> = Vec::new();
+    let mut kind = 0;
+    for c in plain.to_lowercase().chars() {
+        let k = if c.is_ascii_digit() { 1 } else { u8::from(c.is_alphabetic()) * 2 };
+        match words.last_mut() {
+            Some(w) if k != 0 && k == kind => w.push(c),
+            _ if k != 0 => words.push(c.to_string()),
+            _ => {}
+        }
+        kind = k;
+    }
+    if cut {
+        words.pop();
+    }
+    words.into_iter().filter(|w| w.chars().nth(1).is_some() || w.bytes().all(|b| b.is_ascii_digit())).collect()
+}
+
+/// Whether `action` may only run on an element of which it was recorded what it was when it was shown. Not for typing into a heading or
+/// a line of text (`shown` is `role text`): those never become a field, and the error of the attempt says so. A handle that was never
+/// shown and is on no page is refused by the guard.
+fn needs_record(action: &Action, shown: Option<&str>) -> bool {
+    let passive = |s: &str| {
+        let role = s.split(' ').next().unwrap_or("");
+        role == "text" || (role.len() == 2 && role.starts_with('h'))
+    };
+    shown.is_some_and(|s| matches!(action, Action::Click { .. }) || !passive(s))
+}
+
+/// What the prompt said about the elements the model may act on: enough to tell whether an identity that was taken a little later
+/// still describes the same thing.
+#[derive(Default)]
+struct Shown {
+    /// The count of changes of the document when it was read (see [`RawObservation::changes`]).
+    changes: i64,
+    /// The words of each element, and those of the row (the block) it was shown in.
+    own: HashMap<u32, BTreeSet<String>>,
+    rows: HashMap<u32, BTreeSet<String>>,
+}
+
+impl Shown {
+    /// Does `id` describe what was shown under `h`? Yes if the document has not changed in between; else if every word that was
+    /// shown for the element is in its name, and no word of its row is missing now. A number that is missing in the row may be a
+    /// clock or a counter: it counts only if the row has the numbers of another row that was shown (the rows were re-sorted).
+    fn agrees(&self, h: u32, id: &NodeIdentity) -> bool {
+        if id.changes >= 0 && id.changes == self.changes {
+            return true;
+        }
+        let name = words_of(&id.name);
+        if self.own.get(&h).is_some_and(|own| !own.is_subset(&name)) {
+            return false;
+        }
+        let Some(row) = self.rows.get(&h) else { return true };
+        let there =
+            |w: &String| name.contains(w) || id.text.contains(w) || id.numbers.contains(w) || id.values.contains(w);
+        let number = |w: &&String| w.bytes().all(|b| b.is_ascii_digit());
+        if row.iter().any(|w| !number(&w) && !there(w)) {
+            return false;
+        }
+        row.iter().filter(number).all(there)
+            || !self.rows.values().any(|other| {
+                let mut theirs = other.difference(row).filter(number).peekable();
+                theirs.peek().is_some() && theirs.all(there)
+            })
+    }
+}
 
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -384,9 +466,14 @@ fn redact_across(r: &ibos_vault::Redactor, snap: &mut ibos_ctx::Snapshot) {
     }
 }
 
-/// The handles of the lines `[N]<role> text` of a note (what `more` lists).
-fn handles_in_note(note: &str) -> Vec<u32> {
-    note.lines().filter_map(|l| l.strip_prefix('[')?.split_once("]<")?.0.parse().ok()).collect()
+/// The handle and the text of the lines `[N]<role> text` of a note (what `more` lists).
+fn lines_of_note(note: &str) -> Vec<(u32, &str)> {
+    note.lines()
+        .filter_map(|l| {
+            let (h, rest) = l.strip_prefix('[')?.split_once("]<")?;
+            Some((h.parse().ok()?, rest.split_once('>')?.1))
+        })
+        .collect()
 }
 
 /// The element an action acts on.
@@ -501,12 +588,15 @@ impl Agent {
         &self,
         action: &Action,
         baseline: &HashMap<u32, NodeIdentity>,
-        late: &std::collections::HashSet<u32>,
-        queued: bool,
+        shown: Option<&str>,
     ) -> Result<Option<String>, String> {
-        let (Action::Click { h } | Action::Type { h, .. } | Action::Select { h, .. }) = action else { return Ok(None) };
+        let Some(h) = &target_of(action) else { return Ok(None) };
         let then = baseline.get(h);
-        let now = self.page.identity_of(i64::from(*h)).await.ok().flatten();
+        let now = self
+            .page
+            .identity_of(i64::from(*h))
+            .await
+            .map_err(|e| format!("error: the target could not be checked: {e}"))?;
         let refuse = |why: &str| {
             format!(
                 "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone): {why}; nothing was done. Look at the page again",
@@ -515,14 +605,28 @@ impl Agent {
         };
         match (then, now) {
             (Some(_), None) => Err(refuse("it is gone")),
-            // a queued action runs after others that may have changed the page: a target that had no identity before them cannot be
-            // told from another element now
-            (None, Some(_)) if queued => Err(refuse("nothing was recorded of what it was")),
+            // C129: nothing says that it is still what the prompt showed (past MAX_BASELINE, too slow, or changed before it could be
+            // recorded). What it is now is no answer: the page may have been re-sorted while the model was thinking. It is recorded
+            // first beside the next reply. (A handle that is on no page is refused by the guard.)
+            (None, None) if needs_record(action, shown) => {
+                Err(format!("error: element {h} is not on the page any more. Look at the page again"))
+            }
+            (None, Some(_)) if needs_record(action, shown) => Err(format!(
+                "`{}` was not run: it was not yet recorded what that element is, so it could have become another one since; it is recorded now. Look at the page again, and repeat the action if it is still right",
+                action.describe()
+            )),
             (None, now) => Ok(now.map(|n| format!("{} {}", n.role, n.name))),
+            (Some(then), Some(now))
+                if baseline.iter().any(|(o, other)| o != h && now.took_the_place_of(then, other)) =>
+            {
+                Err(refuse("it stands now where another element of the list stood"))
+            }
             (Some(then), Some(now)) => match then.compare(&now) {
-                // an identity taken late says nothing about the name the model was shown: the guard judges the name it has now
-                Sameness::Same if late.contains(h) => Ok(Some(format!("{} {}", now.role, now.name))),
-                Sameness::Same => Ok(None),
+                // the same as when it was recorded; but the guard is also told a name that no prompt has shown (a handle remembered
+                // from an earlier page view)
+                Sameness::Same => Ok(shown
+                    .is_some_and(|s| !words_of(&now.name).is_subset(&words_of(s)))
+                    .then(|| format!("{} {}", now.role, now.name))),
                 Sameness::Renamed { .. } => Ok(Some(format!("{} {}", now.role, now.name))),
                 Sameness::Different(why) => Err(refuse(&why)),
             },
@@ -573,10 +677,15 @@ impl Agent {
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
         let mut baseline: HashMap<u32, NodeIdentity> = HashMap::new();
-        // the rows a `more` listed that the append-only log still holds, and what each was when it was listed
+        // the rows that every `more` listed whose list the append-only log still holds, and what each was when it was listed; whether
+        // one of them could not be recorded, so that its list cannot be watched
         let mut listed_by_more: HashMap<u32, NodeIdentity> = HashMap::new();
-        // the handles whose identity was taken after the reply came (see C118), not beside it
-        let mut late_taken: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut unwatched_list = false;
+        // targets that were refused because nothing was recorded of them: the first to be recorded beside the next reply; and those
+        // that were refused because the record did not agree with what was shown (once, so that a page whose text cannot be compared
+        // does not block an action for good)
+        let mut record_first: Vec<u32> = Vec::new();
+        let mut doubted: HashSet<u32> = HashSet::new();
         // handles the agent filled with private values, and the labels used: their values are hidden from the model afterwards
         let mut private_handles: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -695,7 +804,6 @@ impl Agent {
                 }
             }
             let (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta);
-            let was_queued = queued.is_some();
             if let Some(a) = queued {
                 // no observation, no distilling, no prompt: nothing is asked of the model
                 (action, usage, prompt_tokens, prefix_tokens, tail_tokens, was_delta) =
@@ -753,6 +861,8 @@ impl Agent {
                 phases.redact_us = micros(t0);
                 if fresh.url != last_url {
                     shown.clear();
+                    record_first.clear();
+                    doubted.clear();
                     last_url.clone_from(&fresh.url);
                 }
                 // The name the guard judges: for a line of plain text that got a handle because the page responds to a click on its
@@ -795,18 +905,32 @@ impl Agent {
                 };
                 let t0 = std::time::Instant::now();
                 // the elements the model may act on: what each is now is what it was when it was shown
-                // (those on screen first: the cap must not be used up by lines the log only remembers)
+                // (first those it wanted and could not have, then those on screen: the cap must not be used up by lines the log
+                // only remembers)
                 let acts = |e: &ibos_ctx::Elem| {
-                    !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
+                    e.click
+                        || !(matches!(e.role.as_str(), "text" | "+") || (e.role.len() == 2 && e.role.starts_with('h')))
                 };
                 let elems = &dist.snapshot.elems;
-                let mut actionable: Vec<i64> = elems
+                let mut taken: HashSet<u32> = HashSet::new();
+                let mut actionable: Vec<i64> = record_first
                     .iter()
-                    .filter(|(_, e)| !e.off && acts(e))
-                    .chain(elems.iter().filter(|(_, e)| e.off && acts(e)))
-                    .map(|(h, _)| i64::from(h))
+                    .copied()
+                    .chain(elems.iter().filter(|(_, e)| !e.off && acts(e)).map(|(h, _)| h))
+                    .chain(elems.iter().filter(|(_, e)| e.off && acts(e)).map(|(h, _)| h))
+                    .filter(|h| taken.insert(*h))
+                    .map(i64::from)
                     .take(MAX_BASELINE)
                     .collect();
+                let mut told = Shown { changes: fresh.changes, ..Shown::default() };
+                let mut blocks: HashMap<u32, BTreeSet<String>> = HashMap::new();
+                for (_, e) in elems.iter().filter(|(_, e)| !matches!(e.role.as_str(), "option" | "+")) {
+                    blocks.entry(e.block).or_default().extend(words_of(&e.text));
+                }
+                told.own.extend(elems.iter().filter(|(_, e)| acts(e)).map(|(h, e)| (h, words_of(&e.text))));
+                told.rows.extend(
+                    elems.iter().filter(|(_, e)| acts(e)).filter_map(|(h, e)| Some((h, blocks.get(&e.block)?.clone()))),
+                );
                 let log_on = self.cfg.append_log && self.cfg.compact_view;
                 // C121: pieces of a value shown one after the other in the same place sit in different blocks of the log, which the
                 // model reads together: a block that would complete one starts the log again
@@ -819,26 +943,31 @@ impl Agent {
                 }));
                 // C117: the list a `more` returned stays in an append-only log. Once one of its rows is not what it was (renamed,
                 // gone), the list is no longer true: the log starts again, and the old list goes with it.
-                if log_on && !listed_by_more.is_empty() {
+                if log_on && (unwatched_list || !listed_by_more.is_empty()) {
                     let ids: Vec<i64> = listed_by_more.keys().map(|h| i64::from(*h)).collect();
                     let now = self.page.identities(&ids).await;
-                    let stale = listed_by_more.iter().any(|(h, then)| {
-                        now.get(&i64::from(*h)).is_none_or(|n| !matches!(then.compare(n), Sameness::Same))
-                    });
+                    let stale = unwatched_list
+                        || listed_by_more.iter().any(|(h, then)| {
+                            now.get(&i64::from(*h)).is_none_or(|n| !matches!(then.compare(n), Sameness::Same))
+                        });
                     if stale {
                         ctx.restart_log();
-                        listed_by_more.clear();
                     }
                 }
                 // the rows this prompt lists through a note are acted on by their handle too: they get a baseline as well
-                let note_handles: Vec<u32> = note_now.as_deref().map_or_default(handles_in_note);
+                let note_lines: Vec<(u32, &str)> = note_now.as_deref().map_or_default(lines_of_note);
+                let note_handles: Vec<u32> = note_lines.iter().map(|(h, _)| *h).collect();
+                for (h, text) in note_lines {
+                    told.own.entry(h).or_default().extend(words_of(text));
+                }
                 actionable.extend(
                     note_handles.iter().map(|h| i64::from(*h)).filter(|h| !actionable.contains(h)).collect::<Vec<_>>(),
                 );
                 let built = ctx.next(StepInputs { task: &task, snapshot: dist.snapshot, note: note_now });
-                if log_on && note_handles.is_empty() && built.prompt.blocks.len() <= 1 {
-                    // the log started again without a note: nothing it remembered is left to go stale
+                if built.prompt.blocks.len() <= 1 {
+                    // the log started again: no earlier list is left in it to go stale
                     listed_by_more.clear();
+                    unwatched_list = false;
                 }
                 phases.prompt_us = micros(t0);
                 if built.plan.stop {
@@ -853,10 +982,15 @@ impl Agent {
                 // the model thinks, and while it does the identity of every element it may act on is taken
                 let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
                 baseline = seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect();
-                if log_on && !note_handles.is_empty() {
-                    // what the list said each row was, when the model read it
-                    listed_by_more =
-                        note_handles.iter().filter_map(|h| baseline.get(h).map(|i| (*h, i.clone()))).collect();
+                // C128: what this list said each row was, when the model read it. The lists before it are still in the log, and are
+                // watched for as long as they are; what a row was when it was first listed is what the oldest list says.
+                for h in note_handles.iter().filter(|_| log_on) {
+                    match baseline.get(h).filter(|i| told.agrees(*h, i)) {
+                        Some(i) => {
+                            listed_by_more.entry(*h).or_insert_with(|| i.clone());
+                        }
+                        None => unwatched_list = true,
+                    }
                 }
                 let resp = match reply {
                     Ok(r) => r,
@@ -890,22 +1024,16 @@ impl Agent {
                     Ok(mut list) => {
                         invalid = 0;
                         let first = list.remove(0);
-                        // C118: only the first MAX_BASELINE elements have an identity from beside the reply. The target of any
-                        // action of this reply without one gets it now, before the first action runs: a queued action is compared
-                        // with what its target was *before* the actions that precede it.
-                        let missing: Vec<i64> = std::iter::once(&first)
-                            .chain(list.iter())
-                            .filter_map(target_of)
-                            .filter(|h| !baseline.contains_key(h))
-                            .map(i64::from)
-                            .collect();
-                        late_taken.clear();
-                        if !missing.is_empty() {
-                            for (h, i) in self.page.identities(&missing).await {
-                                if let Ok(h) = u32::try_from(h) {
-                                    late_taken.insert(h);
-                                    baseline.insert(h, i);
-                                }
+                        // C118, C129: a target is compared with what it was when the page was shown, and with nothing else. One of
+                        // which that was not recorded, or whose record is of something else than what was shown (the page changed
+                        // between the two), is refused, now or when its turn comes, and is the first to be recorded next time.
+                        for h in std::iter::once(&first).chain(list.iter()).filter_map(target_of) {
+                            if baseline.get(&h).is_some_and(|i| !told.agrees(h, i)) && doubted.insert(h) {
+                                baseline.remove(&h);
+                            }
+                            if !baseline.contains_key(&h) && !record_first.contains(&h) {
+                                record_first.insert(0, h);
+                                record_first.truncate(MAX_BASELINE / 4);
                             }
                         }
                         pending = list.into();
@@ -982,7 +1110,7 @@ impl Agent {
             // model was shown, by the same rules and the same approval: a button that was renamed while the model thought is
             // judged by its new name, and a row that was rewritten (a re-sort) is not acted on.
             let mut refused: Option<String> = None;
-            match self.check_target(&action, &baseline, &late_taken, was_queued).await {
+            match self.check_target(&action, &baseline, element.as_deref()).await {
                 Ok(Some(now)) => {
                     let now = self.redact(Layer::TargetName, &now, &used_labels);
                     if let Some(e) = element.as_mut()
@@ -1302,8 +1430,10 @@ impl Agent {
                 Ok(self.enforce_origin("went back").await)
             }
             Action::More { h, q, skip, n, ctx } => {
+                // the page as it is now, not as it was before the model thought: what the list says a row is must be true
+                let now = self.page.observe_raw().await.ok().filter(|now| now.url == obs.url);
                 let (listed, count) = self.expand(
-                    obs,
+                    now.as_ref().unwrap_or(obs),
                     &Expansion {
                         marker: *h,
                         query: q.as_deref(),
