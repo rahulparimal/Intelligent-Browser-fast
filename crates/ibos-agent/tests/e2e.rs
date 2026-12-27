@@ -1123,3 +1123,54 @@ async fn a_risky_action_inside_a_batch_still_asks_and_is_refused_without_an_appr
     assert_eq!(r.denied, 1, "{r:?}");
     assert_eq!(page.evaluate("document.getElementById('result').textContent").await.unwrap(), json!(""));
 }
+
+#[tokio::test]
+async fn an_address_in_the_task_is_opened_without_asking_the_model() {
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    let task = format!("Sign in at {base}/. Then report the page title.");
+    let llm = Arc::new(FnLlm::new(|req: &ChatRequest, _| {
+        assert!(
+            req.prompt.tail.contains("1. go http://"),
+            "the opening is step 1 in the history:\n{}",
+            req.prompt.tail
+        );
+        assert!(req.prompt.tail.contains('[') && req.prompt.tail.contains("Sign in"), "{}", req.prompt.tail);
+        json!({"a": "done", "t": "Login", "ok": true}).to_string()
+    }));
+    let report = Agent::new(page, llm.clone(), cfg(), deny()).run(&task).await;
+    assert!(report.success, "{report:?}");
+    assert_eq!(llm.requests().len(), 1, "one model call instead of two");
+    assert_eq!(site.home_loads.load(Ordering::SeqCst), 1);
+    assert!(report.steps[0].action.starts_with("go ") && report.steps[0].usage.prompt == 0);
+}
+
+#[tokio::test]
+async fn zero_or_two_addresses_in_the_task_leave_the_first_move_to_the_model() {
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    for task in ["log in to the shop".to_owned(), format!("compare {base}/ with {base}/products")] {
+        let llm = Arc::new(FnLlm::new(|req: &ChatRequest, _| {
+            assert!(!req.prompt.tail.contains("1. go"), "{}", req.prompt.tail);
+            json!({"a": "done", "t": "x", "ok": true}).to_string()
+        }));
+        let report = Agent::new(page.clone(), llm, cfg(), deny()).run(&task).await;
+        assert!(report.success, "{report:?}");
+    }
+    assert_eq!(site.home_loads.load(Ordering::SeqCst), 0, "nothing was opened");
+}
+
+#[tokio::test]
+async fn a_blocked_address_in_the_task_receives_no_request() {
+    let Some((_b, page)) = browser().await else { return };
+    let (site, base) = serve_site().await;
+    let guard =
+        Guard::deny_risky(GuardConfig { allowed_domains: vec!["example.com".into()], ..GuardConfig::default() });
+    let llm = Arc::new(FnLlm::new(|req: &ChatRequest, _| {
+        assert!(req.prompt.tail.contains("not in the allowed domains"), "{}", req.prompt.tail);
+        json!({"a": "done", "t": "blocked", "ok": false}).to_string()
+    }));
+    let report = Agent::new(page, llm, cfg(), guard).run(&format!("open {base}/")).await;
+    assert_eq!(report.denied, 1, "{report:?}");
+    assert_eq!(site.home_loads.load(Ordering::SeqCst), 0, "the site never saw a request");
+}

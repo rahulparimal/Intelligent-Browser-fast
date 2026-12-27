@@ -159,6 +159,27 @@ fn hide_value(text: &str) -> String {
     }
 }
 
+/// The one `http(s)` address in a task, if there is exactly one: trailing punctuation is not part of it, two different addresses
+/// (or none) mean the model decides. Bare names are never guessed into addresses.
+pub(crate) fn single_address(task: &str) -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in task.split_whitespace() {
+        let word = word.trim_start_matches(['(', '[', '<', '"', '\'']);
+        if !(word.starts_with("http://") || word.starts_with("https://")) {
+            continue;
+        }
+        let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'']);
+        let Ok(u) = url::Url::parse(word) else { continue };
+        if u.host_str().is_none() {
+            continue;
+        }
+        if !found.iter().any(|f| f == word) {
+            found.push(word.to_owned());
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
 fn is_fatal(e: &CdpError) -> bool {
     matches!(e, CdpError::Closed | CdpError::Launch(_) | CdpError::Connect(_))
 }
@@ -285,7 +306,49 @@ impl Agent {
             return report(steps, ctx.usage().clone(), &self.guard, why, "", false);
         }
 
-        for n in 1..=self.cfg.max_steps {
+        // A task that names exactly one address, on a blank tab: open it without asking the model, through the same checks as a
+        // `go` the model had chosen. Recorded as step 1.
+        let mut first_step = 1;
+        if let Some(address) = single_address(task)
+            && matches!(self.page.url().await.as_deref(), Ok("" | "about:blank"))
+        {
+            let action = Action::Go { url: address };
+            let description = action.describe();
+            let outcome = match self.guard.check_action(&action, None) {
+                Verdict::Deny(reason) => {
+                    self.guard.audit(1, &json!({"action": description, "decision": "denied", "reason": reason}));
+                    reason
+                }
+                Verdict::Allow { approved } => {
+                    let outcome = match &action {
+                        Action::Go { url } => self.go(url).await,
+                        _ => Ok(String::new()),
+                    };
+                    let outcome = outcome.map_or_else(|e| format!("error: {e}"), |o| self.redact(&o, &used_labels));
+                    self.guard.audit(
+                        1,
+                        &json!({"action": description, "decision": if approved { "approved" } else { "allowed" }, "outcome": outcome}),
+                    );
+                    outcome
+                }
+            };
+            let log = StepLog {
+                n: 1,
+                action: description.clone(),
+                outcome: outcome.chars().take(300).collect(),
+                prompt_tokens: 0,
+                prefix_tokens: 0,
+                tail_tokens: 0,
+                observation_was_delta: false,
+                usage: Usage::default(),
+                phases: Phases::default(),
+            };
+            ctx.record_step(StepRecord { n: 1, action: description, outcome: log.outcome.clone() });
+            self.push_step(&mut steps, log);
+            first_step = 2;
+        }
+
+        for n in first_step..=self.cfg.max_steps {
             let mut phases = Phases::default();
             self.wait_us.store(0, std::sync::atomic::Ordering::Relaxed);
             let mut queued: Option<Action> = None;
@@ -688,6 +751,18 @@ impl Agent {
         outcome.to_owned()
     }
 
+    /// Open `url`; if a redirect leaves the allowed sites, reset the tab to a blank page.
+    async fn go(&self, url: &str) -> Result<String, CdpError> {
+        self.page.navigate(url).await?;
+        // a redirect can leave the allowed domains: check where we actually are
+        let now = self.page.url().await.unwrap_or_default();
+        if let Err(reason) = self.guard.check_navigation(&now) {
+            let _ = self.page.navigate("about:blank").await;
+            return Ok(format!("Blocked by guardrail: the page redirected outside the allowed sites ({reason})."));
+        }
+        Ok(format!("opened {}", self.page.title().await.unwrap_or_default()))
+    }
+
     async fn execute(
         &self,
         action: &Action,
@@ -696,18 +771,7 @@ impl Agent {
         arena: &StepArena,
     ) -> Result<String, CdpError> {
         match action {
-            Action::Go { url } => {
-                self.page.navigate(url).await?;
-                // a redirect can leave the allowed domains: check where we actually are
-                let now = self.page.url().await.unwrap_or_default();
-                if let Err(reason) = self.guard.check_navigation(&now) {
-                    let _ = self.page.navigate("about:blank").await;
-                    return Ok(format!(
-                        "Blocked by guardrail: the page redirected outside the allowed sites ({reason})."
-                    ));
-                }
-                Ok(format!("opened {}", self.page.title().await.unwrap_or_default()))
-            }
+            Action::Go { url } => self.go(url).await,
             Action::Click { h } => {
                 self.page.click(i64::from(*h)).await?;
                 self.settle().await;
@@ -790,5 +854,30 @@ impl Agent {
             let _ = write!(out, "(showing {}-{end} of {total}; use \"skip\":{end} for the next ones)", skip + 1);
         }
         (out.trim_end().to_owned(), shown.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_address;
+
+    #[test]
+    fn exactly_one_address_is_found_and_trailing_punctuation_is_not_part_of_it() {
+        assert_eq!(single_address("open https://example.com/a?b=1."), Some("https://example.com/a?b=1".into()));
+        assert_eq!(
+            single_address("see (http://127.0.0.1:8080/x), then log in"),
+            Some("http://127.0.0.1:8080/x".into())
+        );
+        assert_eq!(single_address("go to \"https://example.com/\"!"), Some("https://example.com/".into()));
+        assert_eq!(single_address("same twice https://a.test/x and https://a.test/x"), Some("https://a.test/x".into()));
+    }
+
+    #[test]
+    fn zero_two_or_bare_addresses_are_left_to_the_model() {
+        assert_eq!(single_address("log in to the bank"), None);
+        assert_eq!(single_address("open example.com and www.example.org"), None);
+        assert_eq!(single_address("compare https://a.test/ with https://b.test/"), None);
+        assert_eq!(single_address("ftp://a.test/x and file:///etc/passwd"), None);
+        assert_eq!(single_address("https:// is the scheme"), None);
     }
 }
