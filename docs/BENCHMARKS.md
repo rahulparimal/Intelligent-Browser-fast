@@ -835,6 +835,8 @@ costs about 380 weighted tokens on the 59 calls (21,571 before, 21,945 to 21,957
 Since the sixth round (C137, C138, C149) the identity of an element holds the exact text of its row. No task needs another call or token:
 59 calls, 21,911 weighted (5 runs; 21,951 before, one run), stateless 39,037 to 39,049. Taking the identities of 200 elements beside the
 reply takes about half as long again (debug build, `shop`: 2.7 s to 3.6 s for the whole task); a model that answers in less than that waits for it.
+Since the seventh round (C153 to C155) a number that changed is watched before a click, for up to 1.5 s and only then. 59 calls, 21,951
+weighted (5 runs; 21,915 before, one run); batched replies 50 calls, 20,766 (20,763 before). No page of the benchmark has such a number.
 `--check-actions` compares the role and name of what is acted on, its number among lines of the same name and the two lines before it (C135).
 
 | Measure | Before (7R-C) | After | Target |
