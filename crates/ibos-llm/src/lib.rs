@@ -103,6 +103,31 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// The endpoint says it does not know the model, or the key may not use it (404, or 400/403 naming the model).
+    #[must_use]
+    pub fn is_model_unavailable(&self) -> bool {
+        let Self::Http { status, body } = self else { return false };
+        let b = body.to_ascii_lowercase();
+        match status {
+            404 => true,
+            400 | 403 => {
+                b.contains("model_not_found")
+                    || (b.contains("model")
+                        && [
+                            "does not exist",
+                            "not found",
+                            "do not have access",
+                            "does not have access",
+                            "invalid model",
+                            "unknown model",
+                        ]
+                        .iter()
+                        .any(|w| b.contains(w)))
+            }
+            _ => false,
+        }
+    }
+
     /// Worth retrying: rate limits, server errors and network trouble.
     pub fn is_transient(&self) -> bool {
         match self {
@@ -116,6 +141,12 @@ impl LlmError {
 #[async_trait]
 pub trait Llm: Send + Sync {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError>;
+
+    /// Whether a request for `model` carries the reasoning effort. `false` for a model the endpoint does not take it for (a model
+    /// that does not reason, or one whose server refused it): the effort in a log must be the one that was sent.
+    fn sends_effort(&self, _model: &str) -> bool {
+        true
+    }
 }
 
 impl ChatResponse {

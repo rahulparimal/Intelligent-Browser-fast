@@ -65,7 +65,8 @@ pub(crate) enum RouteMode {
 /// quiet fall back to one model.
 pub(crate) fn wants_routing(spec: Option<&str>, route: Option<RouteMode>, confidential: bool) -> Result<bool> {
     let (provider, name) = spec.map_or(("", ""), |s| s.split_once(':').unwrap_or((s, "")));
-    let auto_name = name == "auto";
+    // `auto` is a name with a meaning for the hosted OpenAI provider only; on another server it is a model like any other (C161)
+    let auto_name = name == "auto" && provider == "openai";
     let asked = auto_name || route == Some(RouteMode::Auto);
     if !asked {
         return Ok(false);
@@ -248,12 +249,16 @@ mod tests {
             (Some("openai:gpt-4o"), Some(Off)),
             (Some("anthropic"), None),
             (Some("openai"), Some(Off)),
+            // C161: `auto` is a routing word for the hosted OpenAI provider only; a gateway may offer a model of that name
+            (Some("compat:auto"), None),
+            (Some("ollama:auto"), None),
+            (Some("anthropic:auto"), None),
         ] {
             assert!(!wants_routing(spec, route, false).unwrap(), "{spec:?} {route:?}");
         }
         for (spec, route) in [
             (Some("anthropic"), Some(Auto)),
-            (Some("ollama:auto"), None),
+            (Some("ollama:auto"), Some(Auto)),
             (None, Some(Auto)),
             (Some("openai:gpt-4o"), Some(Auto)),
             (Some("openai:auto"), Some(Off)),

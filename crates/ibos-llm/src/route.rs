@@ -54,8 +54,15 @@ impl Route {
     /// An empty model name.
     pub fn parse(s: &str, fallback: Effort) -> Result<Self, String> {
         let s = s.trim();
+        if s.chars().any(char::is_control) {
+            return Err(format!("{} is not a model name (it holds a control character)", s.escape_debug()));
+        }
         let (model, effort) = match s.rsplit_once(':') {
             Some((m, e)) if Effort::parse(e).is_some() => (m, Effort::parse(e).unwrap_or(fallback)),
+            // `gpt-5:medum`: a hosted model name has no colon, so the word after it can only be a misspelt effort (C160)
+            Some((m, e)) if is_hosted_name(m) => {
+                return Err(format!("{s:?}: {e:?} is not an effort (low, medium or high)"));
+            }
             _ => (s, fallback),
         };
         if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
@@ -63,6 +70,27 @@ impl Route {
         }
         Ok(Self { model: model.trim().to_owned(), effort })
     }
+}
+
+/// A plain OpenAI name (`gpt-...`, `o3`, with or without a vendor prefix): these never hold a colon, unlike `ft:gpt-...`.
+fn is_hosted_name(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    !m.contains(':')
+        && (m.starts_with("gpt-") || m.strip_prefix('o').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())))
+}
+
+/// The names of `INTELLI_ROUTE_*` variables that are none of the five slots (and `INTELLI_ROUTE_FILE`): each is ignored, so the
+/// caller should say so (a misspelt variable would otherwise leave the default in place without a word).
+#[must_use]
+pub fn unknown_route_vars(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    const KNOWN: [&str; 6] = ["ESCALATED", "PLANNING", "VISION", "MULTISTEP", "DEFAULT", "FILE"];
+    let mut v: Vec<String> = names
+        .into_iter()
+        .filter(|n| n.strip_prefix("INTELLI_ROUTE_").is_some_and(|rest| !KNOWN.contains(&rest)))
+        .collect();
+    v.sort();
+    v
 }
 
 /// The five routes. [`RoutingTable::default`] holds the names the user supplied.
@@ -116,6 +144,12 @@ impl RoutingTable {
     /// Invalid JSON, an unknown key or a bad route.
     pub fn from_json(mut self, json: &str) -> Result<Self, String> {
         let f: FileRoutes = serde_json::from_str(json).map_err(|e| format!("routing file: {e}"))?;
+        // `"default": null` parses as "not given"; it is a mistake like any other
+        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(json)
+            && let Some((k, _)) = m.iter().find(|(_, v)| v.is_null())
+        {
+            return Err(format!("routing file, {k}: null is not a route"));
+        }
         let given = [f.escalated, f.planning, f.vision, f.multi_step, f.default];
         for ((name, slot), v) in self.slots().into_iter().zip(given) {
             if let Some(v) = v {
@@ -316,6 +350,29 @@ mod tests {
         assert_eq!(Route::parse("ft:gpt-x:abc", Effort::High).unwrap(), Route::new("ft:gpt-x:abc", Effort::High));
         assert!(Route::parse("", Effort::Low).is_err() && Route::parse(":high", Effort::Low).is_err());
         assert!(Route::parse("two words", Effort::Low).is_err());
+    }
+
+    #[test]
+    fn misspelt_efforts_control_characters_and_unknown_variables_are_found() {
+        for bad in
+            ["gpt-5:medum", "gpt-5:xhigh", "gpt-5:none", "o3:hgih", "openai/gpt-6:x", "gpt-5:", "m\u{1b}[31m", "a\nb"]
+        {
+            assert!(Route::parse(bad, Effort::Low).is_err(), "{bad:?}");
+        }
+        assert_eq!(Route::parse("ft:gpt-x:abc", Effort::Low).unwrap().model, "ft:gpt-x:abc");
+        assert_eq!(Route::parse("my-model:v2", Effort::Low).unwrap().model, "my-model:v2");
+        let names = [
+            "INTELLI_ROUTE_MULTI_STEP",
+            "INTELLI_ROUTE_ESCALATE",
+            "INTELLI_ROUTE_DEFAULT",
+            "INTELLI_ROUTE_FILE",
+            "PATH",
+        ];
+        assert_eq!(
+            unknown_route_vars(names.map(String::from)),
+            ["INTELLI_ROUTE_ESCALATE".to_owned(), "INTELLI_ROUTE_MULTI_STEP".to_owned()]
+        );
+        assert!(RoutingTable::default().from_json(r#"{"default": null}"#).unwrap_err().contains("null"));
     }
 
     #[test]

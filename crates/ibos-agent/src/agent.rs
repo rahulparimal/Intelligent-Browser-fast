@@ -191,6 +191,9 @@ pub struct AgentConfig {
     /// Per-step model routing. `None`: every step uses `model`. Only meaningful for a hosted provider that takes `reasoning_effort`;
     /// the command-line tool sets it only for `--model openai:auto`.
     pub routing: Option<crate::AgentRouting>,
+    /// After this many steps in a row that only scroll or list hidden items on the same address, the next prompt says so and asks
+    /// the model to act or finish; with routing the run also moves to the escalated route once. At most twice a run. 0: never.
+    pub no_progress_after: u32,
     /// Called after every step (for progress output).
     pub on_step: Option<StepCallback>,
 }
@@ -240,6 +243,7 @@ impl Default for AgentConfig {
             append_log: false,
             cache: ibos_ctx::CacheTerms::NONE,
             routing: None,
+            no_progress_after: 8,
             on_step: None,
         }
     }
@@ -282,6 +286,9 @@ pub struct ModelCall {
     /// Which routing rule chose it (`failures`, `planning`, `vision`, `multi_step`, `default`); `None` when routing is off.
     pub reason: Option<&'static str>,
 }
+
+const INVALID_REPLY_REMINDER: &str =
+    "\n\nYour last reply was not a JSON action. Answer with exactly one JSON action and nothing else.";
 
 #[derive(Debug, Clone)]
 pub struct StepLog {
@@ -805,6 +812,11 @@ impl Agent {
         let (mut invalid, mut steps) = (0u32, Vec::new());
         // routing signals: failed steps in a row, model calls made, the model of the last call, whether its reply was a batch
         let (mut fails, mut model_calls, mut last_model, mut last_batched) = (0u32, 0u32, None::<String>, false);
+        // C158: escalation with a cap and a way back down; C157: models the endpoint does not know, which are not asked for again
+        let mut route_state = crate::routing::RouteState::default();
+        let mut unknown_models: HashSet<String> = HashSet::new();
+        // loop breaker: read-only steps in a row on one address, the nudges given, the nudge waiting for the next prompt
+        let (mut stall, mut nudges, mut nudge, mut stall_url) = (0u32, 0u32, None::<String>, String::new());
         // With site rules set, every request the page makes (images, scripts, fetch), not only the agent's own navigation, is checked.
         // If that cannot be switched on, stop rather than browse unprotected.
         if let Some(filter) = self.guard.request_filter()
@@ -914,6 +926,7 @@ impl Agent {
                     Ok(a) => queued = Some(a),
                     Err(why) => {
                         fails += 1;
+                        route_state.record_outcome(true);
                         let log = StepLog {
                             call: None,
                             n,
@@ -1034,6 +1047,10 @@ impl Agent {
                     (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
                     (a, b) => a.or(b),
                 };
+                let note_now = match (note_now, nudge.take()) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
                 let t0 = std::time::Instant::now();
                 // the elements the model may act on: what each is now is what it was when it was shown
                 // (first those it wanted and could not have, then those on screen: the cap must not be used up by lines the log
@@ -1120,21 +1137,38 @@ impl Agent {
                 let chosen = self.cfg.routing.as_ref().map(|r| {
                     let sig = crate::StepSignals {
                         task: &task,
-                        consecutive_failures: fails,
+                        consecutive_failures: route_state.failures_signal(fails, r),
                         model_calls,
                         elements: dist.snapshot.elems.len(),
                         last_reply_batched: last_batched,
                     };
-                    ibos_llm::route::select(&r.task_for(&sig), &r.table)
+                    let complex = route_state.complex(sig.elements, r);
+                    let (why, mut route) = ibos_llm::route::select(&r.task_with(&sig, complex), &r.table);
+                    // a model the endpoint has said it does not know is not asked for again: the default route stands in
+                    if unknown_models.contains(&route.model) {
+                        route = r.table.default.clone();
+                    }
+                    route_state.record_call(why);
+                    if route_state.cap_just_reached(r) {
+                        eprintln!(
+                            "warning: {} model calls went to the escalated route; no more will, whatever fails (the run goes on with the other routes)",
+                            r.escalated_call_cap
+                        );
+                        self.audit(n, &json!({"routing": {"escalated_call_cap_reached": r.escalated_call_cap}}));
+                    }
+                    (why, route)
                 });
-                let model = chosen.as_ref().map_or_else(|| self.cfg.model.clone(), |(_, r)| r.model.clone());
+                let mut model = chosen.as_ref().map_or_else(|| self.cfg.model.clone(), |(_, r)| r.model.clone());
                 if last_model.as_ref().is_some_and(|m| *m != model) {
                     ctx.restart_log();
                 }
                 last_model = Some(model.clone());
                 call = Some(ModelCall {
                     model: model.clone(),
-                    effort: chosen.as_ref().map(|(_, r)| r.effort.as_str()),
+                    effort: chosen
+                        .as_ref()
+                        .filter(|(_, r)| self.llm.sends_effort(&r.model))
+                        .map(|(_, r)| r.effort.as_str()),
                     reason: chosen.as_ref().map(|(why, _)| why.as_str()),
                 });
                 let built = ctx.next(StepInputs { task: &task, snapshot: dist.snapshot, note: note_now });
@@ -1147,15 +1181,55 @@ impl Agent {
                 if built.plan.stop {
                     return report(steps, ctx.usage().clone(), &self.guard, StopReason::Budget, "", false);
                 }
-                let req = ChatRequest {
+                let mut req = ChatRequest {
                     model,
                     prompt: built.prompt.clone(),
                     max_tokens: self.cfg.max_output_tokens,
                     temperature: 0.0,
-                    effort: chosen.as_ref().map(|(_, r)| r.effort),
+                    effort: chosen
+                        .as_ref()
+                        .map(|(_, r)| r.effort)
+                        .filter(|_| call.as_ref().is_some_and(|c| c.effort.is_some())),
                 };
+                // with routing, the model and effort of every request (also one that fails), and nothing of the page (without it the
+                // model never changes)
+                if let Some(c) = call.as_ref().filter(|_| self.cfg.routing.is_some()) {
+                    self.audit(
+                        n,
+                        &json!({"model_call": {"model": c.model, "effort": c.effort, "route": c.reason, "failures_in_a_row": fails}}),
+                    );
+                }
                 // the model thinks, and while it does the identity of every element it may act on is taken
-                let (reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
+                let (mut reply, seen) = tokio::join!(self.llm.chat(&req), self.page.identities(&actionable));
+                // C157: the endpoint does not know this model (a name that was never checked, or one the key may not use). Once, the
+                // default route stands in for it, for the rest of the run, and the user is told.
+                if let (Some(r), Err(e)) = (self.cfg.routing.as_ref(), &reply)
+                    && e.is_model_unavailable()
+                    && r.table.default.model != req.model
+                    && !unknown_models.contains(&r.table.default.model)
+                {
+                    eprintln!(
+                        "warning: the endpoint does not accept the model {:?}; using {:?} instead for the rest of this run",
+                        req.model, r.table.default.model
+                    );
+                    unknown_models.insert(req.model.clone());
+                    req.model.clone_from(&r.table.default.model);
+                    req.effort = self.llm.sends_effort(&req.model).then_some(r.table.default.effort);
+                    model = req.model.clone();
+                    last_model = Some(model.clone());
+                    call = Some(ModelCall {
+                        model: model.clone(),
+                        effort: req.effort.map(ibos_llm::Effort::as_str),
+                        reason: Some("model_unavailable"),
+                    });
+                    if let Some(c) = &call {
+                        self.audit(
+                            n,
+                            &json!({"model_call": {"model": c.model, "effort": c.effort, "route": c.reason, "failures_in_a_row": fails}}),
+                        );
+                    }
+                    reply = self.llm.chat(&req).await;
+                }
                 let before = std::mem::replace(
                     &mut baseline,
                     seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect(),
@@ -1189,12 +1263,12 @@ impl Agent {
                 };
                 model_calls += 1;
                 ctx.record_usage_for(&req.model, resp.usage);
-                // with routing, the model and effort of every request, and nothing of the page (without it the model never changes)
-                if let Some(c) = call.as_ref().filter(|_| self.cfg.routing.is_some()) {
-                    self.audit(
-                        n,
-                        &json!({"model_call": {"model": c.model, "effort": c.effort, "route": c.reason, "failures_in_a_row": fails}}),
-                    );
+                // the server refused the effort during this request: the log must say what was sent (C159)
+                if let Some(c) = call.as_mut().filter(|c| c.effort.is_some() && !self.llm.sends_effort(&req.model)) {
+                    c.effort = None;
+                    if self.cfg.routing.is_some() {
+                        self.audit(n, &json!({"model_call_effort_not_sent": {"model": c.model}}));
+                    }
                 }
                 // a reply that was cut off or refused is never run, even if the part that arrived parses
                 let resp = match resp.complete() {
@@ -1210,6 +1284,23 @@ impl Agent {
                         );
                     }
                 };
+                // A reply that is not an action is asked for once more, in the same step, with a reminder. A reply that is valid the
+                // second time is not a failed step (it does not count towards escalation); one that is not, is. Only with routing:
+                // that is where a cheap model at low effort is likely to answer in prose.
+                let mut resp = resp;
+                if self.cfg.routing.is_some() && parse_actions(&resp.text).is_err() {
+                    let mut again = req.clone();
+                    again.prompt.tail.push_str(INVALID_REPLY_REMINDER);
+                    if let Ok(r2) = self.llm.chat(&again).await {
+                        model_calls += 1;
+                        ctx.record_usage_for(&again.model, r2.usage);
+                        if let Ok(r2) = r2.complete()
+                            && parse_actions(&r2.text).is_ok()
+                        {
+                            resp = r2;
+                        }
+                    }
+                }
                 match parse_actions(&resp.text) {
                     Ok(mut list) => {
                         invalid = 0;
@@ -1256,6 +1347,7 @@ impl Agent {
                     Err(e) => {
                         invalid += 1;
                         fails += 1;
+                        route_state.record_outcome(true);
                         let log = StepLog {
                             call: call.clone(),
                             n,
@@ -1436,11 +1528,29 @@ impl Agent {
             };
             let mut outcome = outcome;
             // a step fails when its action was refused, denied or not prepared, or came back with an error or a block
-            fails = if step_failed || was_refused || outcome.starts_with("error") || outcome.starts_with("Blocked") {
-                fails + 1
+            let step_bad = step_failed || was_refused || outcome.starts_with("error") || outcome.starts_with("Blocked");
+            route_state.record_outcome(step_bad);
+            // loop breaker: scrolling or listing on the same address, step after step, without anything else happening
+            let url_now = last_url.clone();
+            if matches!(action, Action::Scroll { .. } | Action::More { .. }) && !step_bad && stall_url == url_now {
+                stall += 1;
             } else {
-                0
-            };
+                stall = 0;
+            }
+            stall_url = url_now;
+            if self.cfg.no_progress_after > 0 && stall >= self.cfg.no_progress_after && nudges < 2 {
+                nudges += 1;
+                stall = 0;
+                nudge = Some(format!(
+                    "You have only scrolled or listed hidden items for {} steps and the address has not changed. Do something else now: click a link or button that leads where the task needs, go to an address, or finish with what you have.",
+                    self.cfg.no_progress_after
+                ));
+                if self.cfg.routing.is_some() {
+                    route_state.force_escalation();
+                }
+                self.audit(n, &json!({"no_progress_nudge": nudges}));
+            }
+            fails = if step_bad { fails + 1 } else { 0 };
             // Clicking a link or a button, a navigation, a refusal or an error ends a batch: what comes next must be decided from
             // the new page. Ticking a checkbox, radio button or switch does not; the address and the next target are checked
             // before every following action.
@@ -1503,6 +1613,29 @@ impl Agent {
                 ));
             }
         }
+        // C162: the answer takes time, and another program may have changed the store meanwhile (removed or replaced a value, or taken
+        // its site away). What was approved is the value read before the question: read again, and type only if it is the same.
+        let resolved = if resolved.sensitive {
+            let changed = || {
+                "Blocked by guardrail: the private data changed while the user was asked, so nothing was typed. Try again.".to_owned()
+            };
+            self.refresh_vault().map_err(|_| changed())?;
+            let url_now = match self.page.url().await {
+                Ok(u) if !u.is_empty() => u,
+                _ => url.clone(),
+            };
+            let again = vault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resolve(t, &url_now)
+                .map_err(|_| changed())?;
+            if again.text != resolved.text || again.labels != resolved.labels {
+                return Err(changed());
+            }
+            again
+        } else {
+            resolved
+        };
         let carried = match action {
             Action::Select { h, .. } => Action::Select { h: *h, t: (*resolved.text).clone() },
             Action::Type { h, clear, .. } => Action::Type { h: *h, t: (*resolved.text).clone(), clear: *clear },

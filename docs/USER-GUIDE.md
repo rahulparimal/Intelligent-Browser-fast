@@ -104,10 +104,15 @@ rule that matches wins:
 | 2 or more failed steps in a row (refused, denied, error, invalid reply) | `gpt-6.2-sol` | high |
 | planning needed (`--plan`, or the first call of a task of 40+ words) | `gpt-6.2-sol` | medium |
 | complex page (150+ elements in the distilled view; screenshots are not used, so vision is never the reason) | `gpt-6.1-terra` | medium |
-| several steps (3+ steps in the task text, or the last reply held several actions) | `gpt-6-luna` | high |
+| several steps (3+ steps in the task text, or 3+ action verbs in it, or the last reply held several actions, or the run has made 6+ model calls) | `gpt-6-luna` | high |
 | anything else | `gpt-6-luna` | low |
 
-After a step succeeds the failure count goes back to 0, so the next step is back on the cheaper route.
+Escalation has a cap and a way back: once on the escalated route a run stays there until **two good steps in a row**, and at most
+**10 model calls per run** go there, however many steps keep failing (a warning says when the cap is reached, and the run goes on
+with the other routes). A page counts as complex from 150 elements and stops being so below 120, so a page near the limit does not
+swing between two models. After 8 steps in a row that only scroll or list hidden items on one address, the next prompt says so and
+asks the model to act or finish, and the run moves to the escalated route once (at most twice per run). A reply that is not a JSON
+action is asked for once more in the same step with a reminder; if that second reply is valid, the step does not count as a failure.
 
 **The model names above were supplied by the user and are not verified.** No live OpenAI call was made while building this, so
 whether those names exist, and whether they accept `reasoning_effort`, is untested. Replace any of them without rebuilding:
@@ -119,7 +124,15 @@ export INTELLI_ROUTE_ESCALATED="o3:high"            # also PLANNING, VISION, MUL
 ```
 Order: built-in defaults, then the file, then the variables. A mistake in either is an error at start, not a silent default. The
 effort is sent only to model names that reason (`o1`, `o3`, `gpt-5` and later); if the server refuses `reasoning_effort` the request is
-repeated once without it. An unknown model name is reported by OpenAI on the first request.
+repeated once without it (for status 400 or 422 naming `reasoning_effort`/`reasoning.effort`), and it is not sent to that model again;
+the audit log and summary then show no effort for it. Reasoning routes get room to think: the output limit is 2048 tokens at low
+effort, 4096 at medium, 8192 at high, and a reply cut off at the limit is asked for once more with four times as much (up to 32768)
+instead of ending the run; the tokens of the cut-off reply are counted. A misspelt effort after a `gpt-`/`o` name (`gpt-5:medum`),
+a control character in a name, a `null` in the file and a misspelt `INTELLI_ROUTE_` variable are reported (the last as a warning).
+If OpenAI says a model does not exist or is not available to the key (404, or 400/403 naming the model), the run goes on with the
+default route's model for the rest of the run and a warning says so; if that one is unknown too, the run ends with the error.
+Every request, also one that fails, has its `model_call` line in the audit log. `auto` after any provider but `openai` is just a model
+name.
 
 Limits: routing exists only for the hosted `openai` provider. `--confidential` with `openai:auto` is refused, as with any hosted
 model. The audit log records the model, effort, rule and failure count of every request (no page text); the end-of-run summary lists

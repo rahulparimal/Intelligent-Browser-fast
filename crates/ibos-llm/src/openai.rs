@@ -13,6 +13,8 @@ pub struct OpenAiCompat {
     base_url: String,
     api_key: Option<String>,
     retry: RetryPolicy,
+    /// Models whose server refused `reasoning_effort`: it is not sent to them again in this run (C159).
+    no_effort: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for OpenAiCompat {
@@ -36,6 +38,7 @@ impl OpenAiCompat {
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key: api_key.filter(|k| !k.is_empty()),
             retry: RetryPolicy::default(),
+            no_effort: std::sync::Mutex::default(),
         })
     }
 
@@ -65,7 +68,7 @@ impl OpenAiCompat {
 
     #[cfg(test)]
     pub(crate) fn body(req: &ChatRequest) -> Value {
-        Self::body_for(req, reasoning_model(&req.model), true)
+        Self::body_for(req, reasoning_model(&req.model), true, 1)
     }
 
     /// The request body. A reasoning model (o-series, gpt-5) takes `max_completion_tokens`, which also covers the tokens it thinks
@@ -73,12 +76,10 @@ impl OpenAiCompat {
     ///
     /// `reasoning_effort` is added only when the request has an effort, the form is the reasoning one (so the model name is one that
     /// reasons) and `with_effort` is set; a server that refuses it is asked again without it.
-    fn body_for(req: &ChatRequest, reasoning: bool, with_effort: bool) -> Value {
+    fn body_for(req: &ChatRequest, reasoning: bool, with_effort: bool, boost: u32) -> Value {
         let messages = req.prompt.to_openai();
         if reasoning {
-            // thinking counts towards the limit: leave room for it, or the reply is cut off before it starts
-            let mut b =
-                json!({"model": req.model, "messages": messages, "max_completion_tokens": req.max_tokens.max(2048)});
+            let mut b = json!({"model": req.model, "messages": messages, "max_completion_tokens": reasoning_budget(req, boost)});
             if let Some(e) = req.effort.filter(|_| with_effort) {
                 b["reasoning_effort"] = json!(e.as_str());
             }
@@ -115,13 +116,28 @@ impl OpenAiCompat {
 impl Llm for OpenAiCompat {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
         let reasoning = reasoning_model(&req.model);
-        let mut with_effort = req.effort.is_some() && reasoning;
-        let mut flipped = false;
+        let mut with_effort = req.effort.is_some() && reasoning && self.effort_allowed(&req.model);
+        let (mut flipped, mut boost, mut spent) = (false, 1u32, Usage::default());
         loop {
-            match self.chat_with(req, reasoning != flipped, with_effort).await {
-                // the server does not take `reasoning_effort` (a model that does not reason, a proxy): once more without it
+            match self.chat_with(req, reasoning != flipped, with_effort, boost).await {
+                // C156: thinking used up the limit. Ask once more with more room (and count what the cut-off reply cost).
+                Ok(mut r) if r.stop == crate::StopReason::MaxTokens && reasoning != flipped && boost == 1 => {
+                    if reasoning_budget(req, 1) >= MAX_REASONING_BUDGET {
+                        r.usage = add_usage(spent, r.usage);
+                        return r.complete();
+                    }
+                    spent = add_usage(spent, r.usage);
+                    boost = TRUNCATION_BOOST;
+                }
+                Ok(mut r) => {
+                    r.usage = add_usage(spent, r.usage);
+                    return r.complete();
+                }
+                // the server does not take `reasoning_effort` (a model that does not reason, a proxy): once more without it, and
+                // not asked again for this model (C159)
                 Err(LlmError::Http { status, body }) if with_effort && effort_refused(status, &body) => {
                     with_effort = false;
+                    self.no_effort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(req.model.clone());
                 }
                 // a server that does not know the form chosen for this model name (a new model, a proxy that renames models) is
                 // asked once more with the other form
@@ -129,15 +145,31 @@ impl Llm for OpenAiCompat {
                     flipped = true;
                     with_effort = false;
                 }
-                other => return other,
+                Err(e) => return Err(e),
             }
         }
+    }
+
+    fn sends_effort(&self, model: &str) -> bool {
+        reasoning_model(model) && self.effort_allowed(model)
     }
 }
 
 impl OpenAiCompat {
-    async fn chat_with(&self, req: &ChatRequest, reasoning: bool, with_effort: bool) -> Result<ChatResponse, LlmError> {
-        let body = Self::body_for(req, reasoning, with_effort);
+    fn effort_allowed(&self, model: &str) -> bool {
+        !self.no_effort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(model)
+    }
+
+    /// One request (with the retry policy for transient trouble). The reply is returned as it came: whether a cut-off reply may be
+    /// used is decided by the caller.
+    async fn chat_with(
+        &self,
+        req: &ChatRequest,
+        reasoning: bool,
+        with_effort: bool,
+        boost: u32,
+    ) -> Result<ChatResponse, LlmError> {
+        let body = Self::body_for(req, reasoning, with_effort, boost);
         self.retry
             .run(|| async {
                 let mut r = self.http.post(format!("{}/chat/completions", self.base_url)).json(&body);
@@ -163,7 +195,7 @@ impl OpenAiCompat {
                     ));
                 }
                 let v: Value = serde_json::from_str(&text).map_err(|e| (LlmError::Format(e.to_string()), None))?;
-                Self::parse(&v).and_then(ChatResponse::complete).map_err(|e| (e, None))
+                Self::parse(&v).map_err(|e| (e, None))
             })
             .await
     }
@@ -190,9 +222,36 @@ pub(crate) fn reasoning_model(model: &str) -> bool {
         || m.strip_prefix('o').is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
-/// Whether a refusal says that the server does not take `reasoning_effort`.
+/// The most `max_completion_tokens` that is ever asked for.
+const MAX_REASONING_BUDGET: u32 = 32_768;
+/// How many times larger the limit is when a reply was cut off.
+const TRUNCATION_BOOST: u32 = 4;
+
+/// `max_completion_tokens` for a reasoning model: thinking counts towards it, so the more effort is asked, the more room it gets
+/// (x1 low or none, x2 medium, x4 high, on a floor of 2048). `boost` multiplies it again after a cut-off reply.
+fn reasoning_budget(req: &ChatRequest, boost: u32) -> u32 {
+    let scale = match req.effort {
+        Some(crate::Effort::Medium) => 2,
+        Some(crate::Effort::High) => 4,
+        _ => 1,
+    };
+    req.max_tokens.max(2048).saturating_mul(scale).saturating_mul(boost).min(MAX_REASONING_BUDGET)
+}
+
+fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt: a.prompt + b.prompt,
+        completion: a.completion + b.completion,
+        cached_prompt: a.cached_prompt + b.cached_prompt,
+        cache_write: a.cache_write + b.cache_write,
+    }
+}
+
+/// Whether a refusal says that the server does not take `reasoning_effort` (status 400 or 422, either spelling).
 fn effort_refused(status: u16, body: &str) -> bool {
-    status == 400 && body.to_ascii_lowercase().contains("reasoning_effort")
+    let b = body.to_ascii_lowercase();
+    matches!(status, 400 | 422)
+        && (b.contains("reasoning_effort") || b.contains("reasoning.effort") || b.contains("reasoning"))
 }
 
 /// Whether a refusal says that the request has a parameter this server does not take, and which of the two forms to try instead.
@@ -303,8 +362,8 @@ mod tests {
         }
         assert!(OpenAiCompat::body(&req("gpt-6-luna", None)).get("reasoning_effort").is_none());
         // the retry body: same request, parameter dropped
-        let b = OpenAiCompat::body_for(&req("gpt-6-luna", Some(crate::Effort::High)), true, false);
-        assert!(b.get("reasoning_effort").is_none() && b["max_completion_tokens"] == 2048);
+        let b = OpenAiCompat::body_for(&req("gpt-6-luna", Some(crate::Effort::High)), true, false, 1);
+        assert!(b.get("reasoning_effort").is_none() && b["max_completion_tokens"] == 8192);
     }
 
     #[test]

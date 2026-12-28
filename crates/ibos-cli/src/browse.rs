@@ -147,6 +147,11 @@ pub(crate) async fn run(a: RunArgs) -> Result<ExitCode> {
         resolve(spec, a.base_url.as_deref(), &|k| std::env::var(k).ok())?
     };
     let table = if routing {
+        for v in ibos_llm::route::unknown_route_vars(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok())) {
+            eprintln!(
+                "warning: {v} is not a routing variable and is ignored (ESCALATED, PLANNING, VISION, MULTISTEP, DEFAULT)"
+            );
+        }
         let t = crate::provider::routing_table(&|k| std::env::var(k).ok(), &config_dir())?;
         // the default route's name stands for the task in the model profile and the start-up line
         resolved.model.clone_from(&t.default.model);
