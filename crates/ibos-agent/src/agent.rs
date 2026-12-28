@@ -123,40 +123,86 @@ struct Shown {
     exact: HashMap<u32, HashSet<String>>,
 }
 
+/// Whether a record of an element describes what the prompt showed of it.
+enum Agreement {
+    Yes,
+    /// All but the numbers at these places of it (see [`Page::proves_live`]): a clock moved in between, or another row stands there.
+    Numbers(Vec<usize>),
+    No,
+}
+
 impl Shown {
     /// Does `id` describe what was shown under `h`? Yes if the document has not changed in between. Else every word that was shown for
-    /// the element must be in its name and every word of its row (numbers aside) around it; and if it is one of a list, its row must
-    /// have no word, letter, number or symbol that was not shown.
-    fn agrees(&self, h: u32, id: &NodeIdentity) -> bool {
+    /// the element must be in its name and every word of its row (numbers aside) around it. If it is one of a list, its row must also
+    /// have no word, letter, number or symbol that was not shown; if it stands alone, no number that the page view does not have.
+    fn agrees(&self, h: u32, id: &NodeIdentity) -> Agreement {
         if id.changes >= 0 && id.changes == self.changes {
-            return true;
+            return Agreement::Yes;
         }
         let name = words_of(&id.name);
         if self.own.get(&h).is_some_and(|own| !own.is_subset(&name)) {
-            return false;
+            return Agreement::No;
         }
-        if id.listed {
-            let Some(shown) = self.block.get(&h).and_then(|b| self.exact.get(b)) else { return false };
-            let mut now = HashSet::new();
-            for w in id.row.iter().filter(|w| !w.starts_with([ibos_cdp::FIELD, ibos_cdp::TYPED, ibos_cdp::ADDRESS])) {
-                exact_words(w, &mut now);
+        let row_kept = self.rows.get(&h).is_none_or(|row| {
+            row.iter()
+                .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
+                .all(|w| name.contains(w) || id.text.contains(w) || id.values.contains(w))
+        });
+        if !row_kept {
+            return Agreement::No;
+        }
+        let shown = self.block.get(&h).and_then(|b| self.exact.get(b));
+        if id.listed && shown.is_none() {
+            return Agreement::No;
+        }
+        let mut numbers = Vec::new();
+        for (i, w) in id.row.iter().enumerate() {
+            if w.starts_with([ibos_cdp::FIELD, ibos_cdp::TYPED, ibos_cdp::ADDRESS]) {
+                continue;
             }
-            if !now.is_subset(shown) {
-                return false;
+            let mut parts = HashSet::new();
+            exact_words(w.trim_start_matches(ibos_cdp::LIVE), &mut parts);
+            let number = |p: &String| p.chars().all(char::is_numeric);
+            if id.listed {
+                parts.retain(|p| shown.is_none_or(|s| !s.contains(p)));
+                if parts.iter().any(|p| !number(p)) {
+                    return Agreement::No;
+                }
+            } else {
+                parts.retain(|p| number(p) && !self.exact.values().any(|s| s.contains(p)));
+            }
+            if !parts.is_empty() {
+                numbers.push(id.place_in_row(i));
             }
         }
-        let Some(row) = self.rows.get(&h) else { return true };
-        row.iter()
-            .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
-            .all(|w| name.contains(w) || id.text.contains(w) || id.values.contains(w))
+        if numbers.is_empty() { Agreement::Yes } else { Agreement::Numbers(numbers) }
     }
 }
 
 /// Why an action does not run on its target.
 struct Refusal {
     why: String,
-    /// Only numbers changed: if the action is asked for again, a counter does not stop it for good.
+    /// Only numbers changed, or something was added: if the action is asked for again, a number that is seen to live, or what is added
+    /// now, does not stop it for good.
     drift: bool,
+}
+
+/// What the elements the model may act on were when the page was shown.
+#[derive(Default)]
+struct Baseline {
+    was: HashMap<u32, NodeIdentity>,
+    /// Places of a record whose numbers are not what was shown (see [`Agreement::Numbers`]).
+    doubt: HashMap<u32, Vec<usize>>,
+    /// The targets of queued actions of which it was seen, before the first action of the reply ran, that they were still what they had
+    /// been: what is new around them since then is our own doing.
+    still: HashSet<u32>,
+}
+
+/// How the target of an action was found.
+struct Target {
+    /// The name it has now, if that differs from the one that was seen (the guard must judge it).
+    name: Option<String>,
+    now: Option<NodeIdentity>,
 }
 
 #[derive(Clone)]
@@ -672,24 +718,22 @@ impl Agent {
     }
 
     /// Is `action`'s target still the element the model chose? Compares what it is now with what it was when the page was
-    /// observed (`baseline`), by the one identity function ([`NodeIdentity::compare`]). `Ok(Some(name))` is the name it has now
-    /// when that differs from the one that was seen (the guard must judge it); `Err` says why the action must not run. A target that
-    /// is not what it was is never acted on: the model looks at the page again and decides again (C137). `again`: it was refused
-    /// before because of a number that changed.
+    /// observed (`baseline`), by the one identity function ([`NodeIdentity::compare`]). `Err` says why the action must not run. A target
+    /// that is not what it was is never acted on: the model looks at the page again and decides again (C137). If only numbers changed,
+    /// they must be seen to live, there and then ([`Page::proves_live`], C153). `again`: it was refused before because of a number that
+    /// changed or of something new beside it.
     async fn check_target(
         &self,
         action: &Action,
-        baseline: &HashMap<u32, NodeIdentity>,
+        baseline: &Baseline,
         shown: Option<&str>,
         again: bool,
-    ) -> Result<Option<String>, Refusal> {
-        let Some(h) = &target_of(action) else { return Ok(None) };
-        let then = baseline.get(h);
-        let now = self
-            .page
-            .identity_of(i64::from(*h))
-            .await
-            .map_err(|e| Refusal { why: format!("error: the target could not be checked: {e}"), drift: false })?;
+    ) -> Result<Target, Refusal> {
+        let Some(h) = &target_of(action) else { return Ok(Target { name: None, now: None }) };
+        let then = baseline.was.get(h);
+        let failed =
+            |e: CdpError| Refusal { why: format!("error: the target could not be checked: {e}"), drift: false };
+        let now = self.page.identity_of(i64::from(*h)).await.map_err(failed)?;
         let refuse = |why: &str| Refusal {
             why: format!(
                 "the target of `{}` is not what it was when you chose it (changed, disabled, moved or gone): {why}; nothing was done. Look at the page again",
@@ -697,6 +741,8 @@ impl Agent {
             ),
             drift: false,
         };
+        let other_name =
+            |now: NodeIdentity| Target { name: Some(format!("{} {}", now.role, now.name)), now: Some(now) };
         match (then, now) {
             (Some(_), None) => Err(refuse("it is gone")),
             // C129: nothing says that it is still what the prompt showed (past MAX_BASELINE, too slow, or changed before it could be
@@ -713,29 +759,42 @@ impl Agent {
                 ),
                 drift: false,
             }),
-            (None, now) => Ok(now.map(|n| format!("{} {}", n.role, n.name))),
+            (None, None) => Ok(Target { name: None, now: None }),
+            (None, Some(now)) => Ok(other_name(now)),
             (Some(then), Some(now))
-                if baseline.iter().any(|(o, other)| o != h && now.took_the_place_of(then, other)) =>
+                if baseline.was.iter().any(|(o, other)| o != h && now.took_the_place_of(then, other)) =>
             {
                 Err(refuse("it stands now where another element of the list stood"))
             }
-            (Some(then), Some(now)) => match then.compare(&now) {
-                // the same as when it was recorded; but the guard is also told a name that no prompt has shown (a handle remembered
-                // from an earlier page view)
-                Sameness::Same => Ok(shown
-                    .is_some_and(|s| !words_of(&now.name).is_subset(&words_of(s)))
-                    .then(|| format!("{} {}", now.role, now.name))),
-                Sameness::Drifted => {
-                    let others = baseline.iter().filter(|(o, _)| *o != h).map(|(_, i)| i);
-                    if then.drift_is_harmless(&now, others, again) {
-                        Ok(Some(format!("{} {}", now.role, now.name)))
-                    } else {
-                        Err(Refusal { drift: true, ..refuse("a number in it or beside it changed") })
+            (Some(then), Some(now)) => {
+                let doubt = baseline.doubt.get(h).map_or(&[][..], Vec::as_slice);
+                let same = then.compare(&now, baseline.still.contains(h));
+                match same {
+                    // the same as when it was recorded; but the guard is also told a name that no prompt has shown (a handle remembered
+                    // from an earlier page view)
+                    Sameness::Same if doubt.is_empty() => {
+                        let new = shown.is_some_and(|s| !words_of(&now.name).is_subset(&words_of(s)));
+                        Ok(if new { other_name(now) } else { Target { name: None, now: Some(now) } })
                     }
+                    Sameness::Drifted if doubt.is_empty() && then.only_aged(&now) => Ok(other_name(now)),
+                    Sameness::Same | Sameness::Drifted => {
+                        let others: Vec<(i64, &NodeIdentity)> =
+                            baseline.was.iter().filter(|(o, _)| *o != h).map(|(o, i)| (i64::from(*o), i)).collect();
+                        let live = self.page.proves_live(i64::from(*h), then, &now, &others, doubt, again);
+                        match live.await.map_err(failed)? {
+                            Some(now) => Ok(other_name(now)),
+                            None => Err(Refusal { drift: true, ..refuse("a number in it or beside it changed") }),
+                        }
+                    }
+                    // typing next to a hint that has appeared does no harm; what a button does can be another thing now (C154)
+                    Sameness::Grown if again || !matches!(action, Action::Click { .. }) => Ok(other_name(now)),
+                    Sameness::Grown => {
+                        Err(Refusal { drift: true, ..refuse("what is around it says something else now") })
+                    }
+                    Sameness::Renamed => Err(refuse("it has another name now")),
+                    Sameness::Different(why) => Err(refuse(&why)),
                 }
-                Sameness::Renamed => Err(refuse("it has another name now")),
-                Sameness::Different(why) => Err(refuse(&why)),
-            },
+            }
         }
     }
 
@@ -793,7 +852,7 @@ impl Agent {
         // model was shown was when it was shown (taken beside the model's reply, so it costs no time)
         let mut pending: std::collections::VecDeque<Action> = std::collections::VecDeque::new();
         let mut pending_url = String::new();
-        let mut baseline: HashMap<u32, NodeIdentity> = HashMap::new();
+        let mut baseline = Baseline::default();
         // the rows that every `more` listed whose list the append-only log still holds, and what each was when it was listed; whether
         // one of them could not be recorded, so that its list cannot be watched
         let mut listed_by_more: HashMap<u32, NodeIdentity> = HashMap::new();
@@ -1100,14 +1159,9 @@ impl Agent {
                     let now = self.page.identities(&ids).await;
                     let stale = unwatched_list
                         || listed_by_more.iter().any(|(h, then)| {
-                            now.get(&i64::from(*h)).is_none_or(|n| match then.compare(n) {
-                                Sameness::Same => false,
-                                Sameness::Drifted => {
-                                    let others = listed_by_more.iter().filter(|(o, _)| *o != h).map(|(_, i)| i);
-                                    !then.drift_is_harmless(n, others, false)
-                                }
-                                Sameness::Renamed | Sameness::Different(_) => true,
-                            })
+                            // a number that changed too: the model would take the row for the one it was
+                            now.get(&i64::from(*h))
+                                .is_none_or(|n| !matches!(then.compare(n, false), Sameness::Same | Sameness::Grown))
                         });
                     if stale {
                         ctx.restart_log();
@@ -1230,14 +1284,12 @@ impl Agent {
                     }
                     reply = self.llm.chat(&req).await;
                 }
-                let before = std::mem::replace(
-                    &mut baseline,
-                    seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect(),
-                );
+                let was = seen.into_iter().filter_map(|(h, i)| u32::try_from(h).ok().map(|h| (h, i))).collect();
+                let before = std::mem::replace(&mut baseline, Baseline { was, ..Baseline::default() }).was;
                 // C128: what this list said each row was, when the model read it. The lists before it are still in the log, and are
                 // watched for as long as they are; what a row was when it was first listed is what the oldest list says.
                 for h in note_handles.iter().filter(|_| log_on) {
-                    match baseline.get(h).filter(|i| told.agrees(*h, i)) {
+                    match baseline.was.get(h).filter(|i| matches!(told.agrees(*h, i), Agreement::Yes)) {
                         Some(i) => {
                             listed_by_more.entry(*h).or_insert_with(|| i.clone());
                         }
@@ -1310,27 +1362,41 @@ impl Agent {
                         // between the two), is refused, now or when its turn comes, and is the first to be recorded next time.
                         // A record that is the same as the one beside the reply before is right whatever the page view made of it:
                         // the page was read between the two.
-                        let others: Vec<NodeIdentity> = baseline.values().cloned().collect();
-                        let wrong = |h: u32, i: &NodeIdentity| {
-                            !told.agrees(h, i)
-                                && !before.get(&h).is_some_and(|b| match b.compare(i) {
-                                    Sameness::Same => true,
-                                    Sameness::Drifted => b.drift_is_harmless(
-                                        i,
-                                        others.iter().filter(|o| o.row != i.row),
-                                        drifted.contains(&h),
-                                    ),
-                                    Sameness::Renamed | Sameness::Different(_) => false,
-                                })
-                        };
                         for h in std::iter::once(&first).chain(list.iter()).filter_map(target_of) {
-                            if baseline.get(&h).is_some_and(|i| wrong(h, i)) {
-                                baseline.remove(&h);
+                            let agrees = baseline.was.get(&h).map(|i| match told.agrees(h, i) {
+                                Agreement::Yes => Agreement::Yes,
+                                _ if before.get(&h).is_some_and(|b| b.compare(i, false) == Sameness::Same) => {
+                                    Agreement::Yes
+                                }
+                                no => no,
+                            });
+                            match agrees {
+                                Some(Agreement::No) => {
+                                    baseline.was.remove(&h);
+                                }
+                                Some(Agreement::Numbers(places)) => {
+                                    baseline.doubt.insert(h, places);
+                                }
+                                Some(Agreement::Yes) | None => {}
                             }
-                            if !baseline.contains_key(&h) && !record_first.contains(&h) {
+                            if !baseline.was.contains_key(&h) && !record_first.contains(&h) {
                                 record_first.insert(0, h);
                                 record_first.truncate(MAX_BASELINE / 4);
                             }
+                        }
+                        // What the page did while the model was thinking is not our doing: the targets of the whole batch are looked at
+                        // before its first action runs.
+                        let queued: Vec<i64> = list.iter().filter_map(target_of).map(i64::from).collect();
+                        if !queued.is_empty() {
+                            let now = self.page.identities(&queued).await;
+                            baseline.still = now
+                                .iter()
+                                .filter_map(|(h, i)| u32::try_from(*h).ok().map(|h| (h, i)))
+                                .filter(|(h, i)| {
+                                    baseline.was.get(h).is_some_and(|b| b.compare(i, false) == Sameness::Same)
+                                })
+                                .map(|(h, _)| h)
+                                .collect();
                         }
                         pending = list.into();
                         last_batched = !pending.is_empty();
@@ -1412,7 +1478,13 @@ impl Agent {
             // judged by its new name, and a row that was rewritten (a re-sort) is not acted on.
             let mut refused: Option<String> = None;
             let again = target_of(&action).is_some_and(|h| drifted.contains(&h));
-            match self.check_target(&action, &baseline, element.as_deref(), again).await {
+            let found = self.check_target(&action, &baseline, element.as_deref(), again).await;
+            let mut found_as = None;
+            let found = found.map(|t| {
+                found_as = t.now;
+                t.name
+            });
+            match found {
                 Ok(Some(now)) => {
                     let now = self.redact(Layer::TargetName, &now, &used_labels);
                     if let Some(e) = element.as_mut()
@@ -1459,9 +1531,16 @@ impl Agent {
                         }
                     };
                     // The user took their time to say yes (to the action, or to the value it types): what they said yes to is the target
-                    // as it was then.
+                    // as it was then, right after the first check.
                     if checked.elapsed() > RECHECK_AFTER
-                        && let Err(r) = self.check_target(&action, &baseline, element.as_deref(), again).await
+                        && let Err(r) = {
+                            if let (Some(h), Some(now)) = (target_of(&action), found_as.take()) {
+                                baseline.was.insert(h, now);
+                                baseline.doubt.remove(&h);
+                                baseline.still.remove(&h);
+                            }
+                            self.check_target(&action, &baseline, element.as_deref(), again).await
+                        }
                     {
                         let why = self.redact(Layer::Refused, &r.why, &used_labels);
                         self.audit(n, &json!({"action": log.action, "decision": "refused", "reason": why}));

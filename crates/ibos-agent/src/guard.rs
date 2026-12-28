@@ -422,10 +422,14 @@ mod tests {
             (lines.len(), lines[0]["step"].clone(), lines[1]["action"].clone()),
             (2, json!(1), json!("click 4"))
         );
-        assert!(
-            !std::fs::read_to_string(&p).unwrap().contains("4242")
-                && lines[0]["note"].as_str().unwrap().contains("[card]")
-        );
+        // all of a line but its time, whose digits can be 4242 too (C164)
+        let without_time = |l: &Value| {
+            let mut l = l.clone();
+            assert!(l.as_object_mut().unwrap().remove("ts").is_some_and(|ts| ts.is_f64()));
+            l.to_string()
+        };
+        assert!(lines.iter().all(|l| !without_time(l).contains("4242")));
+        assert!(lines[0]["note"].as_str().unwrap().contains("[card]"));
         assert!(lines[0]["ts"].as_f64().unwrap() > 1.0e9);
     }
 }

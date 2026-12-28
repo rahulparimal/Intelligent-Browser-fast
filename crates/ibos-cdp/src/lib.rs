@@ -15,4 +15,4 @@ pub use browser::{Browser, LaunchOptions, Transport};
 pub use chrome::{find_browser, parse_devtools_url};
 pub use conn::{CallStat, Conn, Event};
 pub use error::CdpError;
-pub use page::{ADDRESS, FIELD, NodeIdentity, Page, RawObservation, RequestFilter, Sameness, TYPED, Viewport};
+pub use page::{ADDRESS, FIELD, LIVE, NodeIdentity, Page, RawObservation, RequestFilter, Sameness, TYPED, Viewport};

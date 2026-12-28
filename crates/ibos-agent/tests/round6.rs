@@ -358,7 +358,7 @@ async fn c138_a_value_saved_by_another_program_during_the_run_is_in_no_later_pro
             assert!(q.contains("[private:recovery]"), "{}: request {i} shows the page", m.0);
         }
         // the dialog of the click that was asked for when the value was saved
-        let log = std::fs::read_to_string(&audit).unwrap();
+        let log = without_times(&std::fs::read_to_string(&audit).unwrap());
         let late: Vec<&str> = log.lines().filter(|l| l.contains("it is ")).collect();
         assert!(!late.is_empty() && late.iter().all(|l| !l.contains("77812")), "{}: {late:?}", m.0);
     }
