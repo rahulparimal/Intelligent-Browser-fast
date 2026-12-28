@@ -1,0 +1,25 @@
+diff --git a/crates/ibos-agent/examples/perf/main.rs b/crates/ibos-agent/examples/perf/main.rs
+index 02883c5..f69c64d 100644
+--- a/crates/ibos-agent/examples/perf/main.rs
++++ b/crates/ibos-agent/examples/perf/main.rs
+@@ -393,6 +393,7 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
+         }));
+         let cfg = AgentConfig {
+             model: "bench".into(),
++            routing: std::env::var("PERF_ROUTE").ok().map(|_| ibos_agent::AgentRouting::default()),
+             compact_view: args.compact,
+             append_log: args.append,
+             cache: if args.no_discount {
+@@ -407,6 +408,12 @@ async fn run_task(browser: &Browser, base: &str, task: &Task, args: &Args) -> Ta
+         let report = agent.run(&text).await;
+         res.task_ms.push(t.elapsed().as_millis() as u64);
+         res.ok.push(report.success);
++        if std::env::var("PERF_CALLS").is_ok() {
++            let tok = OpenAiTokenizer::o200k().expect("tokenizer");
++            for r in llm.requests() {
++                eprintln!("CALL {} {} {} {} {}", task.name.replace(' ', "_"), r.model, r.effort.map_or("-", |e| e.as_str()), tok.count(&r.prompt.prefix) + tok.count(&r.prompt.task_block), tok.count(&r.prompt.tail));
++            }
++        }
+         if std::env::var("PERF_DEBUG").is_ok() {
+             for s in &report.steps {
+                 eprintln!("  {} {} -> {}", s.n, s.action, s.outcome);
