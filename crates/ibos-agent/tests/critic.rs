@@ -334,12 +334,27 @@ fn without_times(log: &str) -> String {
     out
 }
 
+/// The step log without the time each phase took (`wait_us: 44717`): the digits of a duration can be a needle such as `4471` (C164).
+fn without_durations(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("_us: ") {
+        let at = i + "_us: ".len();
+        out.push_str(&rest[..at]);
+        let digits = rest[at..].bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(if digits > 0 { "N" } else { "" });
+        rest = &rest[at + digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Fail if a needle is in a prompt (from `from_prompt` on), in the audit log, in the step log or in a question put to the user.
 fn no_leak(what: &str, mode: &str, o: &Out, from_prompt: usize, needles: &[&str]) {
     let o = &Out {
         prompts: o.prompts.iter().map(|p| without_ports(p)).collect(),
         audit: without_times(&without_ports(&o.audit)),
-        steps: without_ports(&o.steps),
+        steps: without_durations(&without_ports(&o.steps)),
         approvals: without_ports(&o.approvals),
     };
     for n in needles {

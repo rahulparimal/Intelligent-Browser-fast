@@ -99,7 +99,14 @@ async fn openai_auto_sends_each_step_to_the_route_its_signals_ask_for() {
     // (what, task, replies, the model and effort of the first requests)
     let cases: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = vec![
         ("two refused steps", "check it", vec![REFUSED, REFUSED, DONE], vec![luna_low, luna_low, sol]),
-        ("two replies that are no action", "check it", vec!["hm", "hm", DONE], vec![luna_low, luna_low, sol]),
+        // an invalid reply is asked once more in the same step (a retry that is valid is no failure), so two steps whose reply
+        // and retry are both no action make two failures in a row
+        (
+            "two steps of replies that are no action",
+            "check it",
+            vec!["hm", "hm", "hm", "hm", DONE],
+            vec![luna_low, luna_low, luna_low, luna_low, sol],
+        ),
         ("the last reply was a batch", "check it", vec![small, &batch, UP, DONE], vec![luna_low, luna_low, luna_high]),
         ("a page with many elements", "check it", vec![many, DONE], vec![luna_low, terra]),
         ("a task of several steps", steps, vec![DONE], vec![luna_high]),
@@ -120,7 +127,13 @@ async fn openai_auto_sends_each_step_to_the_route_its_signals_ask_for() {
                 Some(format!("{}/{}", c["model"].as_str()?, c["effort"].as_str()?))
             })
             .collect();
-        assert_eq!(logged, r.asked, "{what}:\n{}", r.audit);
+        // a retry of a reply that was no action is a request of the same step, and the step is logged once
+        let asked_per_step: Vec<&String> = if what.contains("no action") {
+            vec![&r.asked[0], &r.asked[2], &r.asked[4]]
+        } else {
+            r.asked.iter().collect()
+        };
+        assert_eq!(logged.iter().collect::<Vec<_>>(), asked_per_step, "{what}:\n{}", r.audit);
     }
 }
 
