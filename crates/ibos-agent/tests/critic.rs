@@ -315,11 +315,30 @@ fn without_ports(s: &str) -> String {
     out
 }
 
+/// The audit log without the time of its lines (`"ts":1798420468.4471576`): the digits of a clock can be a needle such as `4471`
+/// (C164). Every other character is kept, and a `ts` that is not a plain number is kept too.
+fn without_times(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(i) = rest.find("\"ts\":") {
+        let at = i + "\"ts\":".len();
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        if rest[..end].parse::<f64>().is_ok() {
+            out.push_str("TIME");
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Fail if a needle is in a prompt (from `from_prompt` on), in the audit log, in the step log or in a question put to the user.
 fn no_leak(what: &str, mode: &str, o: &Out, from_prompt: usize, needles: &[&str]) {
     let o = &Out {
         prompts: o.prompts.iter().map(|p| without_ports(p)).collect(),
-        audit: without_ports(&o.audit),
+        audit: without_times(&without_ports(&o.audit)),
         steps: without_ports(&o.steps),
         approvals: without_ports(&o.approvals),
     };
@@ -961,4 +980,17 @@ async fn c62_page_text_cannot_pass_for_a_line_of_the_view() {
         assert!(obs.lines().any(|l| l == format!("- {text}")), "{text:?} is not quoted:\n{obs}");
         assert!(!obs.lines().any(|l| l == text), "{text:?} is written as a line of the view:\n{obs}");
     }
+}
+
+/// C164: a time stamp that holds the digits of a needle is no leak; the same digits anywhere else in the line are.
+#[test]
+fn c164_the_clock_of_the_audit_log_is_not_taken_for_a_leak() {
+    let line = |ts: &str, said: &str| format!("{{\"action\":\"{said}\",\"step\":2,\"ts\":{ts}}}\n");
+    let out = |audit: String| Out { prompts: vec![], audit, steps: String::new(), approvals: String::new() };
+    let caught = |o: Out| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| no_leak("c164", "-", &o, 0, &["4471"]))).is_err()
+    };
+    assert!(!caught(out(line("1798420468.4471576", "click 3") + &line("1798424471.5", "done"))));
+    assert!(caught(out(line("1798420468.4471576", "type 4471"))));
+    assert!(caught(out(line("1798420468.1", "click 3") + &line("\"4471\"", "x"))));
 }

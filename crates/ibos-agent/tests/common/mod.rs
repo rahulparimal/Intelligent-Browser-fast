@@ -233,11 +233,30 @@ pub fn without_ports(s: &str) -> String {
     out
 }
 
+/// The audit log without the time of its lines (`"ts":1798420468.4471576`): the digits of a clock can be a needle such as `4471`
+/// (C164). Every other character is kept, and a `ts` that is not a plain number is kept too.
+pub fn without_times(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(i) = rest.find("\"ts\":") {
+        let at = i + "\"ts\":".len();
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        if rest[..end].parse::<f64>().is_ok() {
+            out.push_str("TIME");
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Fail if a needle is in a prompt (from `from_prompt` on), in the audit log, in the step log or in a question put to the user.
 pub fn no_leak(what: &str, mode: &str, o: &Out, from_prompt: usize, needles: &[&str]) {
     let o = &Out {
         prompts: o.prompts.iter().map(|p| without_ports(p)).collect(),
-        audit: without_ports(&o.audit),
+        audit: without_times(&without_ports(&o.audit)),
         steps: without_ports(&o.steps),
         approvals: without_ports(&o.approvals),
     };
